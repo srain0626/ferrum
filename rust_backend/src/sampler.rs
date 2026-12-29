@@ -4,6 +4,66 @@
 //! cleanly at the token boundary when the budget is reached.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
+
+/// Per-request `logit_bias`: tokens that must never be written, and finite additive offsets.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TokenBias {
+    banned: Vec<u64>,
+    n_banned: usize,
+    add: Vec<(u32, f32)>,
+}
+
+impl TokenBias {
+    /// `value` at or below -100 (the OpenAI convention), `-inf` or NaN bans the token.
+    pub fn set(&mut self, id: u32, value: f32) {
+        // Far above any real vocabulary; keeps a hostile id from allocating gigabytes.
+        if id >= 1 << 24 {
+            return;
+        }
+        if value > -100.0 {
+            if value != 0.0 {
+                self.add.push((id, value));
+            }
+            return;
+        }
+        let w = id as usize / 64;
+        if w >= self.banned.len() {
+            self.banned.resize(w + 1, 0);
+        }
+        let bit = 1u64 << (id % 64);
+        if self.banned[w] & bit == 0 {
+            self.banned[w] |= bit;
+            self.n_banned += 1;
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.n_banned == 0 && self.add.is_empty()
+    }
+
+    #[inline]
+    pub fn is_banned(&self, id: u32) -> bool {
+        self.banned.get(id as usize / 64).map_or(false, |w| w >> (id % 64) & 1 == 1)
+    }
+
+    fn apply(&self, scores: &mut [f32]) {
+        for &(id, v) in &self.add {
+            if let Some(s) = scores.get_mut(id as usize) {
+                *s += v;
+            }
+        }
+        for (w, &bits) in self.banned.iter().enumerate() {
+            let mut b = bits;
+            while b != 0 {
+                if let Some(s) = scores.get_mut(w * 64 + b.trailing_zeros() as usize) {
+                    *s = f32::NEG_INFINITY;
+                }
+                b &= b - 1;
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct SamplingParams {
@@ -16,6 +76,11 @@ pub struct SamplingParams {
     pub seed: u64,
     pub max_tokens: usize,
     pub stop: Vec<String>,
+    pub logit_bias: Option<Arc<TokenBias>>,
+    /// `logit_bias_scope: "answer"`: leave the reasoning alone and bias only what follows it.
+    pub bias_answer_only: bool,
+    /// Set while the reasoning is being written under that scope: the token that ends it.
+    pub bias_paused_until: Option<u32>,
     pub reasoning_budget: Option<i64>, // None = unlimited, >=0 = max thinking tokens
 }
 
@@ -31,15 +96,44 @@ impl Default for SamplingParams {
             seed: 0x9e37_79b9_7f4a_7c15,
             max_tokens: 512,
             stop: Vec::new(),
+            logit_bias: None,
+            bias_answer_only: false,
+            bias_paused_until: None,
             reasoning_budget: None,
         }
     }
 }
 
 impl SamplingParams {
+    /// The raw on-GPU argmax is the answer. A bias can move it, so biased requests at
+    /// temperature 0 go through the full-logit path instead.
+    #[inline]
+    pub fn is_greedy(&self) -> bool {
+        self.temperature <= 1e-5 && self.bias().is_none()
+    }
+
+    /// The bias in force for the next token.
+    #[inline]
+    pub fn bias(&self) -> Option<&TokenBias> {
+        if self.bias_paused_until.is_some() { None } else { self.logit_bias.as_deref() }
+    }
+
+    /// A speculative batch is sampled under one setting, so while the bias is paused no draft
+    /// may carry the batch past the end of the reasoning. The end token itself then comes from
+    /// the target model, and the next batch starts with the bias in force.
+    #[inline]
+    pub fn cut_drafts(&self, drafts: &mut Vec<u32>) {
+        if let Some(end) = self.bias_paused_until {
+            if let Some(i) = drafts.iter().position(|&t| t == end) {
+                drafts.truncate(i);
+            }
+        }
+    }
+
     #[inline]
     pub fn can_use_gpu_topk(&self, max_k: usize) -> bool {
         self.temperature > 1e-5
+            && self.bias().is_none()
             && (1..=max_k).contains(&self.top_k)
             && (self.repeat_penalty - 1.0).abs() <= 1e-5
     }
@@ -167,11 +261,14 @@ impl Sampler {
         }
         let rp_active = (params.repeat_penalty - 1.0).abs() > 1e-5 && params.repeat_last_n > 0 && !history.is_empty();
         let patched_owned: Vec<f32>;
-        let scores: &[f32] = if rp_active {
+        let scores: &[f32] = if rp_active || params.bias().is_some() {
             let mut v = logits.to_vec();
+            if let Some(b) = params.bias() {
+                b.apply(&mut v);
+            }
             let start = history.len().saturating_sub(params.repeat_last_n);
             let mut seen = Vec::with_capacity(history.len() - start);
-            for &id in &history[start..] {
+            for &id in history[start..].iter().filter(|_| rp_active) {
                 let idx = id as usize;
                 if idx < v.len() && !seen.contains(&idx) {
                     seen.push(idx);
@@ -879,5 +976,72 @@ mod tests {
             }
         }
         assert!(max_err < 0.015, "max abs prob error too high: {:.4}", max_err);
+    }
+
+    #[test]
+    fn banned_tokens_are_never_written_on_any_path() {
+        let logits = [0.2f32, 5.0, 1.1, 4.5, -3.0, -2.0, 0.9, -1.5];
+        let mut bias = TokenBias::default();
+        bias.set(1, f32::NEG_INFINITY);
+        bias.set(3, -100.0);
+        bias.set(u32::MAX, f32::NEG_INFINITY); // out of range: ignored, no allocation
+        assert!(bias.is_banned(1) && bias.is_banned(3) && !bias.is_banned(2) && !bias.is_banned(u32::MAX));
+        for (temp, top_k) in [(0.0f32, 40usize), (1.0, 4), (1.0, 0), (1.0, 300)] {
+            let mut sp = SamplingParams::default();
+            sp.temperature = temp;
+            sp.top_k = top_k;
+            sp.logit_bias = Some(Arc::new(bias.clone()));
+            assert!(!sp.is_greedy() && !sp.can_use_gpu_topk(64));
+            let mut s = Sampler::new(7);
+            let mut buf = logits;
+            for i in 0..2000u32 {
+                let draft = i % 8;
+                let (ok, tok) = s.verify_or_sample_draft(&logits, &[], &sp, Some(draft));
+                assert!(tok != 1 && tok != 3, "temp={} top_k={} wrote {}", temp, top_k, tok);
+                assert!(!ok || tok == draft);
+                let tok = s.sample(&mut buf, &[], &sp);
+                assert!(tok != 1 && tok != 3);
+                let kids = [TreeChildSpec { batch_idx: 1, tok: 1, q_dist: None }, TreeChildSpec { batch_idx: 2, tok: 2, q_dist: None }];
+                let (_, tok) = s.verify_tree_children_draft(&logits, &[], &sp, &kids);
+                assert!(tok != 1 && tok != 3);
+            }
+        }
+    }
+
+    #[test]
+    fn finite_bias_is_added_and_no_bias_changes_nothing() {
+        let logits = [1.0f32, 2.0, 0.0];
+        let mut sp = SamplingParams::default();
+        sp.temperature = 0.0;
+        assert!(sp.is_greedy());
+        let mut s = Sampler::new(1);
+        assert_eq!(s.sample(&mut logits.clone(), &[], &sp), 1);
+        let mut bias = TokenBias::default();
+        bias.set(2, 5.0);
+        sp.logit_bias = Some(Arc::new(bias));
+        assert_eq!(s.sample(&mut logits.clone(), &[], &sp), 2);
+        // The history only counts when a repeat penalty is on.
+        assert_eq!(s.sample(&mut logits.clone(), &[2, 2], &sp), 2);
+    }
+
+    #[test]
+    fn paused_bias_keeps_fast_paths_and_stops_drafts_at_the_end_of_reasoning() {
+        let mut bias = TokenBias::default();
+        bias.set(1, f32::NEG_INFINITY);
+        let mut sp = SamplingParams::default();
+        sp.logit_bias = Some(Arc::new(bias));
+        let mut d = vec![4, 9, 5];
+        sp.cut_drafts(&mut d);
+        assert_eq!(d, [4, 9, 5]);
+        assert!(!sp.can_use_gpu_topk(64));
+        sp.bias_paused_until = Some(9);
+        assert!(sp.can_use_gpu_topk(64));
+        sp.cut_drafts(&mut d);
+        assert_eq!(d, [4]);
+        sp.temperature = 0.0;
+        assert!(sp.is_greedy());
+        assert_eq!(Sampler::new(1).sample(&mut [0.0, 3.0, 1.0], &[], &sp), 1);
+        sp.bias_paused_until = None;
+        assert_eq!(Sampler::new(1).sample(&mut [0.0, 3.0, 1.0], &[], &sp), 2);
     }
 }

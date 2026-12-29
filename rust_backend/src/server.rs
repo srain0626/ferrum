@@ -828,6 +828,28 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
     }
 }
 
+/// `{"id": bias}` (OpenAI) or `[[id, bias], ...]` (llama.cpp), where a bias of `false` bans.
+fn parse_logit_bias(v: &json::Val) -> Option<crate::sampler::TokenBias> {
+    let bias = |x: &json::Val| x.as_f64().map(|f| f as f32).or(if x.as_bool() == Some(false) { Some(f32::NEG_INFINITY) } else { None });
+    let mut out = crate::sampler::TokenBias::default();
+    if let Some(rows) = v.as_arr() {
+        for r in rows {
+            if let Some([id, b]) = r.as_arr().map(|r| r as &[json::Val]) {
+                if let (Some(id), Some(b)) = (id.as_usize().and_then(|i| u32::try_from(i).ok()), bias(b)) {
+                    out.set(id, b);
+                }
+            }
+        }
+    } else if let json::Val::Obj(m) = v {
+        for (id, b) in m {
+            if let (Ok(id), Some(b)) = (id.parse::<u32>(), bias(b)) {
+                out.set(id, b);
+            }
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
 fn parse_sampling(v: &json::Val, is_muse_glimmer: bool) -> SamplingParams {
     let mut sp = SamplingParams::default();
     if is_muse_glimmer {
@@ -847,6 +869,10 @@ fn parse_sampling(v: &json::Val, is_muse_glimmer: bool) -> SamplingParams {
     }
     if let Some(rb) = v.get("reasoning_budget").and_then(|x| x.as_i64()) {
         sp.reasoning_budget = Some(rb);
+    }
+    if let Some(b) = v.get("logit_bias").and_then(parse_logit_bias) {
+        sp.logit_bias = Some(Arc::new(b));
+        sp.bias_answer_only = v.get("logit_bias_scope").and_then(|x| x.as_str()) == Some("answer");
     }
     if let Some(stops) = v.get("stop") {
         if let Some(s) = stops.as_str() {
@@ -1131,12 +1157,39 @@ fn generate_for_prompt(
             && !want_mtp
             && state.model.opts.spec_draft_n_max > 0
             && matches!(state.model.opts.spec_type, SpecType::Ngram | SpecType::DraftMtp | SpecType::DraftDFlash);
-        let is_greedy = params.temperature <= 1e-5;
+        let is_muse = state.model.cfg.arch.is_muse_glimmer() || state.model.tok.eom_id.is_some();
+        let is_gemma4 = state.model.cfg.arch.is_gemma4();
+        let (think_end_tok, mut close_seq) = if is_muse {
+            (
+                state.model.tok.eom_id,
+                state.model.tok.encode("<|eom|><|start|>assistant ", false),
+            )
+        } else if is_gemma4 {
+            (
+                state.model.tok.token_to_id.get("<channel|>").copied().or(state.model.tok.think_end_id),
+                state.model.tok.encode("\n<channel|>", false),
+            )
+        } else {
+            (
+                state.model.tok.think_end_id,
+                state.model.tok.encode("\n</think>\n", false),
+            )
+        };
+        if close_seq.is_empty() {
+            if let Some(tid) = think_end_tok {
+                close_seq.push(tid);
+            }
+        }
+        // The DFlash2 tree has no single line of drafts to cut, so there the bias always applies.
+        let pause_bias = |in_think: bool| think_end_tok.filter(|_| in_think && params.bias_answer_only && !want_dflash);
+        let mut now = params.clone();
+        now.bias_paused_until = pause_bias(started_in_think);
+        let is_greedy = now.is_greedy();
 
         let (first_id_opt, first_topk, mut logits) = state.model.eval_tokens_prefill_with_params(
             &mut slot,
             eval_slice,
-            Some(params),
+            Some(&now),
             !is_greedy || !use_gpu_stream,
             use_gpu_stream && want_mtp,
         );
@@ -1198,29 +1251,6 @@ fn generate_for_prompt(
         };
 
         let mut sampler = Sampler::new(params.seed);
-        let is_muse = state.model.cfg.arch.is_muse_glimmer() || state.model.tok.eom_id.is_some();
-        let is_gemma4 = state.model.cfg.arch.is_gemma4();
-        let (think_end_tok, mut close_seq) = if is_muse {
-            (
-                state.model.tok.eom_id,
-                state.model.tok.encode("<|eom|><|start|>assistant ", false),
-            )
-        } else if is_gemma4 {
-            (
-                state.model.tok.token_to_id.get("<channel|>").copied().or(state.model.tok.think_end_id),
-                state.model.tok.encode("\n<channel|>", false),
-            )
-        } else {
-            (
-                state.model.tok.think_end_id,
-                state.model.tok.encode("\n</think>\n", false),
-            )
-        };
-        if close_seq.is_empty() {
-            if let Some(tid) = think_end_tok {
-                close_seq.push(tid);
-            }
-        }
         let mut guard = ThinkingGuard::new(
             started_in_think,
             params.reasoning_budget,
@@ -1242,9 +1272,9 @@ fn generate_for_prompt(
             } else if is_greedy {
                 first_id_opt.unwrap_or(0)
             } else if !first_topk.is_empty() {
-                sampler.sample_from_topk(&first_topk, params)
+                sampler.sample_from_topk(&first_topk, &now)
             } else {
-                sampler.sample(&mut logits, &history, params)
+                sampler.sample(&mut logits, &history, &now)
             };
             let mut utf8_dec = crate::tokenizer::Utf8StreamDecoder::default();
             let emit_tok = |tid: u32, utf8_dec: &mut crate::tokenizer::Utf8StreamDecoder, raw_text: &mut String, gen_ids: &mut Vec<u32>, history: &mut Vec<u32>, slot: &mut crate::kv_cache::Slot, guard: &mut ThinkingGuard, on_delta: &mut Option<&mut dyn FnMut(&str)>, finish_reason: &mut &str| -> bool {
@@ -1281,8 +1311,9 @@ fn generate_for_prompt(
                 record_live_gen(slot.n_decoded, slot.n_past, draft_proposed, draft_accepted, true);
                 if !stop0 {
                     while gen_ids.len() < max_gen && slot.n_past < slot.n_ctx {
+                        now.bias_paused_until = pause_bias(guard.in_think);
                         if let Some(forced) = guard.next_forced() {
-                            let _ = state.model.eval_single_sampled(&mut slot, cur_tok, &mut sampler, &history, params);
+                            let _ = state.model.eval_single_sampled(&mut slot, cur_tok, &mut sampler, &history, &now);
                             cur_tok = forced;
                             let stp = emit_tok(cur_tok, &mut utf8_dec, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason);
                             record_live_gen(slot.n_decoded, slot.n_past, draft_proposed, draft_accepted, true);
@@ -1298,7 +1329,7 @@ fn generate_for_prompt(
                                 state.model.opts.spec_draft_n_max,
                                 &mut sampler,
                                 &history,
-                                params,
+                                &now,
                             )
                         } else if want_mtp {
                             state.model.gpu_mtp_step_with_sampler(
@@ -1307,7 +1338,7 @@ fn generate_for_prompt(
                                 state.model.opts.spec_draft_n_max,
                                 &mut sampler,
                                 &history,
-                                params,
+                                &now,
                             )
                         } else if want_ngram {
                             state.model.gpu_ngram_step_with_sampler(
@@ -1316,10 +1347,10 @@ fn generate_for_prompt(
                                 state.model.opts.spec_draft_n_max,
                                 &mut sampler,
                                 &history,
-                                params,
+                                &now,
                             )
                         } else {
-                            let no = state.model.eval_single_sampled(&mut slot, cur_tok, &mut sampler, &history, params);
+                            let no = state.model.eval_single_sampled(&mut slot, cur_tok, &mut sampler, &history, &now);
                             Ok((0, 0, no.into_iter().collect()))
                         };
                         match step {
@@ -1380,10 +1411,11 @@ fn generate_for_prompt(
 
         let mut utf8_dec_cpu = crate::tokenizer::Utf8StreamDecoder::default();
         while gen_ids.len() < max_gen && slot.n_past < slot.n_ctx {
+            now.bias_paused_until = pause_bias(guard.in_think);
             let next_id = if let Some(forced) = guard.next_forced() {
                 forced
             } else {
-                sampler.sample(&mut logits, &history, params)
+                sampler.sample(&mut logits, &history, &now)
             };
             guard.observe(next_id);
 
@@ -1444,7 +1476,7 @@ fn generate_for_prompt(
                         .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
                         .map(|(i, _)| i as u32)
                         .unwrap_or(0);
-                    if argmax == d_tok && params.temperature <= 1e-5 {
+                    if argmax == d_tok && now.is_greedy() && Some(d_tok) != now.bias_paused_until {
                         draft_accepted += 1;
                         guard.observe(d_tok);
                         if state.model.tok.is_stop(d_tok) {
@@ -2282,5 +2314,20 @@ mod tests {
         let ui_off = http_req("GET /ui HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
         assert!(ui_off.contains("404 Not Found"));
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn logit_bias_reads_openai_and_llama_cpp_forms() {
+        let read = |s: &str| parse_sampling(&json::parse(s).unwrap(), false).logit_bias;
+        for s in [r#"{"logit_bias":{"5":-100,"9":1.5}}"#, r#"{"logit_bias":[[5,false],[9,1.5]]}"#] {
+            let b = read(s).expect(s);
+            assert!(b.is_banned(5) && !b.is_banned(9));
+        }
+        for s in ["{}", r#"{"logit_bias":{}}"#, r#"{"logit_bias":[]}"#, r#"{"logit_bias":[["x",false],[3]]}"#] {
+            assert!(read(s).is_none(), "{}", s);
+        }
+        let sp = |s: &str| parse_sampling(&json::parse(s).unwrap(), false).bias_answer_only;
+        assert!(sp(r#"{"logit_bias":{"5":-100},"logit_bias_scope":"answer"}"#));
+        assert!(!sp(r#"{"logit_bias":{"5":-100}}"#));
     }
 }

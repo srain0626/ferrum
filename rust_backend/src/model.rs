@@ -2431,7 +2431,7 @@ impl Model {
     }
 
     /// True draft-then-verify batched MTP decode cycle on `GpuStreamPlan` supporting BOTH:
-    /// - greedy (`params.temperature <= 1e-5`): 12-byte on-GPU argmax fast path (zero logit D2H)
+    /// - greedy (`params.is_greedy()`): 12-byte on-GPU argmax fast path (zero logit D2H)
     /// - stochastic (`params.temperature > 1e-5`): exact lossless Leviathan et al. (2023)
     ///   speculative verification against the target `top_k`/`top_p`/`min_p`/`temp` distribution.
     pub fn gpu_mtp_step_with_sampler(
@@ -2587,7 +2587,7 @@ impl Model {
             }
             (Vec::new(), 0.0, 0.0)
         };
-        let _ = &mut drafts;
+        params.cut_drafts(&mut drafts);
 
         // 2. Single batched trunk verification pass over [cur_tok, d1, (d2)]!
         let b_cnt = 1 + drafts.len();
@@ -2613,7 +2613,7 @@ impl Model {
         } else {
             (-1, -1)
         };
-        let is_greedy = params.temperature <= 1e-5;
+        let is_greedy = params.is_greedy();
         let logit_mode = if is_greedy {
             LogitMode::Argmax
         } else if params.can_use_gpu_topk(MAX_GPU_TOPK) {
@@ -2810,7 +2810,7 @@ impl Model {
         history: &[u32],
         params: &crate::sampler::SamplingParams,
     ) -> Option<u32> {
-        if params.temperature <= 1e-5 {
+        if params.is_greedy() {
             let (id, _) = self.eval_single_argmax(slot, token);
             return id;
         }
@@ -4587,7 +4587,7 @@ impl Model {
 
         if !tree_nodes.is_empty()
             && self.cfg.n_experts == 0
-            && params.temperature <= 1e-5
+            && params.is_greedy()
             && std::env::var("FERRUM_DFLASH_NGRAM_GRAFT").ok().as_deref() != Some("0")
         {
             let tail_start = slot.tokens.len().saturating_sub(8191);
@@ -4670,7 +4670,7 @@ impl Model {
             (depths_p, anc_p)
         };
 
-        let is_greedy = params.temperature <= 1e-5;
+        let is_greedy = params.is_greedy();
         let logit_mode = if is_greedy {
             LogitMode::Argmax
         } else if params.can_use_gpu_topk(MAX_GPU_TOPK) {
@@ -4948,12 +4948,13 @@ impl Model {
         }
         let max_d_cap = if slot.has_recurrent { 2 } else { MAX_LOGIT_B - 1 };
         let eff_max = n_draft.min(max_d_cap).min(slot.n_ctx.saturating_sub(pos + 1));
-        let drafts = if eff_max > 0 {
+        let mut drafts = if eff_max > 0 {
             let tail_start = slot.tokens.len().saturating_sub(8191);
             self.propose_ngram_drafts_pair(&slot.tokens[tail_start..], cur_tok, eff_max)
         } else {
             Vec::new()
         };
+        params.cut_drafts(&mut drafts);
         if drafts.is_empty() {
             let no = self.eval_single_sampled(slot, cur_tok, sampler, history, params);
             if let Some(nt) = no {
@@ -4987,7 +4988,7 @@ impl Model {
         }
         let snap0_b = if slot.has_recurrent && b_cnt >= 2 { 0 } else { -1 };
         let snap1_b = if slot.has_recurrent && b_cnt >= 3 { 1 } else { -1 };
-        let is_greedy = params.temperature <= 1e-5;
+        let is_greedy = params.is_greedy();
         let logit_mode = if is_greedy {
             LogitMode::Argmax
         } else if params.can_use_gpu_topk(MAX_GPU_TOPK) {
