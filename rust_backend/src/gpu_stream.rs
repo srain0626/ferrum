@@ -21356,6 +21356,7 @@ impl DualStreamPlan {
     pub fn set_slot_vocab_mask(&self, dev0: &dyn StreamGpuDevice, dev1: &dyn StreamGpuDevice, sid: usize, bits: Option<&[u32]>) {
         match self {
             Self::Tp2(t) => {
+                let _g = t.mu.lock().unwrap();
                 t.ranks[0].set_slot_vocab_mask(dev0, sid, bits);
                 t.ranks[1].set_slot_vocab_mask(dev1, sid, bits);
             }
@@ -21390,6 +21391,7 @@ impl DualStreamPlan {
     ) -> usize {
         match self {
             Self::Tp2(t) => {
+                let _g = t.mu.lock().unwrap();
                 let a = t.ranks[0].fork_slot_prefix(dev0, dst, src, reuse_tokens);
                 let b = t.ranks[1].fork_slot_prefix(dev1, dst, src, reuse_tokens);
                 a.min(b)
@@ -21423,6 +21425,7 @@ impl DualStreamPlan {
     ) -> Option<Vec<crate::ram_cache::RamLayerBlob>> {
         match self {
             Self::Tp2(t) => {
+                let _g = t.mu.lock().unwrap();
                 let mut a = t.ranks[0].snapshot_slot_kv(dev0, 0, sid, n_tokens)?;
                 let b = t.ranks[1].snapshot_slot_kv(dev1, 1, sid, n_tokens)?;
                 a.extend(b);
@@ -21447,6 +21450,7 @@ impl DualStreamPlan {
     ) -> bool {
         match self {
             Self::Tp2(t) => {
+                let _g = t.mu.lock().unwrap();
                 t.ranks[0].restore_slot_kv(dev0, 0, sid, entry, lcp)
                     && t.ranks[1].restore_slot_kv(dev1, 1, sid, entry, lcp)
             }
@@ -21460,6 +21464,7 @@ impl DualStreamPlan {
     pub fn reset_slot_state(&self, dev0: &dyn StreamGpuDevice, dev1: &dyn StreamGpuDevice, sid: usize) {
         match self {
             Self::Tp2(t) => {
+                let _g = t.mu.lock().unwrap();
                 t.ranks[0].reset_slot_state(dev0, sid);
                 t.ranks[1].reset_slot_state(dev1, sid);
             }
@@ -21503,6 +21508,7 @@ impl DualStreamPlan {
     pub fn restore_gpu_snap_ring(&self, dev0: &dyn StreamGpuDevice, dev1: &dyn StreamGpuDevice, sid: usize, snap_idx: usize) {
         match self {
             Self::Tp2(t) => {
+                let _g = t.mu.lock().unwrap();
                 t.ranks[0].restore_gpu_snap_ring_unlocked(dev0, sid, snap_idx);
                 t.ranks[1].restore_gpu_snap_ring_unlocked(dev1, sid, snap_idx);
             }
@@ -21516,6 +21522,7 @@ impl DualStreamPlan {
     pub fn restore_gpu_snap(&self, dev0: &dyn StreamGpuDevice, dev1: &dyn StreamGpuDevice, sid: usize, snap_idx: usize) {
         match self {
             Self::Tp2(t) => {
+                let _g = t.mu.lock().unwrap();
                 t.ranks[0].restore_gpu_snap_unlocked(dev0, sid, snap_idx);
                 t.ranks[1].restore_gpu_snap_unlocked(dev1, sid, snap_idx);
             }
@@ -21555,6 +21562,7 @@ impl DualStreamPlan {
     pub fn set_last_h_from_batch(&self, dev0: &dyn StreamGpuDevice, dev1: &dyn StreamGpuDevice, sid: usize, batch_idx: usize) {
         match self {
             Self::Tp2(t) => {
+                let _g = t.mu.lock().unwrap();
                 t.ranks[0].set_last_h_from_batch_unlocked(dev0, sid, batch_idx);
                 t.ranks[1].set_last_h_from_batch_unlocked(dev1, sid, batch_idx);
             }
@@ -21682,6 +21690,7 @@ impl DualStreamPlan {
     ) {
         match self {
             Self::Tp2(t) => {
+                let _g = t.mu.lock().unwrap();
                 t.ranks[0].compact_tree_kv_and_taps_unlocked(dev0, slot_id, pos0, accepted_b);
                 t.ranks[1].compact_tree_kv_and_taps_unlocked(dev1, slot_id, pos0, accepted_b);
             }
@@ -21746,6 +21755,7 @@ impl DualStreamPlan {
     ) -> bool {
         match self {
             Self::Tp2(t) => {
+                let _g = t.mu.lock().unwrap();
                 t.ranks[0].fork_slot_recurrent_gpu(dev0, dst, src)
                     && t.ranks[1].fork_slot_recurrent_gpu(dev1, dst, src)
             }
@@ -21766,6 +21776,7 @@ impl DualStreamPlan {
     ) -> bool {
         match self {
             Self::Tp2(t) => {
+                let _g = t.mu.lock().unwrap();
                 t.ranks[0].fork_slot_exact_gpu(dev0, dst, src, exact_tokens)
                     && t.ranks[1].fork_slot_exact_gpu(dev1, dst, src, exact_tokens)
             }
@@ -37790,6 +37801,87 @@ mod tests {
                 }
                 assert_eq!(&emitted[i][..14], &tp_ref_tokens[i][..14], "TP2 v0.29 spec parity mismatch slot {}", i);
             }
+            // v0.29.1 regression test: concurrent slot arrival (`reset_slot_state` + `set_slot_vocab_mask`)
+            // on slot 2 MUST serialize on `Tp2StreamPlan::mu` with batched MTP + spec verify on slots [0, 1].
+            let all_ones = vec![u32::MAX; (v + 31) / 32];
+            let done_race = std::sync::atomic::AtomicBool::new(false);
+            let tp_ref_for_threads = &tp_bat;
+            let done_ref = &done_race;
+            let mask_ref = &all_ones;
+            let mut race_pos = [pos[0], pos[1]];
+            let mut race_cur = [cur[0], cur[1]];
+            std::thread::scope(|s| {
+                let bg = s.spawn(move || {
+                    for _ in 0..12 {
+                        tp_ref_for_threads.reset_slot_state(dev, d1_ref, 2);
+                        tp_ref_for_threads.set_slot_vocab_mask(dev, d1_ref, 2, Some(mask_ref));
+                        if done_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                });
+                for _ in 0..6 {
+                    let c0 = tok_emb(race_cur[0]);
+                    let c1 = tok_emb(race_cur[1]);
+                    let dreqs = [
+                        MtpSlotDraftIn {
+                            slot_id: 0,
+                            refresh_embs: &[],
+                            refresh_h_idx: &[],
+                            refresh_pos0: 0,
+                            cur_emb: &c0,
+                            cur_pos: race_pos[0] - 1,
+                            n_draft: 1,
+                            want_draft: true,
+                            refresh_cur_kv_only: false,
+                        },
+                        MtpSlotDraftIn {
+                            slot_id: 1,
+                            refresh_embs: &[],
+                            refresh_h_idx: &[],
+                            refresh_pos0: 0,
+                            cur_emb: &c1,
+                            cur_pos: race_pos[1] - 1,
+                            n_draft: 1,
+                            want_draft: true,
+                            refresh_cur_kv_only: false,
+                        },
+                    ];
+                    let ds = tp_ref_for_threads.mtp_refresh_and_draft_multi_slot(dev, d1_ref, &dreqs).unwrap();
+                    let b_counts = [1 + ds[0].0.len(), 1 + ds[1].0.len()];
+                    let mut emb_all = Vec::new();
+                    emb_all.extend_from_slice(&c0);
+                    for &dt in &ds[0].0 { emb_all.extend_from_slice(&tok_emb(dt)); }
+                    emb_all.extend_from_slice(&c1);
+                    for &dt in &ds[1].0 { emb_all.extend_from_slice(&tok_emb(dt)); }
+                    let tout = tp_ref_for_threads.forward_multi_slot_spec_batch(
+                        dev, d1_ref, &[0, 1], &race_pos, &b_counts, &[0, 1], &emb_all, &[], LogitMode::Argmax,
+                    ).unwrap();
+                    assert_eq!(tout.argmax_ids.len(), b_counts[0] + b_counts[1]);
+                    // Keep rollback safe even under concurrent race test: restore snap 0 when draft rejected.
+                    let mut ro = 0usize;
+                    for i in 0..2 {
+                        let bc = b_counts[i];
+                        let am = &tout.argmax_ids[ro..ro + bc];
+                        ro += bc;
+                        if !ds[i].0.is_empty() && am[0] == ds[i].0[0] {
+                            race_cur[i] = am[1];
+                            race_pos[i] += 2;
+                        } else {
+                            if bc > 1 {
+                                tp_ref_for_threads.restore_gpu_snap(dev, d1_ref, i, i);
+                                tp_ref_for_threads.set_last_h_from_batch(dev, d1_ref, i, 0);
+                            }
+                            race_cur[i] = am[0];
+                            race_pos[i] += 1;
+                        }
+                    }
+                    dev.raw_stream_sync().unwrap();
+                    d1_ref.raw_stream_sync().unwrap();
+                }
+                done_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                bg.join().unwrap();
+            });
             tp_bat.free_all(dev, d1_ref);
         }
         let _ = std::fs::remove_file(&path);
