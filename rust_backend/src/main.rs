@@ -60,7 +60,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.28.1";
+pub const FERRUM_VERSION: &str = "0.29.0";
 
 fn print_help() {
     println!(
@@ -78,7 +78,7 @@ fn print_help() {
            ferrum continuum|ctm init|status|compile|record|scope|recall|checkpoint|mcp-serve|run
            ferrum tui [-c ferrum-harness.json] [--once]\n\
            ferrum sh [-c \"<command>\"] [--cwd <dir>] [--timeout <sec>]\n\
-           ferrum ota check|apply|daemon|status|distill-mtp [-c ota.json]   (OTA & 2-gate MTP distill)\n\
+           ferrum ota check|apply|daemon|status|distill-mtp [-c ota.json] [--gpu]   (OTA & 2-gate MTP distill)\n\
            ferrum flywheel status|export|flush|mix [--dir DIR] [--out OUT]  (token-recycling flywheel)\n\
            ferrum mtp-distill -m <base.gguf> --flywheel-dir <dir> -o <patch.gguf> [--steps N]\n\
            ferrum lora-train -m <base.gguf> --train <sft.jsonl> [--val val.jsonl] -o <lora.gguf>\n\

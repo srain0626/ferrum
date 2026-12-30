@@ -1473,6 +1473,9 @@ pub struct Gateway {
     autotune_now: AtomicBool,
     reload_now: AtomicBool,
     drain_now: AtomicBool,
+    pause_now: AtomicBool,
+    resume_now: AtomicBool,
+    paused: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -1510,6 +1513,9 @@ impl Gateway {
             autotune_now: AtomicBool::new(false),
             reload_now: AtomicBool::new(false),
             drain_now: AtomicBool::new(false),
+            pause_now: AtomicBool::new(false),
+            resume_now: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         })
     }
@@ -1574,6 +1580,7 @@ impl Gateway {
         let mut st = self.status.lock().map(|g| g.clone()).unwrap_or_default();
         sset(&mut st, "mode", jsv(if self.mode() == GwMode::Run { "run" } else { "hold" }));
         sset(&mut st, "phase", jsv(&self.phase()));
+        sset(&mut st, "paused", json::Val::Bool(self.paused.load(Ordering::Relaxed)));
         sset(&mut st, "in_flight", jnv(self.in_flight() as f64));
         sset(&mut st, "served", jnv(self.served.load(Ordering::Relaxed) as f64));
         sset(&mut st, "held", jnv(self.held.load(Ordering::Relaxed) as f64));
@@ -1622,7 +1629,7 @@ fn handle_control(gw: &Gateway, client: &mut TcpStream, method: &str, path: &str
     let local = peer.ip().is_loopback();
     match (method, path) {
         ("GET", "/ota/status") => write_simple(client, 200, "OK", &gw.status_json()),
-        ("POST", "/ota/check") | ("POST", "/ota/reinstall") | ("POST", "/ota/handoff") | ("POST", "/ota/autotune") | ("POST", "/ota/reload") | ("POST", "/ota/drain") if !local => {
+        ("POST", "/ota/check") | ("POST", "/ota/reinstall") | ("POST", "/ota/handoff") | ("POST", "/ota/autotune") | ("POST", "/ota/reload") | ("POST", "/ota/drain") | ("POST", "/ota/pause") | ("POST", "/ota/resume") if !local => {
             write_simple(client, 403, "Forbidden", r#"{"error":"control endpoints are loopback-only"}"#)
         }
         ("POST", "/ota/check") => {
@@ -1648,6 +1655,14 @@ fn handle_control(gw: &Gateway, client: &mut TcpStream, method: &str, path: &str
         ("POST", "/ota/drain") => {
             gw.drain_now.store(true, Ordering::SeqCst);
             write_simple(client, 202, "Accepted", r#"{"queued":"drain"}"#)
+        }
+        ("POST", "/ota/pause") => {
+            gw.pause_now.store(true, Ordering::SeqCst);
+            write_simple(client, 202, "Accepted", r#"{"queued":"pause"}"#)
+        }
+        ("POST", "/ota/resume") => {
+            gw.resume_now.store(true, Ordering::SeqCst);
+            write_simple(client, 202, "Accepted", r#"{"queued":"resume"}"#)
         }
         _ => write_simple(client, 404, "Not Found", r#"{"error":"unknown ota endpoint"}"#),
     }
@@ -3529,8 +3544,91 @@ pub fn run_daemon(cfg: &OtaConfig, cli_args: &[String]) -> i32 {
     let mut last_cfg_poll = Instant::now();
     let mut manual_autotune = false;
     let mut next_autotune_try = Instant::now() + Duration::from_secs(3);
+    let mut paused_until: Option<Instant> = None;
     loop {
         std::thread::sleep(Duration::from_millis(500));
+
+        if gw.pause_now.swap(false, Ordering::SeqCst) {
+            paused_until = Some(Instant::now() + Duration::from_secs(600));
+            if !gw.paused.load(Ordering::Relaxed) {
+                gw.set_mode(GwMode::Hold);
+                gw.set_phase("draining for pause");
+                if gw.in_flight() == 0 && backend_idle_at(&live_cfg, &base, true, &auth).0 {
+                    olog("maintenance pause: stopping backend");
+                    stop_backend(&mut bp, &live_cfg);
+                    gw.paused.store(true, Ordering::SeqCst);
+                    gw.set_phase("paused");
+                    publish(&live_cfg, &gw, &mut st, &bp, &backend_ver);
+                } else {
+                    gw.pause_now.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let lease_expired = paused_until.map(|t| Instant::now() >= t).unwrap_or(false);
+        let want_resume = gw.resume_now.swap(false, Ordering::SeqCst) || lease_expired;
+        if want_resume && gw.paused.swap(false, Ordering::SeqCst) {
+            paused_until = None;
+            if lease_expired {
+                olog("maintenance pause lease expired (600s); resuming backend");
+            } else {
+                olog("maintenance resume requested; starting backend");
+            }
+            let disk_cfg_opt = cfg_path_opt.as_deref().and_then(|cp| load_config(Some(cp)).ok());
+            let load_cfg = disk_cfg_opt.as_ref().unwrap_or(&live_cfg);
+            match start_backend_with_overrides(load_cfg, &binary, &auth, &running_ov.0, &running_ov.1) {
+                Ok(b) => {
+                    bp = b;
+                    if let Some(dc) = disk_cfg_opt {
+                        live_cfg.lora = dc.lora;
+                        live_cfg.mtp_patch = dc.mtp_patch;
+                    }
+                    active_adapter_sig = (live_cfg.lora.clone(), live_cfg.mtp_patch.clone());
+                    sset(&mut st, "last_error", json::Val::Null);
+                    sset(&mut st, "last_reload", jsv(&iso_timestamp_now()));
+                    health_fail = 0;
+                    last_health = Instant::now();
+                    restart_backoff = 5;
+                    gw.set_mode(GwMode::Run);
+                    gw.set_phase("running");
+                }
+                Err(e) => {
+                    olog(&format!("resume start failed, reverting adapters: {}", e));
+                    sset(&mut st, "last_error", jsv(&format!("resume failed: {}", e)));
+                    if let Some(ref cp) = cfg_path_opt {
+                        if let Ok(raw) = fs::read_to_string(cp) {
+                            if let Ok(json::Val::Obj(mut obj)) = json::parse(&raw) {
+                                if live_cfg.lora.is_empty() {
+                                    obj.remove("lora");
+                                } else {
+                                    obj.insert("lora".to_string(), json::Val::Arr(live_cfg.lora.iter().map(|s| jsv(s)).collect()));
+                                }
+                                match live_cfg.mtp_patch {
+                                    Some(ref mp) => { obj.insert("mtp_patch".to_string(), jsv(mp)); }
+                                    None => { obj.remove("mtp_patch"); }
+                                }
+                                let tmp = cp.with_extension("json.revert");
+                                let _ = fs::write(&tmp, format!("{}\n", json::Val::Obj(obj).to_json()));
+                                let _ = fs::rename(&tmp, cp);
+                            }
+                        }
+                    }
+                    if let Ok(b_old) = start_backend_with_overrides(&live_cfg, &binary, &auth, &running_ov.0, &running_ov.1) {
+                        bp = b_old;
+                    }
+                    health_fail = 0;
+                    last_health = Instant::now();
+                    gw.set_mode(GwMode::Run);
+                    gw.set_phase("running");
+                }
+            }
+            publish(&live_cfg, &gw, &mut st, &bp, &backend_ver);
+        }
+
+        if gw.paused.load(Ordering::Relaxed) || gw.phase() == "draining for pause" {
+            last_health = Instant::now();
+            continue;
+        }
 
         if last_health.elapsed() >= Duration::from_secs(5) {
             last_health = Instant::now();
@@ -3539,7 +3637,7 @@ pub fn run_daemon(cfg: &OtaConfig, cli_args: &[String]) -> i32 {
             if healthy {
                 health_fail = 0;
                 restart_backoff = 5;
-                if gw.mode() == GwMode::Hold && !gw.phase().starts_with("draining") && !gw.phase().starts_with("swapping") {
+                if gw.mode() == GwMode::Hold && !gw.phase().starts_with("draining") && !gw.phase().starts_with("swapping") && !gw.paused.load(Ordering::Relaxed) {
                     gw.set_mode(GwMode::Run);
                     gw.set_phase("running");
                 }
@@ -3773,10 +3871,10 @@ fn print_ota_help() {
            ferrum ota status   [-c ota.json]\n\
            ferrum ota autotune [-c ota.json]\n\
            ferrum ota reload   [-c ota.json]\n\
-           ferrum ota distill-mtp [-c ota.json] [--max-records N] [--steps N] [--threads N] [--out PATH] [--dry-run] [--json]\n\
+           ferrum ota distill-mtp [-c ota.json] [--gpu] [--max-records N] [--steps N] [--threads N] [--lr F] [--l2-anchor F] [--out PATH] [--dry-run] [--json]\n\
            ferrum ota gateway  --listen HOST:PORT --backend HOST:PORT\n\
          \n\
-         Daemon control (loopback only): POST /ota/check | /ota/reinstall | /ota/handoff | /ota/autotune | /ota/reload, GET /ota/status"
+         Daemon control (loopback only): POST /ota/check | /ota/reinstall | /ota/handoff | /ota/autotune | /ota/reload | /ota/pause | /ota/resume, GET /ota/status"
     );
 }
 
@@ -3911,10 +4009,43 @@ fn wait_ota_reloaded(gw_base: &str, prev_pid: Option<u64>, timeout: Duration) ->
     }
 }
 
+fn wait_ota_paused(gw_base: &str, timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok((200, body)) = http_plain("GET", &format!("{}/ota/status", gw_base), &[], None, Duration::from_secs(5)) {
+            if let Ok(v) = json::parse(&String::from_utf8_lossy(&body)) {
+                let paused = v.get("paused").and_then(|x| x.as_bool()).unwrap_or(false);
+                let ph = v.get("phase").and_then(|x| x.as_str()).unwrap_or("");
+                if paused && ph == "paused" {
+                    return Ok(());
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for OTA pause (paused=true)".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+struct OtaResumeGuard {
+    gw_base: String,
+    active: bool,
+}
+
+impl Drop for OtaResumeGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = http_plain("POST", &format!("{}/ota/resume", self.gw_base), &[], Some(b"{}"), Duration::from_secs(10));
+        }
+    }
+}
+
 fn bench_mtp_pair(gw_base: &str, api_key: &str) -> Result<(f64, f64), String> {
     let prompts = [
         "Write a production-ready Rust struct `RingQueue<T>` with push, pop, peek, len, and unit tests.",
         "Explain in clear Korean prose how speculative decoding with Multi-Token Prediction preserves greedy output distribution.",
+        "Implement an iterative bottom-up merge sort in Python for a list of integers with O(1) extra metadata per pass and a brief self-test.",
     ];
     let mut hdrs = vec![("Content-Type".to_string(), "application/json".to_string())];
     if !api_key.is_empty() {
@@ -3956,6 +4087,9 @@ fn cli_distill_mtp(
     steps: usize,
     threads: usize,
     out_override: Option<PathBuf>,
+    gpu_mode: bool,
+    lr_override: Option<f32>,
+    l2_anchor_override: Option<f32>,
     dry_run: bool,
     as_json: bool,
 ) -> i32 {
@@ -3981,48 +4115,6 @@ fn cli_distill_mtp(
         })
         .unwrap_or_default();
 
-    let rep = match crate::mtp_distill::run_distill(&crate::mtp_distill::DistillConfig {
-        model_path: PathBuf::from(model_str),
-        flywheel_dir,
-        out_path: out_path.clone(),
-        steps,
-        max_records,
-        cpu_only: true,
-        n_threads: threads.max(1),
-        ..Default::default()
-    }) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("ferrum ota distill-mtp: {}", e);
-            return 1;
-        }
-    };
-
-    let mut out = State::new();
-    sset(&mut out, "records_loaded", json::Val::Num(rep.records_loaded as f64));
-    sset(&mut out, "samples_used", json::Val::Num(rep.samples_used as f64));
-    sset(&mut out, "train_count", json::Val::Num(rep.train_count as f64));
-    sset(&mut out, "val_count", json::Val::Num(rep.val_count as f64));
-    sset(&mut out, "train_loss_before", json::Val::Num(rep.train_loss_before));
-    sset(&mut out, "train_loss_after", json::Val::Num(rep.train_loss_after));
-    sset(&mut out, "val_loss_before", json::Val::Num(rep.val_loss_before));
-    sset(&mut out, "val_loss_after", json::Val::Num(rep.val_loss_after));
-    sset(&mut out, "val_win_before", json::Val::Num(rep.val_win_before));
-    sset(&mut out, "val_win_after", json::Val::Num(rep.val_win_after));
-    sset(&mut out, "val_gate_promoted", json::Val::Bool(rep.promoted));
-    sset(&mut out, "out_path", jsv(&out_path.display().to_string()));
-
-    if dry_run {
-        sset(&mut out, "status", jsv("dry_run_ok"));
-        println!("{}", json::Val::Obj(out).to_json());
-        return 0;
-    }
-    if !rep.promoted || !rep.wrote_patch {
-        sset(&mut out, "status", jsv("rejected_val_gate"));
-        println!("{}", json::Val::Obj(out).to_json());
-        return 0;
-    }
-
     let gw_port = cfg
         .listen
         .as_deref()
@@ -4036,6 +4128,99 @@ fn cli_distill_mtp(
         .and_then(|v| v.get("phase").and_then(|x| x.as_str()).map(|s| s == "running"))
         .unwrap_or(false);
 
+    let mut pre_base: Option<(f64, f64)> = None;
+    let mut resume_guard = OtaResumeGuard { gw_base: gw_base.clone(), active: false };
+    let mut paused_for_gpu = false;
+    if gpu_mode && daemon_live {
+        if !dry_run {
+            match bench_mtp_pair(&gw_base, &api_key) {
+                Ok(x) => pre_base = Some(x),
+                Err(e) => {
+                    eprintln!("ferrum ota distill-mtp: pre-pause baseline probe failed: {}", e);
+                    return 1;
+                }
+            }
+        }
+        let _ = http_plain("POST", &format!("{}/ota/pause", gw_base), &[], Some(b"{}"), Duration::from_secs(10));
+        resume_guard.active = true;
+        if let Err(e) = wait_ota_paused(&gw_base, Duration::from_secs(120)) {
+            eprintln!("ferrum ota distill-mtp: {}", e);
+            return 1;
+        }
+        paused_for_gpu = true;
+    }
+
+    let mut dcfg = crate::mtp_distill::DistillConfig {
+        model_path: PathBuf::from(model_str),
+        flywheel_dir,
+        out_path: out_path.clone(),
+        steps,
+        max_records,
+        cpu_only: !gpu_mode,
+        n_threads: threads.max(1),
+        ..Default::default()
+    };
+    if let Some(lr) = lr_override {
+        dcfg.lr = lr;
+    }
+    if let Some(l2) = l2_anchor_override {
+        dcfg.l2_anchor = l2;
+    }
+
+    let t_distill = Instant::now();
+    let rep = match crate::mtp_distill::run_distill(&dcfg) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ferrum ota distill-mtp: {}", e);
+            if paused_for_gpu {
+                resume_guard.active = false;
+                let _ = http_plain("POST", &format!("{}/ota/resume", gw_base), &[], Some(b"{}"), Duration::from_secs(10));
+                let _ = wait_ota_reloaded(&gw_base, None, Duration::from_secs(180));
+            }
+            return 1;
+        }
+    };
+    let distill_wall_s = (t_distill.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+
+    let mut out = State::new();
+    sset(&mut out, "gpu_mode", json::Val::Bool(gpu_mode));
+    sset(&mut out, "distill_wall_s", json::Val::Num(distill_wall_s));
+    sset(&mut out, "records_loaded", json::Val::Num(rep.records_loaded as f64));
+    sset(&mut out, "samples_used", json::Val::Num(rep.samples_used as f64));
+    sset(&mut out, "train_count", json::Val::Num(rep.train_count as f64));
+    sset(&mut out, "val_count", json::Val::Num(rep.val_count as f64));
+    sset(&mut out, "train_loss_before", json::Val::Num(rep.train_loss_before));
+    sset(&mut out, "train_loss_after", json::Val::Num(rep.train_loss_after));
+    sset(&mut out, "val_loss_before", json::Val::Num(rep.val_loss_before));
+    sset(&mut out, "val_loss_after", json::Val::Num(rep.val_loss_after));
+    sset(&mut out, "val_win_before", json::Val::Num(rep.val_win_before));
+    sset(&mut out, "val_win_after", json::Val::Num(rep.val_win_after));
+    sset(&mut out, "val_gate_promoted", json::Val::Bool(rep.promoted));
+    sset(&mut out, "out_path", jsv(&out_path.display().to_string()));
+
+    let resume_wait = |guard: &mut OtaResumeGuard| -> bool {
+        guard.active = false;
+        let _ = http_plain("POST", &format!("{}/ota/resume", gw_base), &[], Some(b"{}"), Duration::from_secs(10));
+        wait_ota_reloaded(&gw_base, None, Duration::from_secs(180)).unwrap_or(false)
+    };
+
+    if dry_run {
+        if paused_for_gpu {
+            let _ = resume_wait(&mut resume_guard);
+        }
+        sset(&mut out, "status", jsv("dry_run_ok"));
+        println!("{}", json::Val::Obj(out).to_json());
+        return 0;
+    }
+    if !rep.promoted || !rep.wrote_patch {
+        if paused_for_gpu {
+            let _ = resume_wait(&mut resume_guard);
+        }
+        sset(&mut out, "status", jsv("rejected_val_gate"));
+        println!("{}", json::Val::Obj(out).to_json());
+        return 0;
+    }
+
     if !daemon_live || cfg_path.is_none() {
         sset(&mut out, "status", jsv("promoted_val_gate_no_daemon"));
         println!("{}", json::Val::Obj(out).to_json());
@@ -4045,32 +4230,49 @@ fn cli_distill_mtp(
     let orig_txt = match fs::read_to_string(cfg_file) {
         Ok(t) => t,
         Err(e) => {
+            if paused_for_gpu {
+                let _ = resume_wait(&mut resume_guard);
+            }
             eprintln!("ferrum ota distill-mtp: read config failed: {}", e);
             return 1;
         }
     };
-    let (base_tg, base_acc) = match bench_mtp_pair(&gw_base, &api_key) {
-        Ok(x) => x,
-        Err(e) => {
-            eprintln!("ferrum ota distill-mtp: baseline probe failed: {}", e);
-            return 1;
+    let (base_tg, base_acc) = if let Some(b) = pre_base {
+        b
+    } else {
+        match bench_mtp_pair(&gw_base, &api_key) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("ferrum ota distill-mtp: baseline probe failed: {}", e);
+                return 1;
+            }
         }
     };
     sset(&mut out, "base_mean_tg", json::Val::Num((base_tg * 100.0).round() / 100.0));
     sset(&mut out, "base_accept_rate", json::Val::Num((base_acc * 10000.0).round() / 10000.0));
 
     let Ok(json::Val::Obj(mut cfg_obj)) = json::parse(&orig_txt) else {
+        if paused_for_gpu {
+            let _ = resume_wait(&mut resume_guard);
+        }
         eprintln!("ferrum ota distill-mtp: config JSON invalid");
         return 1;
     };
     cfg_obj.insert("mtp_patch".to_string(), jsv(&out_path.display().to_string()));
     if let Err(e) = atomic_write_str(cfg_file, &json::Val::Obj(cfg_obj).to_json()) {
+        if paused_for_gpu {
+            let _ = resume_wait(&mut resume_guard);
+        }
         eprintln!("ferrum ota distill-mtp: write config failed: {}", e);
         return 1;
     }
-    let prev_pid = read_ota_backend_pid(&gw_base);
-    let _ = http_plain("POST", &format!("{}/ota/reload", gw_base), &[], Some(b"{}"), Duration::from_secs(10));
-    let reload_ok = wait_ota_reloaded(&gw_base, prev_pid, Duration::from_secs(180)).unwrap_or(false);
+    let reload_ok = if paused_for_gpu {
+        resume_wait(&mut resume_guard)
+    } else {
+        let prev_pid = read_ota_backend_pid(&gw_base);
+        let _ = http_plain("POST", &format!("{}/ota/reload", gw_base), &[], Some(b"{}"), Duration::from_secs(10));
+        wait_ota_reloaded(&gw_base, prev_pid, Duration::from_secs(180)).unwrap_or(false)
+    };
     let (cand_tg, cand_acc) = if reload_ok {
         bench_mtp_pair(&gw_base, &api_key).unwrap_or((0.0, 0.0))
     } else {
@@ -4082,7 +4284,7 @@ fn cli_distill_mtp(
 
     let keep = reload_ok
         && (cand_tg >= base_tg * 1.005
-            || (cand_acc > base_acc + 0.01 && cand_tg >= base_tg * 0.99));
+            || (cand_acc >= base_acc + 0.005 && cand_tg >= base_tg * 0.995));
     if keep {
         sset(&mut out, "status", jsv("promoted_ab_gate"));
     } else {
@@ -4095,7 +4297,8 @@ fn cli_distill_mtp(
     if as_json {
         println!("{}", json::Val::Obj(out).to_json());
     } else {
-        println!("distill-mtp status={} val_loss={:.4}->{:.4} val_win={:.3}->{:.3} tg={:.2}->{:.2} acc={:.3}->{:.3}",
+        println!("distill-mtp gpu={} wall={:.2}s status={} val_loss={:.4}->{:.4} val_win={:.3}->{:.3} tg={:.2}->{:.2} acc={:.3}->{:.3}",
+            gpu_mode, distill_wall_s,
             out.get("status").and_then(|v| v.as_str()).unwrap_or(""),
             rep.val_loss_before, rep.val_loss_after,
             rep.val_win_before, rep.val_win_after,
@@ -4116,6 +4319,9 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut distill_steps: usize = 80;
     let mut distill_threads: usize = 8;
     let mut distill_out: Option<PathBuf> = None;
+    let mut distill_gpu = false;
+    let mut distill_lr: Option<f32> = None;
+    let mut distill_l2: Option<f32> = None;
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -4163,6 +4369,15 @@ pub fn run_cli(args: &[String]) -> i32 {
             "--out" => {
                 i += 1;
                 distill_out = args.get(i).map(PathBuf::from);
+            }
+            "--gpu" => distill_gpu = true,
+            "--lr" => {
+                i += 1;
+                distill_lr = args.get(i).and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.0);
+            }
+            "--l2-anchor" => {
+                i += 1;
+                distill_l2 = args.get(i).and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 0.0);
             }
             _ => {}
         }
@@ -4258,6 +4473,9 @@ pub fn run_cli(args: &[String]) -> i32 {
             distill_steps,
             distill_threads,
             distill_out,
+            distill_gpu,
+            distill_lr,
+            distill_l2,
             dry,
             as_json,
         ),

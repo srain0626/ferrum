@@ -1000,6 +1000,23 @@ pub fn priority_tier(name: &str) -> u8 {
     priority_tier_with_tied(name, false)
 }
 
+pub fn dyn_batch_mtp_enabled() -> bool {
+    !matches!(
+        std::env::var("FERRUM_DYN_BATCH_MTP").ok().as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+pub struct DynSpecSlotReq<'a> {
+    pub slot: &'a mut Slot,
+    pub cur_tok: u32,
+    pub n_draft: usize,
+    pub want_mtp_kv: bool,
+    pub sampler: &'a mut crate::sampler::Sampler,
+    pub history: &'a [u32],
+    pub params: &'a crate::sampler::SamplingParams,
+}
+
 impl Model {
     pub fn load<P: AsRef<Path>>(
         path: P,
@@ -3365,6 +3382,522 @@ impl Model {
         slot.ple_token_hist.extend_from_slice(&out_toks[..keep_b - 1]);
         slot.n_past = pos + keep_b;
         Ok((draft_proposed, accepted, out_toks))
+    }
+
+    /// Batched multi-slot speculative MTP decode + verification inside ONE atomic GPU step guard.
+    /// Shares trunk & MTP weights across `K` heterogeneous-position requests while keeping per-slot
+    /// DeltaNet/PLE snapshots strictly disjoint (zero extra VRAM bytes).
+    pub fn gpu_mtp_multi_slot_step(
+        &self,
+        reqs: &mut [DynSpecSlotReq<'_>],
+    ) -> Result<Vec<(usize, usize, Vec<u32>)>, String> {
+        let k_cnt = reqs.len();
+        if k_cnt == 0 {
+            return Ok(Vec::new());
+        }
+        if k_cnt == 1 {
+            let r = &mut reqs[0];
+            if r.n_draft == 0 && !r.want_mtp_kv {
+                let mut lm = if r.params.temperature <= 1e-5 && r.params.repeat_penalty <= 1.0001 {
+                    LogitMode::Argmax
+                } else if r.params.can_use_gpu_topk(MAX_GPU_TOPK) {
+                    LogitMode::TopK(r.params.top_k.max(1).min(MAX_GPU_TOPK))
+                } else {
+                    LogitMode::Full
+                };
+                if r.params.temperature <= 1e-5 && r.params.repeat_penalty > 1.0001 {
+                    lm = LogitMode::Full;
+                }
+                let out = self.forward_multi_slot_batch(&mut [&mut *r.slot], &[r.cur_tok], &[false], lm)?;
+                let tok = if let Some(&id) = out.argmax_ids.first() {
+                    id
+                } else if let Some(tk) = out.topk.first() {
+                    if r.params.temperature <= 1e-5 { tk[0].0 } else { r.sampler.sample_from_topk(tk, r.params) }
+                } else {
+                    let mut lg = out.logits;
+                    r.sampler.sample(&mut lg, r.history, r.params)
+                };
+                return Ok(vec![(0, 0, vec![tok])]);
+            }
+            let one = self.gpu_mtp_step_with_sampler(
+                r.slot, r.cur_tok, r.n_draft, r.sampler, r.history, r.params,
+            )?;
+            return Ok(vec![one]);
+        }
+
+        let ppn_devs = self.stream_gpu_list();
+        let ppn_ctx = self.ppn_stream.as_ref().zip(ppn_devs.as_deref());
+        let dual_ctx = self.dual_stream.as_ref().zip(self.stream_gpu_pair());
+        let single_ctx = self.gpu_stream.as_ref().zip(self.stream_gpu());
+        if ppn_ctx.is_none() && dual_ctx.is_none() && single_ctx.is_none() {
+            return Err("gpu_stream unavailable".to_string());
+        }
+        for r in reqs.iter() {
+            if r.slot.n_past >= r.slot.n_ctx {
+                return Err("invalid slot pos for multi-slot mtp step".to_string());
+            }
+        }
+        let d = self.cfg.n_embd;
+        let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
+        let has_ple = self.tinfo("per_layer_token_embd.weight").is_some();
+        let has_mtp = self.cfg.n_nextn_layers > 0 && self.cfg.arch.is_qwen4();
+        let spec_on = dyn_batch_mtp_enabled();
+
+        let _dual_guard = if dual_ctx.is_some() || ppn_ctx.is_some() {
+            Some(self.dual_step_mu.lock().unwrap())
+        } else {
+            None
+        };
+        let step_guard = if dual_ctx.is_none() && ppn_ctx.is_none() {
+            single_ctx.map(|(plan, _)| plan.lock_decode_step())
+        } else {
+            None
+        };
+
+        let n_snaps = if let Some((ppn, _)) = ppn_ctx {
+            ppn.num_dev_snaps()
+        } else if let Some((dual, _)) = dual_ctx {
+            dual.num_dev_snaps()
+        } else if let Some(sg) = step_guard.as_ref() {
+            sg.num_dev_snaps()
+        } else {
+            0
+        };
+
+        // 1. Fair EMA-priority allocation of disjoint device snapshot slots (`0..n_snaps`).
+        let mut alloc_draft = vec![0usize; k_cnt];
+        let mut refresh_cur_kv_only = vec![false; k_cnt];
+        let mut order: Vec<usize> = (0..k_cnt).collect();
+        order.sort_by(|&a, &b| {
+            reqs[b].slot.mtp_accept_ema
+                .partial_cmp(&reqs[a].slot.mtp_accept_ema)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.cmp(&b))
+        });
+        let mut rem_snaps = n_snaps;
+        let mut rem_rows = crate::gpu_stream::MAX_LOGIT_B.saturating_sub(k_cnt);
+        if spec_on && has_mtp {
+            for &idx in &order {
+                let r = &reqs[idx];
+                if r.n_draft >= 1 && r.want_mtp_kv && r.slot.n_past > 0 && r.slot.n_past + 2 <= r.slot.n_ctx && rem_snaps > 0 && rem_rows > 0 {
+                    alloc_draft[idx] = 1;
+                    rem_snaps -= 1;
+                    rem_rows -= 1;
+                }
+            }
+            for &idx in &order {
+                let r = &reqs[idx];
+                if alloc_draft[idx] == 1 && r.n_draft >= 2 && r.slot.n_past + 3 <= r.slot.n_ctx && rem_snaps > 0 && rem_rows > 0 {
+                    alloc_draft[idx] = 2;
+                    rem_snaps -= 1;
+                    rem_rows -= 1;
+                }
+            }
+        }
+        let mut snap_indices = vec![-1i32; k_cnt];
+        let mut next_snap = 0i32;
+        for i in 0..k_cnt {
+            if alloc_draft[i] > 0 {
+                snap_indices[i] = next_snap;
+                next_snap += alloc_draft[i] as i32;
+            } else if has_mtp && reqs[i].want_mtp_kv && reqs[i].slot.n_past > 0 {
+                refresh_cur_kv_only[i] = true;
+            }
+        }
+
+        // 2. Stage embeddings, pending MTP refresh rows, and base PLE token rows.
+        let mut positions = Vec::with_capacity(k_cnt);
+        let mut slot_ids = Vec::with_capacity(k_cnt);
+        let mut base_hist_lens = Vec::with_capacity(k_cnt);
+        let mut cur_embs: Vec<Vec<f32>> = Vec::with_capacity(k_cnt);
+        let mut cur_ples: Vec<Vec<f32>> = Vec::with_capacity(k_cnt);
+        let mut r_embs_all: Vec<Vec<f32>> = Vec::with_capacity(k_cnt);
+        let mut r_h_idx_all: Vec<Vec<usize>> = Vec::with_capacity(k_cnt);
+        let mut r_pos0_all: Vec<usize> = Vec::with_capacity(k_cnt);
+        for (i, r) in reqs.iter_mut().enumerate() {
+            positions.push(r.slot.n_past);
+            slot_ids.push(r.slot.id);
+            let mut ce = vec![0.0f32; d];
+            self.embed_row(r.cur_tok, &mut ce);
+            cur_embs.push(ce);
+            let mut re_v = Vec::new();
+            let mut rh_v = Vec::new();
+            let rp0 = r.slot.pending_mtp_refresh.first().map(|x| x.2).unwrap_or(0);
+            if has_mtp && (alloc_draft[i] > 0 || refresh_cur_kv_only[i]) {
+                for &(rtok, rh_idx, _rpos) in &r.slot.pending_mtp_refresh {
+                    let mut re = vec![0.0f32; d];
+                    self.embed_row(rtok, &mut re);
+                    re_v.extend_from_slice(&re);
+                    rh_v.push(rh_idx);
+                }
+            }
+            r.slot.pending_mtp_refresh.clear();
+            r_embs_all.push(re_v);
+            r_h_idx_all.push(rh_v);
+            r_pos0_all.push(rp0);
+
+            base_hist_lens.push(r.slot.ple_token_hist.len());
+            r.slot.ple_token_hist.push(r.cur_tok);
+            let mut cp = if has_ple { vec![0.0f32; ple_in_dim] } else { Vec::new() };
+            if has_ple {
+                self.gather_ple_row(&r.slot.ple_token_hist, &mut cp);
+            }
+            cur_ples.push(cp);
+        }
+
+        // 3. ONE batched MTP refresh + Draft pass across all slots (with zero `blk.40` KV holes!).
+        let need_mtp_call = (0..k_cnt).any(|i| alloc_draft[i] > 0 || refresh_cur_kv_only[i] || !r_h_idx_all[i].is_empty());
+        let mut draft_outs = if need_mtp_call {
+            let draft_reqs: Vec<crate::gpu_stream::MtpSlotDraftIn<'_>> = (0..k_cnt)
+                .map(|i| crate::gpu_stream::MtpSlotDraftIn {
+                    slot_id: slot_ids[i],
+                    refresh_embs: &r_embs_all[i],
+                    refresh_h_idx: &r_h_idx_all[i],
+                    refresh_pos0: r_pos0_all[i],
+                    cur_emb: &cur_embs[i],
+                    cur_pos: positions[i].saturating_sub(1),
+                    n_draft: alloc_draft[i],
+                    want_draft: alloc_draft[i] > 0,
+                    refresh_cur_kv_only: refresh_cur_kv_only[i],
+                })
+                .collect();
+            let dres = if let Some((ppn, devs)) = ppn_ctx {
+                ppn.mtp_refresh_and_draft_multi_slot(&devs, &draft_reqs)
+            } else if let Some((dual, (dev0, dev1))) = dual_ctx {
+                dual.mtp_refresh_and_draft_multi_slot(dev0, dev1, &draft_reqs)
+            } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
+                sg.mtp_refresh_and_draft_multi_slot(rocm, &self.cfg, &draft_reqs)
+            } else {
+                Ok(vec![(Vec::new(), 10.0, 10.0, None); k_cnt])
+            };
+            match dres {
+                Ok(v) => v,
+                Err(e) => {
+                    drop(step_guard);
+                    drop(_dual_guard);
+                    for (i, r) in reqs.iter_mut().enumerate() {
+                        r.slot.ple_token_hist.truncate(base_hist_lens[i]);
+                    }
+                    return Err(e);
+                }
+            }
+        } else {
+            vec![(Vec::new(), 10.0, 10.0, None); k_cnt]
+        };
+
+        // Confidence-gated draft pruning per slot (mirrors single-slot MTP gate).
+        let (d2_min, _d3_min) = if let Some((ppn, _)) = ppn_ctx {
+            (ppn.mtp_d2_margin(), ppn.mtp_d3_margin())
+        } else if let Some((dual, _)) = dual_ctx {
+            (dual.mtp_d2_margin(), dual.mtp_d3_margin())
+        } else if let Some((plan, _)) = single_ctx {
+            (plan.mtp_d2_margin(), plan.mtp_d3_margin())
+        } else {
+            (0.0, 0.0)
+        };
+        for i in 0..k_cnt {
+            let (ref mut ds, m1, _, _) = draft_outs[i];
+            if d2_min > 0.0 && !ds.is_empty() {
+                let eff_d2_min = if reqs[i].slot.mtp_accept_ema < 0.42 { d2_min * 1.35 } else { d2_min };
+                if ds.len() >= 2 && m1 < eff_d2_min {
+                    ds.truncate(1);
+                }
+                if m1 < 0.12 && reqs[i].slot.mtp_accept_ema < 0.30 && reqs[i].params.temperature > 1e-5 {
+                    ds.clear();
+                }
+            }
+        }
+
+        // 4. Build heterogeneous batched trunk verification inputs & merged logit mode.
+        let mut b_counts = Vec::with_capacity(k_cnt);
+        let mut emb_batch = Vec::new();
+        let mut ple_batch = Vec::new();
+        let mut need_full = false;
+        let mut max_topk = 0usize;
+        for (i, r) in reqs.iter_mut().enumerate() {
+            let ds = &draft_outs[i].0;
+            let bc = 1 + ds.len();
+            b_counts.push(bc);
+            emb_batch.extend_from_slice(&cur_embs[i]);
+            if has_ple {
+                ple_batch.extend_from_slice(&cur_ples[i]);
+            }
+            for &dt in ds {
+                let mut de = vec![0.0f32; d];
+                self.embed_row(dt, &mut de);
+                emb_batch.extend_from_slice(&de);
+                r.slot.ple_token_hist.push(dt);
+                if has_ple {
+                    let mut dp = vec![0.0f32; ple_in_dim];
+                    self.gather_ple_row(&r.slot.ple_token_hist, &mut dp);
+                    ple_batch.extend_from_slice(&dp);
+                }
+            }
+            let p = r.params;
+            let rp_active = (p.repeat_penalty - 1.0).abs() > 1e-5 && p.repeat_last_n > 0;
+            if p.temperature > 1e-5 {
+                if p.can_use_gpu_topk(MAX_GPU_TOPK) {
+                    max_topk = max_topk.max(p.top_k.max(1).min(MAX_GPU_TOPK));
+                } else {
+                    need_full = true;
+                }
+            } else if rp_active {
+                need_full = true;
+            }
+        }
+        let logit_mode = if need_full {
+            LogitMode::Full
+        } else if max_topk > 0 {
+            LogitMode::TopK(max_topk)
+        } else {
+            LogitMode::Argmax
+        };
+
+        let trunk_res = if let Some((ppn, devs)) = ppn_ctx {
+            ppn.forward_multi_slot_spec_batch(&devs, &slot_ids, &positions, &b_counts, &snap_indices, &emb_batch, &ple_batch, logit_mode)
+        } else if let Some((dual, (dev0, dev1))) = dual_ctx {
+            dual.forward_multi_slot_spec_batch(dev0, dev1, &slot_ids, &positions, &b_counts, &snap_indices, &emb_batch, &ple_batch, logit_mode)
+        } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
+            sg.forward_multi_slot_spec_batch(rocm, &self.cfg, &slot_ids, &positions, &b_counts, &snap_indices, &emb_batch, &ple_batch, logit_mode)
+        } else {
+            Err("gpu_stream unavailable".to_string())
+        };
+        let trunk_out = match trunk_res {
+            Ok(o) => o,
+            Err(e) => {
+                drop(step_guard);
+                drop(_dual_guard);
+                for (i, r) in reqs.iter_mut().enumerate() {
+                    r.slot.ple_token_hist.truncate(base_hist_lens[i]);
+                }
+                return Err(e);
+            }
+        };
+
+        // 5. Per-slot verification + disjoint snapshot rollback + stream sync before guard drop.
+        let rollback_to = |sid: usize, snap_idx: usize, batch_idx: usize| {
+            if let Some((ppn, devs)) = ppn_ctx {
+                ppn.restore_gpu_snap(&devs, sid, snap_idx);
+                ppn.set_last_h_from_batch(&devs, sid, batch_idx);
+            } else if let Some((dual, (dev0, dev1))) = dual_ctx {
+                dual.restore_gpu_snap(dev0, dev1, sid, snap_idx);
+                dual.set_last_h_from_batch(dev0, dev1, sid, batch_idx);
+            } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
+                sg.restore_gpu_snap(rocm, sid, snap_idx);
+                sg.set_last_h_from_batch(rocm, sid, batch_idx);
+            }
+        };
+        let vocab = self.cfg.vocab_size;
+        let mut any_rollback = false;
+        let mut results = Vec::with_capacity(k_cnt);
+        let mut meta_stats: Vec<(usize, usize, usize, Vec<u32>, Vec<u32>, f32, f32)> = Vec::with_capacity(k_cnt);
+        let mut ro = 0usize;
+        for (i, r) in reqs.iter_mut().enumerate() {
+            let bc = b_counts[i];
+            let pos = positions[i];
+            let sid = slot_ids[i];
+            let sb = snap_indices[i];
+            let (ref drafts, m1, m2, _) = draft_outs[i];
+            let draft_proposed = drafts.len();
+            let is_greedy = r.params.temperature <= 1e-5;
+            let rp_active = (r.params.repeat_penalty - 1.0).abs() > 1e-5 && r.params.repeat_last_n > 0;
+            let mut accepted = 0usize;
+            let mut out_toks = Vec::with_capacity(bc);
+            let mut keep_b = 1usize;
+            let mut hit_stop_spec = false;
+
+            if !trunk_out.argmax_ids.is_empty() {
+                let am = &trunk_out.argmax_ids[ro..ro + bc];
+                let mut di = 0usize;
+                while di < drafts.len() {
+                    if am[di] == drafts[di] {
+                        accepted += 1;
+                        out_toks.push(drafts[di]);
+                        if self.should_stop_spec_after(r.params, drafts[di]) {
+                            if bc > di + 1 && sb >= 0 {
+                                rollback_to(sid, sb as usize + di, di);
+                                any_rollback = true;
+                            }
+                            hit_stop_spec = true;
+                            break;
+                        }
+                        r.slot.pending_mtp_refresh.push((drafts[di], di, pos + di));
+                        keep_b = di + 2;
+                        di += 1;
+                    } else {
+                        out_toks.push(am[di]);
+                        if bc > di + 1 && sb >= 0 {
+                            rollback_to(sid, sb as usize + di, di);
+                            any_rollback = true;
+                        }
+                        break;
+                    }
+                }
+                if !hit_stop_spec && di == drafts.len() {
+                    out_toks.push(am[di]);
+                }
+            } else if !trunk_out.topk.is_empty() {
+                let tk_rows = &trunk_out.topk[ro..ro + bc];
+                let mut di = 0usize;
+                while di < drafts.len() {
+                    let (ok, tok) = if is_greedy {
+                        let best = tk_rows[di][0].0;
+                        (best == drafts[di], best)
+                    } else {
+                        r.sampler.verify_or_sample_from_topk(&tk_rows[di], r.params, Some(drafts[di]))
+                    };
+                    if ok {
+                        accepted += 1;
+                        out_toks.push(tok);
+                        if self.should_stop_spec_after(r.params, tok) {
+                            if bc > di + 1 && sb >= 0 {
+                                rollback_to(sid, sb as usize + di, di);
+                                any_rollback = true;
+                            }
+                            hit_stop_spec = true;
+                            break;
+                        }
+                        r.slot.pending_mtp_refresh.push((drafts[di], di, pos + di));
+                        keep_b = di + 2;
+                        di += 1;
+                    } else {
+                        out_toks.push(tok);
+                        if bc > di + 1 && sb >= 0 {
+                            rollback_to(sid, sb as usize + di, di);
+                            any_rollback = true;
+                        }
+                        break;
+                    }
+                }
+                if !hit_stop_spec && di == drafts.len() {
+                    let bonus = if is_greedy {
+                        tk_rows[di][0].0
+                    } else {
+                        r.sampler.verify_or_sample_from_topk(&tk_rows[di], r.params, None).1
+                    };
+                    out_toks.push(bonus);
+                }
+            } else {
+                let logits_all = &trunk_out.logits[ro * vocab..(ro + bc) * vocab];
+                let mut tmp_hist = if rp_active {
+                    let start = r.history.len().saturating_sub(r.params.repeat_last_n + 4);
+                    let mut v = r.history[start..].to_vec();
+                    if v.last().copied() != Some(r.cur_tok) {
+                        v.push(r.cur_tok);
+                    }
+                    v
+                } else {
+                    Vec::new()
+                };
+                let argmax_row = |row: &[f32]| -> u32 {
+                    let mut bv = f32::NEG_INFINITY;
+                    let mut bi = 0u32;
+                    for (idx, &val) in row.iter().enumerate() {
+                        if val > bv {
+                            bv = val;
+                            bi = idx as u32;
+                        }
+                    }
+                    bi
+                };
+                let mut di = 0usize;
+                while di < drafts.len() {
+                    let row = &logits_all[di * vocab..(di + 1) * vocab];
+                    let (ok, tok) = if is_greedy && !rp_active {
+                        let best = argmax_row(row);
+                        (best == drafts[di], best)
+                    } else {
+                        r.sampler.verify_or_sample_draft(row, &tmp_hist, r.params, Some(drafts[di]))
+                    };
+                    if ok {
+                        accepted += 1;
+                        out_toks.push(tok);
+                        if self.should_stop_spec_after(r.params, tok) {
+                            if bc > di + 1 && sb >= 0 {
+                                rollback_to(sid, sb as usize + di, di);
+                                any_rollback = true;
+                            }
+                            hit_stop_spec = true;
+                            break;
+                        }
+                        if rp_active {
+                            tmp_hist.push(tok);
+                        }
+                        r.slot.pending_mtp_refresh.push((drafts[di], di, pos + di));
+                        keep_b = di + 2;
+                        di += 1;
+                    } else {
+                        out_toks.push(tok);
+                        if bc > di + 1 && sb >= 0 {
+                            rollback_to(sid, sb as usize + di, di);
+                            any_rollback = true;
+                        }
+                        break;
+                    }
+                }
+                if !hit_stop_spec && di == drafts.len() {
+                    let row = &logits_all[di * vocab..(di + 1) * vocab];
+                    let bonus = if is_greedy && !rp_active {
+                        argmax_row(row)
+                    } else {
+                        r.sampler.verify_or_sample_draft(row, &tmp_hist, r.params, None).1
+                    };
+                    out_toks.push(bonus);
+                }
+            }
+            ro += bc;
+            meta_stats.push((draft_proposed, accepted, keep_b, drafts.clone(), out_toks.clone(), m1, m2));
+            results.push((draft_proposed, accepted, out_toks));
+        }
+        // Stream-sync before releasing guard so the next step cannot overwrite `snap_bufs` during async D2D copy.
+        if any_rollback {
+            if let Some((_, devs)) = ppn_ctx {
+                for dev in devs {
+                    let _ = dev.raw_stream_sync();
+                }
+            } else if let Some((_, (dev0, dev1))) = dual_ctx {
+                let _ = dev0.raw_stream_sync();
+                let _ = dev1.raw_stream_sync();
+            } else if let Some((_, rocm)) = single_ctx {
+                let _ = rocm.raw_stream_sync();
+            }
+        }
+        drop(step_guard);
+        drop(_dual_guard);
+
+        for (i, r) in reqs.iter_mut().enumerate() {
+            let (draft_proposed, accepted, keep_b, ref drafts, ref out_toks, m1, m2) = meta_stats[i];
+            if draft_proposed > 0 {
+                let step_acc = accepted as f32 / draft_proposed as f32;
+                r.slot.mtp_accept_ema = 0.85 * r.slot.mtp_accept_ema + 0.15 * step_acc;
+            }
+            r.slot.spec_adapt.record(draft_proposed, accepted);
+            if let Some(fw) = self.flywheel.get() {
+                fw.record_spec_stats(draft_proposed, accepted, out_toks);
+                if draft_proposed > 0 && accepted < draft_proposed {
+                    let tail_start = r.slot.tokens.len().saturating_sub(32);
+                    fw.try_record_spec_mismatch(
+                        r.slot.tokens[tail_start..].to_vec(),
+                        r.cur_tok,
+                        drafts.clone(),
+                        out_toks.clone(),
+                        accepted.min(255) as u8,
+                        m1,
+                        m2,
+                    );
+                }
+            }
+            r.slot.tokens.push(r.cur_tok);
+            r.slot.tokens.extend_from_slice(&out_toks[..keep_b - 1]);
+            r.slot.ple_token_hist.truncate(base_hist_lens[i]);
+            r.slot.ple_token_hist.push(r.cur_tok);
+            r.slot.ple_token_hist.extend_from_slice(&out_toks[..keep_b - 1]);
+            r.slot.n_past = positions[i] + keep_b;
+        }
+        if let Some((plan, dev)) = single_ctx {
+            plan.maybe_dump_expert_hist(dev);
+        }
+        Ok(results)
     }
 
     /// Evaluate a single token at `slot.n_past` and return either greedy argmax or sampled token.

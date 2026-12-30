@@ -139,18 +139,14 @@ impl SlotStatusReport {
     }
 }
 
-pub struct SingleSlotBatchOut {
-    pub argmax_id: Option<u32>,
-    pub topk: Vec<(u32, f32)>,
-    pub logits: Vec<f32>,
-}
-
 struct PendingBatchTicket {
     ticket_id: u64,
     slot: crate::kv_cache::Slot,
     cur_tok: u32,
-    refresh_mtp: bool,
-    req_lm: crate::gpu_stream::LogitMode,
+    want_mtp: bool,
+    sampler: crate::sampler::Sampler,
+    hist_tail: Vec<u32>,
+    params: crate::sampler::SamplingParams,
 }
 
 #[derive(Default)]
@@ -158,7 +154,10 @@ struct DynamicBatchState {
     next_ticket_id: u64,
     leader_running: bool,
     pending: VecDeque<PendingBatchTicket>,
-    completed: std::collections::HashMap<u64, (crate::kv_cache::Slot, Result<SingleSlotBatchOut, String>)>,
+    completed: std::collections::HashMap<
+        u64,
+        (crate::kv_cache::Slot, crate::sampler::Sampler, Result<(usize, usize, Vec<u32>), String>),
+    >,
 }
 
 struct ActiveGpuDecoderGuard<'a>(&'a ServerState);
@@ -331,7 +330,11 @@ impl ServerState {
             Some("force2") => self.active_gpu_decoders.load(Ordering::Relaxed) >= 2,
             _ => {
                 let ad = self.active_gpu_decoders.load(Ordering::Relaxed);
-                ad >= 3 || (ad >= 2 && (!want_mtp || slot.mtp_accept_ema < 0.55))
+                if crate::model::dyn_batch_mtp_enabled() {
+                    ad >= 2
+                } else {
+                    ad >= 3 || (ad >= 2 && (!want_mtp || slot.mtp_accept_ema < 0.55))
+                }
             }
         }
     }
@@ -340,17 +343,29 @@ impl ServerState {
         &self,
         slot: &mut crate::kv_cache::Slot,
         cur_tok: u32,
-        refresh_mtp: bool,
-        req_lm: crate::gpu_stream::LogitMode,
-    ) -> Result<SingleSlotBatchOut, String> {
+        want_mtp: bool,
+        sampler: &mut crate::sampler::Sampler,
+        history: &[u32],
+        params: &crate::sampler::SamplingParams,
+    ) -> Result<(usize, usize, Vec<u32>), String> {
         let dummy = crate::kv_cache::Slot::new(
             slot.id, slot.n_ctx, 0, 1,
             crate::kv_cache::KvQuant::F32, crate::kv_cache::KvQuant::F32,
             0, 0, 0, false,
         );
-        let owned = std::mem::replace(slot, dummy);
-        let (ret_slot, res) = self.step_dynamic_batch_owned(owned, cur_tok, refresh_mtp, req_lm);
+        let owned_slot = std::mem::replace(slot, dummy);
+        let owned_sampler = std::mem::replace(sampler, crate::sampler::Sampler::new(0));
+        let rp_active = (params.repeat_penalty - 1.0).abs() > 1e-5 && params.repeat_last_n > 0;
+        let hist_tail = if rp_active {
+            let start = history.len().saturating_sub(params.repeat_last_n + 4);
+            history[start..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let (ret_slot, ret_sampler, res) =
+            self.step_dynamic_batch_owned(owned_slot, cur_tok, want_mtp, owned_sampler, hist_tail, params.clone());
         *slot = ret_slot;
+        *sampler = ret_sampler;
         res
     }
 
@@ -358,10 +373,11 @@ impl ServerState {
         &self,
         slot: crate::kv_cache::Slot,
         cur_tok: u32,
-        refresh_mtp: bool,
-        req_lm: crate::gpu_stream::LogitMode,
-    ) -> (crate::kv_cache::Slot, Result<SingleSlotBatchOut, String>) {
-        use crate::gpu_stream::LogitMode;
+        want_mtp: bool,
+        sampler: crate::sampler::Sampler,
+        hist_tail: Vec<u32>,
+        params: crate::sampler::SamplingParams,
+    ) -> (crate::kv_cache::Slot, crate::sampler::Sampler, Result<(usize, usize, Vec<u32>), String>) {
         let my_id = {
             let mut g = self.dyn_batch_mu.lock().unwrap();
             let id = g.next_ticket_id;
@@ -370,8 +386,10 @@ impl ServerState {
                 ticket_id: id,
                 slot,
                 cur_tok,
-                refresh_mtp,
-                req_lm,
+                want_mtp,
+                sampler,
+                hist_tail,
+                params,
             });
             self.dyn_batch_cv.notify_all();
             id
@@ -405,65 +423,80 @@ impl ServerState {
         };
 
         let _lg = LeaderRunningGuard(self);
-        let mut slots_vec: Vec<crate::kv_cache::Slot> = Vec::with_capacity(batch.len());
         let mut ids_vec: Vec<u64> = Vec::with_capacity(batch.len());
+        let mut slots_vec: Vec<crate::kv_cache::Slot> = Vec::with_capacity(batch.len());
         let mut toks_vec: Vec<u32> = Vec::with_capacity(batch.len());
-        let mut ref_vec: Vec<bool> = Vec::with_capacity(batch.len());
-        let mut req_lms: Vec<LogitMode> = Vec::with_capacity(batch.len());
+        let mut want_vec: Vec<bool> = Vec::with_capacity(batch.len());
+        let mut samplers_vec: Vec<crate::sampler::Sampler> = Vec::with_capacity(batch.len());
+        let mut hists_vec: Vec<Vec<u32>> = Vec::with_capacity(batch.len());
+        let mut params_vec: Vec<crate::sampler::SamplingParams> = Vec::with_capacity(batch.len());
         for t in batch {
             ids_vec.push(t.ticket_id);
             slots_vec.push(t.slot);
             toks_vec.push(t.cur_tok);
-            ref_vec.push(t.refresh_mtp);
-            req_lms.push(t.req_lm);
+            want_vec.push(t.want_mtp);
+            samplers_vec.push(t.sampler);
+            hists_vec.push(t.hist_tail);
+            params_vec.push(t.params);
         }
-        let merged_lm = if req_lms.iter().any(|m| matches!(m, LogitMode::Full)) {
-            LogitMode::Full
-        } else if let Some(mk) = req_lms.iter().filter_map(|m| match m { LogitMode::TopK(k) => Some(*k), _ => None }).max() {
-            LogitMode::TopK(mk)
-        } else if req_lms.iter().all(|m| matches!(m, LogitMode::Argmax)) {
-            LogitMode::Argmax
-        } else {
-            LogitMode::None
-        };
-        let mut slot_refs: Vec<&mut crate::kv_cache::Slot> = slots_vec.iter_mut().collect();
-        let b_res = self.model.forward_multi_slot_batch(&mut slot_refs, &toks_vec, &ref_vec, merged_lm);
+        let n_draft_max = self.model.opts.spec_draft_n_max;
+        let mut reqs: Vec<crate::model::DynSpecSlotReq<'_>> = slots_vec
+            .iter_mut()
+            .zip(samplers_vec.iter_mut())
+            .enumerate()
+            .map(|(i, (sl, smp))| crate::model::DynSpecSlotReq {
+                slot: sl,
+                cur_tok: toks_vec[i],
+                n_draft: if want_vec[i] { n_draft_max } else { 0 },
+                want_mtp_kv: want_vec[i],
+                sampler: smp,
+                history: &hists_vec[i],
+                params: &params_vec[i],
+            })
+            .collect();
+        let b_res = self.model.gpu_mtp_multi_slot_step(&mut reqs);
+        drop(reqs);
         let b_len = ids_vec.len();
-        if b_res.is_ok() && b_len >= 2 {
-            self.total_dyn_batched_steps.fetch_add(1, Ordering::Relaxed);
-            self.total_dyn_batched_tokens.fetch_add(b_len as u64, Ordering::Relaxed);
+        if let Ok(ref outs) = b_res {
+            if b_len >= 2 {
+                let tok_sum: u64 = outs.iter().map(|(_, _, ts)| ts.len() as u64).sum();
+                self.total_dyn_batched_steps.fetch_add(1, Ordering::Relaxed);
+                self.total_dyn_batched_tokens.fetch_add(tok_sum, Ordering::Relaxed);
+            }
         }
-        let vocab = self.model.cfg.vocab_size;
-        let mut my_out: Option<(crate::kv_cache::Slot, Result<SingleSlotBatchOut, String>)> = None;
+        let mut my_out: Option<(
+            crate::kv_cache::Slot,
+            crate::sampler::Sampler,
+            Result<(usize, usize, Vec<u32>), String>,
+        )> = None;
         let mut g = self.dyn_batch_mu.lock().unwrap();
         match b_res {
-            Ok(out) => {
-                for (i, sl) in slots_vec.into_iter().enumerate() {
+            Ok(outs) => {
+                for (((i, sl), smp), res_row) in slots_vec
+                    .into_iter()
+                    .enumerate()
+                    .zip(samplers_vec.into_iter())
+                    .zip(outs.into_iter())
+                {
                     let tid = ids_vec[i];
-                    let s_out = if !out.logits.is_empty() {
-                        let row = out.logits[i * vocab..(i + 1) * vocab].to_vec();
-                        SingleSlotBatchOut { argmax_id: None, topk: Vec::new(), logits: row }
-                    } else if !out.topk.is_empty() {
-                        SingleSlotBatchOut { argmax_id: None, topk: out.topk[i].clone(), logits: Vec::new() }
-                    } else if !out.argmax_ids.is_empty() {
-                        SingleSlotBatchOut { argmax_id: Some(out.argmax_ids[i]), topk: Vec::new(), logits: Vec::new() }
-                    } else {
-                        SingleSlotBatchOut { argmax_id: None, topk: Vec::new(), logits: Vec::new() }
-                    };
                     if tid == my_id {
-                        my_out = Some((sl, Ok(s_out)));
+                        my_out = Some((sl, smp, Ok(res_row)));
                     } else {
-                        g.completed.insert(tid, (sl, Ok(s_out)));
+                        g.completed.insert(tid, (sl, smp, Ok(res_row)));
                     }
                 }
             }
             Err(e) => {
-                for (i, sl) in slots_vec.into_iter().enumerate() {
+                for ((i, sl), smp) in slots_vec
+                    .into_iter()
+                    .enumerate()
+                    .zip(samplers_vec.into_iter())
+                {
                     let tid = ids_vec[i];
                     if tid == my_id {
-                        my_out = Some((sl, Err(e.clone())));
+                        my_out = Some((sl, smp, Err(e.clone())));
                     } else {
-                        g.completed.insert(tid, (sl, Err(e.clone())));
+                        g.completed.insert(tid, (sl, smp, Err(e.clone())));
                     }
                 }
             }
@@ -3047,29 +3080,7 @@ fn generate_for_prompt(
                             );
                             Ok((0, 0, vec![sampler.sample(&mut lg, &history, &step_params)]))
                         } else if state.should_use_dyn_batch(&slot, want_mtp, want_dflash) {
-                            let req_lm = if step_params.temperature <= 1e-5 && step_params.repeat_penalty <= 1.0001 {
-                                crate::gpu_stream::LogitMode::Argmax
-                            } else if step_params.can_use_gpu_topk(crate::gpu_stream::MAX_GPU_TOPK) {
-                                crate::gpu_stream::LogitMode::TopK(step_params.top_k.max(1).min(crate::gpu_stream::MAX_GPU_TOPK))
-                            } else {
-                                crate::gpu_stream::LogitMode::Full
-                            };
-                            let b_res = state.step_dynamic_batch(&mut slot, cur_tok, want_mtp, req_lm);
-                            b_res.map(|bo| {
-                                let tok = if let Some(id) = bo.argmax_id {
-                                    id
-                                } else if !bo.topk.is_empty() {
-                                    if step_params.temperature <= 1e-5 {
-                                        bo.topk[0].0
-                                    } else {
-                                        sampler.sample_from_topk(&bo.topk, &step_params)
-                                    }
-                                } else {
-                                    let mut lg = bo.logits;
-                                    sampler.sample(&mut lg, &history, &step_params)
-                                };
-                                (0, 0, vec![tok])
-                            })
+                            state.step_dynamic_batch(&mut slot, cur_tok, want_mtp, &mut sampler, &history, &step_params)
                         } else if want_dflash {
                             state.model.gpu_dflash_step_with_sampler(
                                 &mut slot,

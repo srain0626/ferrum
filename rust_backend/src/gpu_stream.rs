@@ -18476,18 +18476,21 @@ impl GpuStreamPlan {
         rl: &ResolvedLayer,
         layer_idx: usize,
         slot_ids: &[usize],
+        b_counts: &[usize],
+        row_offsets: &[usize],
+        snap_indices: &[i32],
         ple_dev: *mut core::ffi::c_void,
     ) {
         let cfg = &self.local_cfg;
         let d = cfg.n_embd;
         let hc = cfg.hc_count;
         let hc_dim = d * hc;
-        let k = slot_ids.len();
+        let total_b = row_offsets[slot_ids.len()];
         if let (Some(wk), Some(wv)) = (rl.ple_key, rl.ple_val) {
-            self.launch_gemm(dev, wk, ple_dev, std::ptr::null_mut(), self.sc.ple_key, k, hc_dim);
-            self.launch_gemm(dev, wv, ple_dev, std::ptr::null_mut(), self.sc.ple_val, k, d);
-            self.launch_grouped_norm(dev, self.sc.ple_key, rl.ple_norm_key, self.sc.ple_key_n, d, hc, cfg.rms_eps, k);
-            self.launch_grouped_norm(dev, self.sc.res_hc, rl.ple_norm_query, self.sc.ple_qry_n, d, hc, cfg.rms_eps, k);
+            self.launch_gemm(dev, wk, ple_dev, std::ptr::null_mut(), self.sc.ple_key, total_b, hc_dim);
+            self.launch_gemm(dev, wv, ple_dev, std::ptr::null_mut(), self.sc.ple_val, total_b, d);
+            self.launch_grouped_norm(dev, self.sc.ple_key, rl.ple_norm_key, self.sc.ple_key_n, d, hc, cfg.rms_eps, total_b);
+            self.launch_grouped_norm(dev, self.sc.res_hc, rl.ple_norm_query, self.sc.ple_qry_n, d, hc, cfg.rms_eps, total_b);
             {
                 let mut kp = self.sc.ple_key_n;
                 let mut qp = self.sc.ple_qry_n;
@@ -18495,33 +18498,54 @@ impl GpuStreamPlan {
                 let mut gp = self.sc.ple_gated;
                 let mut di = d as i32;
                 let mut hci = hc as i32;
-                let mut bc = k as i32;
+                let mut bc = total_b as i32;
                 let mut ps: [*mut core::ffi::c_void; 7] = [
                     &mut kp as *mut _ as *mut _, &mut qp as *mut _ as *mut _,
                     &mut vp as *mut _ as *mut _, &mut gp as *mut _ as *mut _,
                     &mut di as *mut _ as *mut _, &mut hci as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
                 ];
-                let _ = dev.raw_launch(self.k.ple_gate, hc as u32, k as u32, 1, 256, 1, 1, 0, &mut ps);
+                let _ = dev.raw_launch(self.k.ple_gate, hc as u32, total_b as u32, 1, 256, 1, 1, 0, &mut ps);
             }
-            self.launch_grouped_norm(dev, self.sc.ple_gated, rl.ple_norm_conv, self.sc.ple_normed, d, hc, cfg.rms_eps, k);
+            self.launch_grouped_norm(dev, self.sc.ple_gated, rl.ple_norm_conv, self.sc.ple_normed, d, hc, cfg.rms_eps, total_b);
             if let Some(cw) = rl.ple_conv1d {
                 let sg = self.slots.read().unwrap();
                 for (bi, &sid) in slot_ids.iter().enumerate() {
+                    let b_c = b_counts[bi];
+                    let row_off = row_offsets[bi];
+                    let sb = snap_indices[bi];
                     let lkv = &sg[sid].layers[layer_idx];
-                    let off = bi * hc_dim * 4;
+                    let off = row_off * hc_dim * 4;
+                    let s0_base = if sb >= 0 && b_c >= 2 && self.snap_total_bytes > 0 && (sb as usize) < 3 {
+                        self.snap_bufs[sb as usize]
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    let s1_base = if sb >= 0 && b_c >= 3 && self.snap_total_bytes > 0 && (sb as usize + 1) < 3 {
+                        self.snap_bufs[sb as usize + 1]
+                    } else {
+                        std::ptr::null_mut()
+                    };
                     let mut gp = (self.sc.ple_gated as *mut u8).add(off) as *mut core::ffi::c_void;
                     let mut np = (self.sc.ple_normed as *mut u8).add(off) as *mut core::ffi::c_void;
                     let mut cwp = cw.ptr;
                     let mut st = lkv.ple_conv_ptr;
-                    let mut sn0: *mut core::ffi::c_void = std::ptr::null_mut();
-                    let mut sn1: *mut core::ffi::c_void = std::ptr::null_mut();
+                    let mut sn0: *mut core::ffi::c_void = if !s0_base.is_null() {
+                        (s0_base as *mut u8).add(lkv.snap_ple_off) as *mut _
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    let mut sn1: *mut core::ffi::c_void = if !s1_base.is_null() {
+                        (s1_base as *mut u8).add(lkv.snap_ple_off) as *mut _
+                    } else {
+                        std::ptr::null_mut()
+                    };
                     let mut rhc = (self.sc.res_hc as *mut u8).add(off) as *mut core::ffi::c_void;
                     let mut hcd = hc_dim as i32;
                     let mut ks = cfg.ple_conv_kernel as i32;
                     let mut dil = cfg.ple_ngram_size as i32;
-                    let mut bc = 1i32;
-                    let mut s0b = -1i32;
-                    let mut s1b = -1i32;
+                    let mut bc = b_c as i32;
+                    let mut s0b = if !s0_base.is_null() { 0i32 } else { -1i32 };
+                    let mut s1b = if !s1_base.is_null() { 1i32 } else { -1i32 };
                     let mut srp: *mut core::ffi::c_void = std::ptr::null_mut();
                     let mut srs = 0i32;
                     let mut srn = 0i32;
@@ -18547,6 +18571,8 @@ impl GpuStreamPlan {
         layer_idx: usize,
         slot_ids: &[usize],
         positions: &[usize],
+        b_counts: &[usize],
+        row_offsets: &[usize],
     ) {
         let sps_r = self.shared_layers.read().unwrap();
         let slp = &sps_r[layer_idx];
@@ -18559,6 +18585,7 @@ impl GpuStreamPlan {
         let Some(wv) = rl.attn_v else { return };
         let Some(wo) = rl.attn_output else { return };
         let k_cnt = slot_ids.len();
+        let total_b = row_offsets[k_cnt];
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.kv_dim();
         let qg_stride = wq.rows;
@@ -18566,39 +18593,42 @@ impl GpuStreamPlan {
         let q8_blk_bytes = 40usize;
         let oq_stride_bytes = (q_dim / 32) * q8_blk_bytes;
 
-        self.launch_gemm(dev, wq, self.sc.block_in, self.sc.block_in_q, self.sc.fa_qg, k_cnt, wq.rows);
-        self.launch_lora_opt(dev, rl.lora_attn_q, self.sc.block_in, self.sc.fa_qg, k_cnt, wq.rows);
-        self.launch_gemm(dev, wk, self.sc.block_in, self.sc.block_in_q, self.sc.fa_k, k_cnt, kv_dim);
-        self.launch_lora_opt(dev, rl.lora_attn_k, self.sc.block_in, self.sc.fa_k, k_cnt, kv_dim);
-        self.launch_gemm(dev, wv, self.sc.block_in, self.sc.block_in_q, self.sc.fa_v, k_cnt, kv_dim);
-        self.launch_lora_opt(dev, rl.lora_attn_v, self.sc.block_in, self.sc.fa_v, k_cnt, kv_dim);
+        self.launch_gemm(dev, wq, self.sc.block_in, self.sc.block_in_q, self.sc.fa_qg, total_b, wq.rows);
+        self.launch_lora_opt(dev, rl.lora_attn_q, self.sc.block_in, self.sc.fa_qg, total_b, wq.rows);
+        self.launch_gemm(dev, wk, self.sc.block_in, self.sc.block_in_q, self.sc.fa_k, total_b, kv_dim);
+        self.launch_lora_opt(dev, rl.lora_attn_k, self.sc.block_in, self.sc.fa_k, total_b, kv_dim);
+        self.launch_gemm(dev, wv, self.sc.block_in, self.sc.block_in_q, self.sc.fa_v, total_b, kv_dim);
+        self.launch_lora_opt(dev, rl.lora_attn_v, self.sc.block_in, self.sc.fa_v, total_b, kv_dim);
 
         let kpool = slp.qsa_kpool;
         let mut any_qsa = false;
         if kpool > 0 {
             if let Some(wk_idx) = rl.idx_k_proj {
                 let idx_dim = cfg.idx_key_length;
-                self.launch_gemm(dev, wk_idx, self.sc.block_in, self.sc.block_in_q, self.sc.qsa_k_raw, k_cnt, idx_dim);
+                self.launch_gemm(dev, wk_idx, self.sc.block_in, self.sc.block_in_q, self.sc.qsa_k_raw, total_b, idx_dim);
                 let sg = self.slots.read().unwrap();
                 for (bi, &sid) in slot_ids.iter().enumerate() {
                     let pos_b = positions[bi];
+                    let b_c = b_counts[bi];
+                    let row_off = row_offsets[bi];
                     let pt_dev = sg[sid].pt_dev;
-                    let mut kr = (self.sc.qsa_k_raw as *mut u8).add(bi * idx_dim * 4) as *mut _;
+                    let mut kr = (self.sc.qsa_k_raw as *mut u8).add(row_off * idx_dim * 4) as *mut _;
                     let mut ptp = pt_dev;
                     let mut irp = slp.idx_raw_dev;
                     let mut idi = idx_dim as i32;
                     let mut p0 = pos_b as i32;
-                    let mut bc = 1i32;
+                    let mut bc = b_c as i32;
                     let mut mp_null: *mut core::ffi::c_void = std::ptr::null_mut();
                     let mut ps: [*mut core::ffi::c_void; 7] = [
                         &mut kr as *mut _ as *mut _, &mut ptp as *mut _ as *mut _, &mut irp as *mut _ as *mut _,
                         &mut idi as *mut _ as *mut _, &mut p0 as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
                         &mut mp_null as *mut _ as *mut _,
                     ];
-                    let _ = dev.raw_launch(self.k.qsa_write_raw, ((idx_dim as u32) + 127) / 128, 1, 1, 128, 1, 1, 0, &mut ps);
+                    let _ = dev.raw_launch(self.k.qsa_write_raw, ((idx_dim as u32) + 127) / 128, b_c as u32, 1, 128, 1, 1, 0, &mut ps);
                     let blk_start = pos_b / kpool;
-                    let blk_end = (pos_b + 1) / kpool;
-                    if blk_end > blk_start {
+                    let blk_end = (pos_b + b_c) / kpool;
+                    let n_complete = blk_end.saturating_sub(blk_start);
+                    if n_complete > 0 {
                         let mut knp = rl.idx_k_norm;
                         let mut ipp = slp.idx_pool_ptr;
                         let mut rd = cfg.rope_dim as i32;
@@ -18606,7 +18636,7 @@ impl GpuStreamPlan {
                         let mut ep = cfg.rms_eps;
                         let mut kpi = kpool as i32;
                         let mut bs = blk_start as i32;
-                        let mut nc = 1i32;
+                        let mut nc = n_complete as i32;
                         let mut pps: [*mut core::ffi::c_void; 15] = [
                             &mut kr as *mut _ as *mut _, &mut irp as *mut _ as *mut _, &mut knp as *mut _ as *mut _,
                             &mut ptp as *mut _ as *mut _, &mut ipp as *mut _ as *mut _,
@@ -18616,24 +18646,26 @@ impl GpuStreamPlan {
                             &mut bs as *mut _ as *mut _, &mut nc as *mut _ as *mut _,
                             &mut mp_null as *mut _ as *mut _,
                         ];
-                        let _ = dev.raw_launch(self.k.qsa_pool_blocks, 1, 1, 1, 32, 1, 1, 0, &mut pps);
+                        let _ = dev.raw_launch(self.k.qsa_pool_blocks, n_complete as u32, 1, 1, 32, 1, 1, 0, &mut pps);
                     }
                 }
             }
-            if positions.iter().any(|&p| p + 1 >= cfg.idx_top_k + kpool) {
+            if positions.iter().zip(b_counts.iter()).any(|(&p, &bc)| p + bc >= cfg.idx_top_k + kpool) {
                 if let Some(wq_idx) = rl.idx_q_proj {
                     let idx_heads = cfg.idx_head_count;
                     let idx_dim = cfg.idx_key_length;
-                    self.launch_gemm(dev, wq_idx, self.sc.block_in, self.sc.block_in_q, self.sc.qsa_q, k_cnt, idx_heads * idx_dim);
+                    self.launch_gemm(dev, wq_idx, self.sc.block_in, self.sc.block_in_q, self.sc.qsa_q, total_b, idx_heads * idx_dim);
                     let sg = self.slots.read().unwrap();
                     for (bi, &sid) in slot_ids.iter().enumerate() {
                         let pos_b = positions[bi];
-                        if pos_b + 1 < cfg.idx_top_k + kpool {
+                        let b_c = b_counts[bi];
+                        let row_off = row_offsets[bi];
+                        if pos_b + b_c < cfg.idx_top_k + kpool {
                             continue;
                         }
-                        let max_vis_pools = (pos_b + 1) / kpool;
+                        let max_vis_pools = (pos_b + b_c) / kpool;
                         let pt_dev = sg[sid].pt_dev;
-                        let mut qp = (self.sc.qsa_q as *mut u8).add(bi * idx_heads * idx_dim * 4) as *mut _;
+                        let mut qp = (self.sc.qsa_q as *mut u8).add(row_off * idx_heads * idx_dim * 4) as *mut _;
                         let mut qnp = rl.idx_q_norm;
                         let mut ihi = idx_heads as i32;
                         let mut idi = idx_dim as i32;
@@ -18641,7 +18673,7 @@ impl GpuStreamPlan {
                         let mut fb = cfg.rope_freq_base;
                         let mut ep = cfg.rms_eps;
                         let mut p0 = pos_b as i32;
-                        let mut bc = 1i32;
+                        let mut bc = b_c as i32;
                         let mut mp_null: *mut core::ffi::c_void = std::ptr::null_mut();
                         let mut qps: [*mut core::ffi::c_void; 10] = [
                             &mut qp as *mut _ as *mut _, &mut qnp as *mut _ as *mut _,
@@ -18650,7 +18682,7 @@ impl GpuStreamPlan {
                             &mut p0 as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
                             &mut mp_null as *mut _ as *mut _,
                         ];
-                        let _ = dev.raw_launch(self.k.qsa_q_norm_rope, idx_heads as u32, 1, 1, 32, 1, 1, 0, &mut qps);
+                        let _ = dev.raw_launch(self.k.qsa_q_norm_rope, idx_heads as u32, b_c as u32, 1, 32, 1, 1, 0, &mut qps);
                         let mut ipp = slp.idx_pool_ptr;
                         let mut ptp = pt_dev;
                         let mut scp = self.sc.qsa_scores;
@@ -18665,9 +18697,19 @@ impl GpuStreamPlan {
                             &mut mvp as *mut _ as *mut _, &mut sst as *mut _ as *mut _,
                             &mut mp_null as *mut _ as *mut _,
                         ];
-                        let _ = dev.raw_launch(self.k.qsa_score_pools, ((max_vis_pools as u32) + 3) / 4, 1, 1, 128, 1, 1, 0, &mut sps);
-                        let mut spp = (self.sc.qsa_sel_pos as *mut u8).add(bi * self.sc.qsa_sel_stride * 4) as *mut _;
-                        let mut slp_out = (self.sc.qsa_sel_len as *mut u8).add(bi * 4) as *mut _;
+                        let _ = dev.raw_launch(
+                            self.k.qsa_score_pools,
+                            ((max_vis_pools as u32) + 3) / 4,
+                            ((b_c as u32) + 7) / 8,
+                            1,
+                            128,
+                            1,
+                            1,
+                            0,
+                            &mut sps,
+                        );
+                        let mut spp = (self.sc.qsa_sel_pos as *mut u8).add(row_off * self.sc.qsa_sel_stride * 4) as *mut _;
+                        let mut slp_out = (self.sc.qsa_sel_len as *mut u8).add(row_off * 4) as *mut _;
                         let mut tk = cfg.idx_top_k as i32;
                         let mut sel_st = self.sc.qsa_sel_stride as i32;
                         let mut tps: [*mut core::ffi::c_void; 10] = [
@@ -18677,7 +18719,7 @@ impl GpuStreamPlan {
                             &mut sst as *mut _ as *mut _, &mut sel_st as *mut _ as *mut _,
                             &mut mp_null as *mut _ as *mut _,
                         ];
-                        let _ = dev.raw_launch(self.k.qsa_select_topk, 1, 1, 1, 256, 1, 1, 0, &mut tps);
+                        let _ = dev.raw_launch(self.k.qsa_select_topk, b_c as u32, 1, 1, 256, 1, 1, 0, &mut tps);
                     }
                     any_qsa = true;
                 }
@@ -18687,7 +18729,6 @@ impl GpuStreamPlan {
         let group = (cfg.n_heads / cfg.n_kv_heads).max(1);
         let g_tile = group.min(16);
         let n_gtiles = (group + g_tile - 1) / g_tile;
-        let max_sk_b = if cfg.n_kv_heads == 1 { 64 } else { MAX_SPLIT_K };
         let gx_prep = (cfg.n_heads + 2 * cfg.n_kv_heads) as u32;
         let fb = cfg.layer_rope_freq_base(layer_idx);
         let nullp: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -18696,22 +18737,25 @@ impl GpuStreamPlan {
         let sg_fa = self.slots.read().unwrap();
         for (bi, &sid) in slot_ids.iter().enumerate() {
             let pos_b = positions[bi];
-            let use_qsa_b = any_qsa && (pos_b + 1 >= cfg.idx_top_k + kpool);
-            let eff_attend_b = if use_qsa_b { cfg.idx_top_k + kpool } else { pos_b + 1 };
-            let split_k_b = choose_gqa_split_k(eff_attend_b, cfg.n_kv_heads * n_gtiles, max_sk_b);
+            let b_c = b_counts[bi];
+            let row_off = row_offsets[bi];
+            let max_sk_b = if b_c <= 4 && cfg.n_kv_heads == 1 { 64 } else { MAX_SPLIT_K };
+            let use_qsa_b = any_qsa && (pos_b + b_c >= cfg.idx_top_k + kpool);
+            let eff_attend_b = if use_qsa_b { cfg.idx_top_k + kpool } else { pos_b + b_c };
+            let split_k_b = choose_gqa_split_k(eff_attend_b, cfg.n_kv_heads * n_gtiles * b_c, max_sk_b);
             let fuse_oq_direct_b = split_k_b == 1 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 256 && (self.kv_mode < 2 || cfg.head_dim == 256 || cfg.head_dim == 128);
             let fuse_oq_b = split_k_b > 1 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 256;
             all_fused &= fuse_oq_direct_b || fuse_oq_b;
 
             let pt_dev = sg_fa[sid].pt_dev;
-            let mut qg = (self.sc.fa_qg as *mut u8).add(bi * qg_stride * 4) as *mut _;
-            let mut ki = (self.sc.fa_k as *mut u8).add(bi * kv_dim * 4) as *mut _;
-            let mut vi = (self.sc.fa_v as *mut u8).add(bi * kv_dim * 4) as *mut _;
+            let mut qg = (self.sc.fa_qg as *mut u8).add(row_off * qg_stride * 4) as *mut _;
+            let mut ki = (self.sc.fa_k as *mut u8).add(row_off * kv_dim * 4) as *mut _;
+            let mut vi = (self.sc.fa_v as *mut u8).add(row_off * kv_dim * 4) as *mut _;
             let mut qnp = rl.attn_q_norm;
             let mut knp = rl.attn_k_norm;
             let mut ptp = pt_dev;
-            let mut qo = (self.sc.fa_q as *mut u8).add(bi * q_dim * 4) as *mut _;
-            let mut go = (self.sc.fa_gate as *mut u8).add(bi * q_dim * 4) as *mut _;
+            let mut qo = (self.sc.fa_q as *mut u8).add(row_off * q_dim * 4) as *mut _;
+            let mut go = (self.sc.fa_gate as *mut u8).add(row_off * q_dim * 4) as *mut _;
             let mut kc = slp.k_pool_ptr;
             let mut vc = slp.v_pool_ptr;
             let mut nh = cfg.n_heads as i32;
@@ -18721,7 +18765,7 @@ impl GpuStreamPlan {
             let mut fb_l = fb;
             let mut ep = cfg.rms_eps;
             let mut p0 = pos_b as i32;
-            let mut bc = 1i32;
+            let mut bc = b_c as i32;
             let mut q8f = self.kv_mode;
             let mut qhg = q_has_gate;
             let mut kvo = 0i32;
@@ -18740,15 +18784,15 @@ impl GpuStreamPlan {
                 &mut tdp as *mut _ as *mut _, &mut tap as *mut _ as *mut _,
                 &mut meta_p as *mut _ as *mut _,
             ];
-            let _ = dev.raw_launch(self.k.qkv_prep_imrope_kv, gx_prep, 1, 1, 32, 1, 1, 0, &mut pps);
+            let _ = dev.raw_launch(self.k.qkv_prep_imrope_kv, gx_prep, b_c as u32, 1, 32, 1, 1, 0, &mut pps);
 
-            let mut spp = if use_qsa_b { (self.sc.qsa_sel_pos as *mut u8).add(bi * self.sc.qsa_sel_stride * 4) as *mut _ } else { nullp };
-            let mut slen = if use_qsa_b { (self.sc.qsa_sel_len as *mut u8).add(bi * 4) as *mut _ } else { nullp };
+            let mut spp = if use_qsa_b { (self.sc.qsa_sel_pos as *mut u8).add(row_off * self.sc.qsa_sel_stride * 4) as *mut _ } else { nullp };
+            let mut slen = if use_qsa_b { (self.sc.qsa_sel_len as *mut u8).add(row_off * 4) as *mut _ } else { nullp };
             let mut pm = self.sc.fa_pm;
             let mut pl = self.sc.fa_pl;
             let mut pa = self.sc.fa_pa;
-            let mut od = (self.sc.fa_out as *mut u8).add(bi * q_dim * 4) as *mut _;
-            let mut oqd = if fuse_oq_direct_b { (self.sc.fa_out_q as *mut u8).add(bi * oq_stride_bytes) as *mut _ } else { nullp };
+            let mut od = (self.sc.fa_out as *mut u8).add(row_off * q_dim * 4) as *mut _;
+            let mut oqd = if fuse_oq_direct_b { (self.sc.fa_out_q as *mut u8).add(row_off * oq_stride_bytes) as *mut _ } else { nullp };
             let mut ski = split_k_b as i32;
             let mut sel_st = self.sc.qsa_sel_stride as i32;
             let mut swa0 = 0i32;
@@ -18776,12 +18820,12 @@ impl GpuStreamPlan {
                 self.k.gqa_paged_shared_decode,
                 (cfg.n_kv_heads * n_gtiles) as u32,
                 split_k_b as u32,
-                1,
+                b_c as u32,
                 (g_tile.max(8) * 32) as u32,
                 1, 1, 0, &mut gps,
             );
             if split_k_b > 1 {
-                let mut oqp = if fuse_oq_b { (self.sc.fa_out_q as *mut u8).add(bi * oq_stride_bytes) as *mut _ } else { nullp };
+                let mut oqp = if fuse_oq_b { (self.sc.fa_out_q as *mut u8).add(row_off * oq_stride_bytes) as *mut _ } else { nullp };
                 let mut kvm = self.kv_mode;
                 let mut rps: [*mut core::ffi::c_void; 10] = [
                     &mut pm as *mut _ as *mut _, &mut pl as *mut _ as *mut _, &mut pa as *mut _ as *mut _,
@@ -18789,14 +18833,14 @@ impl GpuStreamPlan {
                     &mut nh as *mut _ as *mut _, &mut hd as *mut _ as *mut _, &mut ski as *mut _ as *mut _,
                     &mut kvm as *mut _ as *mut _,
                 ];
-                let _ = dev.raw_launch(self.k.gqa_splitk_reduce, cfg.n_heads as u32, 1, 1, 32, 1, 1, 0, &mut rps);
+                let _ = dev.raw_launch(self.k.gqa_splitk_reduce, cfg.n_heads as u32, b_c as u32, 1, 32, 1, 1, 0, &mut rps);
             }
         }
         if !all_fused {
-            self.launch_quant(dev, self.sc.fa_out, self.sc.fa_out_q, k_cnt * q_dim);
+            self.launch_quant(dev, self.sc.fa_out, self.sc.fa_out_q, total_b * q_dim);
         }
-        self.launch_gemm(dev, wo, self.sc.fa_out, self.sc.fa_out_q, self.sc.block_out, k_cnt, cfg.n_embd);
-        self.launch_lora_opt(dev, rl.lora_attn_out, self.sc.fa_out, self.sc.block_out, k_cnt, cfg.n_embd);
+        self.launch_gemm(dev, wo, self.sc.fa_out, self.sc.fa_out_q, self.sc.block_out, total_b, cfg.n_embd);
+        self.launch_lora_opt(dev, rl.lora_attn_out, self.sc.fa_out, self.sc.block_out, total_b, cfg.n_embd);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -18807,6 +18851,9 @@ impl GpuStreamPlan {
         rl: &ResolvedLayer,
         layer_idx: usize,
         slot_ids: &[usize],
+        b_counts: &[usize],
+        row_offsets: &[usize],
+        snap_indices: &[i32],
     ) {
         let Some(wqkvg) = rl.dn_qkvg else { return };
         let Some(wba) = rl.dn_ba else { return };
@@ -18818,12 +18865,12 @@ impl GpuStreamPlan {
         let v_dim = cfg.ssm_inner_size;
         let conv_dim = nk * hd * 2 + v_dim;
         let mixed_stride = conv_dim + v_dim;
-        let k_cnt = slot_ids.len();
+        let total_b = row_offsets[slot_ids.len()];
 
-        self.launch_gemm(dev, wqkvg, self.sc.block_in, self.sc.block_in_q, self.sc.dn_mixed, k_cnt, mixed_stride);
-        self.launch_lora_opt(dev, rl.lora_dn_qkvg, self.sc.block_in, self.sc.dn_mixed, k_cnt, mixed_stride);
-        self.launch_gemm(dev, wba, self.sc.block_in, self.sc.block_in_q, self.sc.dn_ba, k_cnt, nv * 2);
-        self.launch_lora_opt(dev, rl.lora_dn_ba, self.sc.block_in, self.sc.dn_ba, k_cnt, nv * 2);
+        self.launch_gemm(dev, wqkvg, self.sc.block_in, self.sc.block_in_q, self.sc.dn_mixed, total_b, mixed_stride);
+        self.launch_lora_opt(dev, rl.lora_dn_qkvg, self.sc.block_in, self.sc.dn_mixed, total_b, mixed_stride);
+        self.launch_gemm(dev, wba, self.sc.block_in, self.sc.block_in_q, self.sc.dn_ba, total_b, nv * 2);
+        self.launch_lora_opt(dev, rl.lora_dn_ba, self.sc.block_in, self.sc.dn_ba, total_b, nv * 2);
 
         let use_fused_dn = phase_c_dn_on();
         let can_fused_prep = use_fused_dn
@@ -18836,18 +18883,38 @@ impl GpuStreamPlan {
 
         let sg_dn = self.slots.read().unwrap();
         for (bi, &sid) in slot_ids.iter().enumerate() {
+            let b_c = b_counts[bi];
+            let row_off = row_offsets[bi];
+            let sb = snap_indices[bi];
             let lkv = &sg_dn[sid].layers[layer_idx];
-            let mut mp = (self.sc.dn_mixed as *mut u8).add(bi * mixed_stride * 4) as *mut _;
-            let mut co = (self.sc.dn_conv as *mut u8).add(bi * conv_dim * 4) as *mut _;
-            let mut bp = (self.sc.dn_ba as *mut u8).add(bi * (nv * 2) * 4) as *mut _;
-            let mut dp = (self.sc.dn_decay as *mut u8).add(bi * nv * 4) as *mut _;
-            let mut bep = (self.sc.dn_beta as *mut u8).add(bi * nv * 4) as *mut _;
-            let mut out = (self.sc.dn_core as *mut u8).add(bi * v_dim * 4) as *mut _;
+            let s0_base = if sb >= 0 && b_c >= 2 && self.snap_total_bytes > 0 && (sb as usize) < 3 {
+                self.snap_bufs[sb as usize]
+            } else {
+                nullp
+            };
+            let s1_base = if sb >= 0 && b_c >= 3 && self.snap_total_bytes > 0 && (sb as usize + 1) < 3 {
+                self.snap_bufs[sb as usize + 1]
+            } else {
+                nullp
+            };
+            let s0_c = if !s0_base.is_null() { (s0_base as *mut u8).add(lkv.snap_conv_off) as *mut _ } else { nullp };
+            let s1_c = if !s1_base.is_null() { (s1_base as *mut u8).add(lkv.snap_conv_off) as *mut _ } else { nullp };
+            let s0_s = if !s0_base.is_null() { (s0_base as *mut u8).add(lkv.snap_ssm_off) as *mut _ } else { nullp };
+            let s1_s = if !s1_base.is_null() { (s1_base as *mut u8).add(lkv.snap_ssm_off) as *mut _ } else { nullp };
+            let s0b = if !s0_base.is_null() { 0i32 } else { -1i32 };
+            let s1b = if !s1_base.is_null() { 1i32 } else { -1i32 };
+
+            let mut mp = (self.sc.dn_mixed as *mut u8).add(row_off * mixed_stride * 4) as *mut _;
+            let mut co = (self.sc.dn_conv as *mut u8).add(row_off * conv_dim * 4) as *mut _;
+            let mut bp = (self.sc.dn_ba as *mut u8).add(row_off * (nv * 2) * 4) as *mut _;
+            let mut dp = (self.sc.dn_decay as *mut u8).add(row_off * nv * 4) as *mut _;
+            let mut bep = (self.sc.dn_beta as *mut u8).add(row_off * nv * 4) as *mut _;
+            let mut out = (self.sc.dn_core as *mut u8).add(row_off * v_dim * 4) as *mut _;
             if can_fused_prep {
                 let mut cw = wconv.ptr;
                 let mut st = lkv.conv_ptr;
-                let mut sn0 = nullp;
-                let mut sn1 = nullp;
+                let mut sn0 = s0_c;
+                let mut sn1 = s1_c;
                 let mut sap = rl.dn_ssm_a;
                 let mut sdtp = rl.dn_ssm_dt_bias;
                 let mut ms = mixed_stride as i32;
@@ -18856,9 +18923,9 @@ impl GpuStreamPlan {
                 let mut nki = nk as i32;
                 let mut nvi = nv as i32;
                 let mut hdi = hd as i32;
-                let mut bc = 1i32;
-                let mut s0b = -1i32;
-                let mut s1b = -1i32;
+                let mut bc = b_c as i32;
+                let mut s0b_l = s0b;
+                let mut s1b_l = s1b;
                 let mut srp = nullp;
                 let mut srs = 0i32;
                 let mut srn = 0i32;
@@ -18869,21 +18936,21 @@ impl GpuStreamPlan {
                     &mut dp as *mut _ as *mut _, &mut bep as *mut _ as *mut _,
                     &mut ms as *mut _ as *mut _, &mut cd as *mut _ as *mut _, &mut ks as *mut _ as *mut _,
                     &mut nki as *mut _ as *mut _, &mut nvi as *mut _ as *mut _, &mut hdi as *mut _ as *mut _,
-                    &mut bc as *mut _ as *mut _, &mut s0b as *mut _ as *mut _, &mut s1b as *mut _ as *mut _,
+                    &mut bc as *mut _ as *mut _, &mut s0b_l as *mut _ as *mut _, &mut s1b_l as *mut _ as *mut _,
                     &mut srp as *mut _ as *mut _, &mut srs as *mut _ as *mut _, &mut srn as *mut _ as *mut _,
                 ];
                 let _ = dev.raw_launch(self.k.deltanet_prep_fused, (2 * nk + nv + 1) as u32, 1, 1, 32, 1, 1, 0, &mut ps);
             } else {
                 let mut cw = wconv.ptr;
                 let mut st = lkv.conv_ptr;
-                let mut sn0 = nullp;
-                let mut sn1 = nullp;
+                let mut sn0 = s0_c;
+                let mut sn1 = s1_c;
                 let mut ms = mixed_stride as i32;
                 let mut cd = conv_dim as i32;
                 let mut ks = cfg.ssm_conv_kernel as i32;
-                let mut bc = 1i32;
-                let mut s0b = -1i32;
-                let mut s1b = -1i32;
+                let mut bc = b_c as i32;
+                let mut s0b_l = s0b;
+                let mut s1b_l = s1b;
                 let mut srp = nullp;
                 let mut srs = 0i32;
                 let mut srn = 0i32;
@@ -18891,7 +18958,7 @@ impl GpuStreamPlan {
                     &mut mp as *mut _ as *mut _, &mut cw as *mut _ as *mut _, &mut st as *mut _ as *mut _,
                     &mut sn0 as *mut _ as *mut _, &mut sn1 as *mut _ as *mut _, &mut co as *mut _ as *mut _,
                     &mut ms as *mut _ as *mut _, &mut cd as *mut _ as *mut _, &mut ks as *mut _ as *mut _,
-                    &mut bc as *mut _ as *mut _, &mut s0b as *mut _ as *mut _, &mut s1b as *mut _ as *mut _,
+                    &mut bc as *mut _ as *mut _, &mut s0b_l as *mut _ as *mut _, &mut s1b_l as *mut _ as *mut _,
                     &mut srp as *mut _ as *mut _, &mut srs as *mut _ as *mut _, &mut srn as *mut _ as *mut _,
                 ];
                 let _ = dev.raw_launch(self.k.deltanet_conv_silu, ((conv_dim as u32) + 255) / 256, 1, 1, 256, 1, 1, 0, &mut cps);
@@ -18901,7 +18968,7 @@ impl GpuStreamPlan {
                     &mut co as *mut _ as *mut _, &mut cd as *mut _ as *mut _,
                     &mut nki as *mut _ as *mut _, &mut hdi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
                 ];
-                let _ = dev.raw_launch(self.k.deltanet_l2norm_qk, (2 * nk) as u32, 1, 1, 32, 1, 1, 0, &mut lps);
+                let _ = dev.raw_launch(self.k.deltanet_l2norm_qk, (2 * nk) as u32, b_c as u32, 1, 32, 1, 1, 0, &mut lps);
                 let mut sap = rl.dn_ssm_a;
                 let mut sdtp = rl.dn_ssm_dt_bias;
                 let mut nvi = nv as i32;
@@ -18910,18 +18977,18 @@ impl GpuStreamPlan {
                     &mut dp as *mut _ as *mut _, &mut bep as *mut _ as *mut _,
                     &mut nvi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
                 ];
-                let _ = dev.raw_launch(self.k.deltanet_ba_prep, 1, 1, 1, ((nv as u32) + 31) & !31, 1, 1, 0, &mut bps);
+                let _ = dev.raw_launch(self.k.deltanet_ba_prep, b_c as u32, 1, 1, ((nv as u32) + 31) & !31, 1, 1, 0, &mut bps);
             }
             let mut st_s = lkv.ssm_ptr;
-            let mut sn0 = nullp;
-            let mut sn1 = nullp;
+            let mut sn0 = s0_s;
+            let mut sn1 = s1_s;
             let mut cd = conv_dim as i32;
             let mut nki = nk as i32;
             let mut nvi = nv as i32;
             let mut hdi = hd as i32;
-            let mut bc = 1i32;
-            let mut s0b = -1i32;
-            let mut s1b = -1i32;
+            let mut bc = b_c as i32;
+            let mut s0b_l = s0b;
+            let mut s1b_l = s1b;
             let mut srp = nullp;
             let mut srs = 0i32;
             let mut srn = 0i32;
@@ -18930,8 +18997,8 @@ impl GpuStreamPlan {
                 &mut st_s as *mut _ as *mut _, &mut sn0 as *mut _ as *mut _, &mut sn1 as *mut _ as *mut _,
                 &mut out as *mut _ as *mut _,
                 &mut cd as *mut _ as *mut _, &mut nki as *mut _ as *mut _, &mut nvi as *mut _ as *mut _,
-                &mut hdi as *mut _ as *mut _, &mut bc as *mut _ as *mut _, &mut s0b as *mut _ as *mut _,
-                &mut s1b as *mut _ as *mut _,
+                &mut hdi as *mut _ as *mut _, &mut bc as *mut _ as *mut _, &mut s0b_l as *mut _ as *mut _,
+                &mut s1b_l as *mut _ as *mut _,
                 &mut srp as *mut _ as *mut _, &mut srs as *mut _ as *mut _, &mut srn as *mut _ as *mut _,
             ];
             let _ = dev.raw_launch(self.k.deltanet_step, nv as u32, ((hd + 7) / 8) as u32, 1, 256, 1, 1, 0, &mut sps);
@@ -18948,7 +19015,7 @@ impl GpuStreamPlan {
             let mut nvi = nv as i32;
             let mut hdi = hd as i32;
             let mut ep = cfg.rms_eps;
-            let mut bc = k_cnt as i32;
+            let mut bc = total_b as i32;
             let mut ps: [*mut core::ffi::c_void; 11] = [
                 &mut core_p as *mut _ as *mut _, &mut mp as *mut _ as *mut _, &mut nwp as *mut _ as *mut _,
                 &mut op as *mut _ as *mut _, &mut oqp as *mut _ as *mut _,
@@ -18956,7 +19023,7 @@ impl GpuStreamPlan {
                 &mut nvi as *mut _ as *mut _, &mut hdi as *mut _ as *mut _, &mut ep as *mut _ as *mut _,
                 &mut bc as *mut _ as *mut _,
             ];
-            let _ = dev.raw_launch(self.k.ssm_norm_gate_q8_1, nv as u32, k_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
+            let _ = dev.raw_launch(self.k.ssm_norm_gate_q8_1, nv as u32, total_b as u32, 1, 32, 1, 1, 0, &mut ps);
         } else {
             let mut core_p = self.sc.dn_core;
             let mut mp = self.sc.dn_mixed;
@@ -18967,18 +19034,18 @@ impl GpuStreamPlan {
             let mut nvi = nv as i32;
             let mut hdi = hd as i32;
             let mut ep = cfg.rms_eps;
-            let mut bc = k_cnt as i32;
+            let mut bc = total_b as i32;
             let mut ps: [*mut core::ffi::c_void; 10] = [
                 &mut core_p as *mut _ as *mut _, &mut mp as *mut _ as *mut _, &mut nwp as *mut _ as *mut _,
                 &mut op as *mut _ as *mut _, &mut ms as *mut _ as *mut _, &mut zoff as *mut _ as *mut _,
                 &mut nvi as *mut _ as *mut _, &mut hdi as *mut _ as *mut _, &mut ep as *mut _ as *mut _,
                 &mut bc as *mut _ as *mut _,
             ];
-            let _ = dev.raw_launch(self.k.ssm_norm_gate, nv as u32, k_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
-            self.launch_quant(dev, self.sc.dn_norm, self.sc.dn_norm_q, k_cnt * v_dim);
+            let _ = dev.raw_launch(self.k.ssm_norm_gate, nv as u32, total_b as u32, 1, 32, 1, 1, 0, &mut ps);
+            self.launch_quant(dev, self.sc.dn_norm, self.sc.dn_norm_q, total_b * v_dim);
         }
-        self.launch_gemm(dev, wout, self.sc.dn_norm, self.sc.dn_norm_q, self.sc.block_out, k_cnt, cfg.n_embd);
-        self.launch_lora_opt(dev, rl.lora_dn_out, self.sc.dn_norm, self.sc.block_out, k_cnt, cfg.n_embd);
+        self.launch_gemm(dev, wout, self.sc.dn_norm, self.sc.dn_norm_q, self.sc.block_out, total_b, cfg.n_embd);
+        self.launch_lora_opt(dev, rl.lora_dn_out, self.sc.dn_norm, self.sc.block_out, total_b, cfg.n_embd);
     }
 
     #[allow(dead_code, clippy::too_many_arguments)]
@@ -18997,6 +19064,14 @@ impl GpuStreamPlan {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn num_dev_snaps(&self) -> usize {
+        if self.snap_total_bytes == 0 {
+            3
+        } else {
+            self.snap_bufs.iter().filter(|p| !p.is_null()).count()
+        }
+    }
+
     pub fn forward_multi_slot_batch(
         &self,
         dev: &dyn StreamGpuDevice,
@@ -19007,23 +19082,83 @@ impl GpuStreamPlan {
         ple_batch: &[f32],
         logit_mode: LogitMode,
     ) -> Result<TrunkBatchOut, String> {
+        let b_counts = vec![1usize; slot_ids.len()];
+        let snap_indices = vec![-1i32; slot_ids.len()];
+        self.forward_multi_slot_spec_batch(dev, cfg, slot_ids, positions, &b_counts, &snap_indices, emb_batch, ple_batch, logit_mode)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_multi_slot_spec_batch(
+        &self,
+        dev: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        slot_ids: &[usize],
+        positions: &[usize],
+        b_counts: &[usize],
+        snap_indices: &[i32],
+        emb_batch: &[f32],
+        ple_batch: &[f32],
+        logit_mode: LogitMode,
+    ) -> Result<TrunkBatchOut, String> {
+        let _g = self.mu.lock().unwrap();
+        self.forward_multi_slot_spec_batch_unlocked(dev, cfg, slot_ids, positions, b_counts, snap_indices, emb_batch, ple_batch, logit_mode)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_multi_slot_spec_batch_unlocked(
+        &self,
+        dev: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        slot_ids: &[usize],
+        positions: &[usize],
+        b_counts: &[usize],
+        snap_indices: &[i32],
+        emb_batch: &[f32],
+        ple_batch: &[f32],
+        logit_mode: LogitMode,
+    ) -> Result<TrunkBatchOut, String> {
         let k_cnt = slot_ids.len();
         if k_cnt == 0 {
             return Ok(TrunkBatchOut::default());
         }
-        if positions.len() != k_cnt {
-            return Err("positions length mismatch".to_string());
+        if positions.len() != k_cnt || b_counts.len() != k_cnt || snap_indices.len() != k_cnt {
+            return Err("positions/b_counts/snap_indices length mismatch".to_string());
         }
-        if k_cnt == 1 || !cfg.arch.is_qwen4() {
+        let mut row_offsets = Vec::with_capacity(k_cnt + 1);
+        row_offsets.push(0usize);
+        let mut row_slot_ids = Vec::new();
+        for (bi, &bc) in b_counts.iter().enumerate() {
+            if bc == 0 {
+                return Err("b_count must be >= 1".to_string());
+            }
+            if snap_indices[bi] >= 0 {
+                let sb = snap_indices[bi] as usize;
+                let need = bc.saturating_sub(1);
+                if self.snap_total_bytes > 0 && (sb + need > 3 || (0..need).any(|k| self.snap_bufs[sb + k].is_null())) {
+                    return Err(format!("invalid snap index {} for b_c={}", sb, bc));
+                }
+            }
+            row_offsets.push(row_offsets[bi] + bc);
+            for _ in 0..bc {
+                row_slot_ids.push(slot_ids[bi]);
+            }
+        }
+        let total_b = row_offsets[k_cnt];
+        if (k_cnt == 1 && snap_indices[0] <= 0) || !cfg.arch.is_qwen4() {
             let d = cfg.n_embd;
-            let ple_d = if ple_batch.is_empty() { 0 } else { ple_batch.len() / k_cnt };
+            let ple_d = if ple_batch.is_empty() { 0 } else { ple_batch.len() / total_b };
             let mut merged = TrunkBatchOut::default();
             for (bi, &sid) in slot_ids.iter().enumerate() {
-                let pb = if ple_d > 0 { &ple_batch[bi * ple_d..(bi + 1) * ple_d] } else { &[] };
-                let out = self.forward_trunk_batch(
-                    dev, cfg, sid, positions[bi], 1,
-                    &emb_batch[bi * d..(bi + 1) * d], pb,
-                    -1, -1, false, logit_mode, true, false, true,
+                let bc = b_counts[bi];
+                let ro = row_offsets[bi];
+                let sb = snap_indices[bi];
+                let s0 = if sb >= 0 && bc >= 2 { 0 } else { -1 };
+                let s1 = if sb >= 0 && bc >= 3 { 1 } else { -1 };
+                let pb = if ple_d > 0 { &ple_batch[ro * ple_d..(ro + bc) * ple_d] } else { &[] };
+                let out = self.forward_trunk_batch_unlocked(
+                    dev, cfg, sid, positions[bi], bc,
+                    &emb_batch[ro * d..(ro + bc) * d], pb,
+                    s0, s1, false, logit_mode, false, bc >= 2, true, 0, 0,
                 )?;
                 merged.argmax_ids.extend(out.argmax_ids);
                 merged.topk.extend(out.topk);
@@ -19031,33 +19166,32 @@ impl GpuStreamPlan {
             }
             return Ok(merged);
         }
-        if k_cnt > MAX_LOGIT_B || positions.iter().any(|&p| p + 1 > self.slot_ctx) {
-            return Err(format!("invalid batch k={} positions={:?}", k_cnt, positions));
+        if total_b > MAX_LOGIT_B || positions.iter().zip(b_counts.iter()).any(|(&p, &bc)| p + bc > self.slot_ctx) {
+            return Err(format!("invalid spec batch k={} total_b={} positions={:?} b_counts={:?}", k_cnt, total_b, positions, b_counts));
         }
-        let _g = self.mu.lock().unwrap();
         dev.set_device_active();
         let d = cfg.n_embd;
         let hc = cfg.hc_count;
         let hc_dim = d * hc;
         unsafe {
             for (bi, &sid) in slot_ids.iter().enumerate() {
-                self.ensure_and_sync_slot_pt(dev, sid, positions[bi] + 1)?;
+                self.ensure_and_sync_slot_pt(dev, sid, positions[bi] + b_counts[bi])?;
             }
-            let (in_rslot, ple_dev) = self.stage_chunk_inputs(dev, k_cnt, d, emb_batch, ple_batch);
+            let (in_rslot, ple_dev) = self.stage_chunk_inputs(dev, total_b, d, emb_batch, ple_batch);
             {
                 let mut ep = self.sc.emb;
                 let mut rp = self.sc.res_hc;
                 let mut di = d as i32;
                 let mut hci = hc as i32;
-                let mut bc = k_cnt as i32;
+                let mut bc = total_b as i32;
                 let mut ps: [*mut core::ffi::c_void; 5] = [
                     &mut ep as *mut _ as *mut _, &mut rp as *mut _ as *mut _,
                     &mut di as *mut _ as *mut _, &mut hci as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
                 ];
-                let _ = dev.raw_launch(self.k.hc_broadcast_emb, ((d as u32) + 255) / 256, k_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
+                let _ = dev.raw_launch(self.k.hc_broadcast_emb, ((d as u32) + 255) / 256, total_b as u32, 1, 256, 1, 1, 0, &mut ps);
             }
             if cfg.embd_norm {
-                self.launch_grouped_norm(dev, self.sc.res_hc, std::ptr::null_mut(), self.sc.res_hc, d, 1, cfg.rms_eps, k_cnt);
+                self.launch_grouped_norm(dev, self.sc.res_hc, std::ptr::null_mut(), self.sc.res_hc, d, 1, cfg.rms_eps, total_b);
             }
             let fuse_hc_ok = phase_b_hc_on() && d % 32 == 0 && d <= 4096 && hc <= 8;
             let mut prev_hc_norm_fused = false;
@@ -19066,31 +19200,31 @@ impl GpuStreamPlan {
                 let rl = &self.resolved_layers[l];
                 let has_ple_l = sl0_arc.layers[l].ple_conv_bytes > 0 && !ple_batch.is_empty();
                 if has_ple_l {
-                    self.run_ple_lockstep(dev, rl, l, slot_ids, ple_dev);
+                    self.run_ple_lockstep(dev, rl, l, slot_ids, b_counts, &row_offsets, snap_indices, ple_dev);
                     prev_hc_norm_fused = false;
                 }
                 self.launch_hc_mix_w(
                     dev, cfg,
                     rl.hc_attn_norm, rl.hc_attn_di, rl.hc_attn_up,
-                    self.sc.res_hc, self.sc.block_in, self.sc.block_in_q, k_cnt, prev_hc_norm_fused,
+                    self.sc.res_hc, self.sc.block_in, self.sc.block_in_q, total_b, prev_hc_norm_fused,
                 );
                 if !cfg.is_recurrent_layer(l) {
-                    self.launch_full_attn_layer_lockstep(dev, cfg, l, slot_ids, positions);
+                    self.launch_full_attn_layer_lockstep(dev, cfg, l, slot_ids, positions, b_counts, &row_offsets);
                 } else {
-                    self.launch_deltanet_layer_lockstep(dev, cfg, rl, l, slot_ids);
+                    self.launch_deltanet_layer_lockstep(dev, cfg, rl, l, slot_ids, b_counts, &row_offsets, snap_indices);
                 }
                 let fuse_mid = fuse_hc_ok && rl.hc_ffn_di.is_some() && rl.hc_ffn_up.is_some();
                 if fuse_mid {
-                    self.launch_hc_combine_norm_q8_1(dev, cfg, rl.hc_ffn_norm, self.sc.res_hc, self.sc.block_out, k_cnt);
+                    self.launch_hc_combine_norm_q8_1(dev, cfg, rl.hc_ffn_norm, self.sc.res_hc, self.sc.block_out, total_b);
                 } else {
-                    self.launch_hc_combine(dev, cfg, self.sc.res_hc, self.sc.block_out, k_cnt);
+                    self.launch_hc_combine(dev, cfg, self.sc.res_hc, self.sc.block_out, total_b);
                 }
                 self.launch_hc_mix_w(
                     dev, cfg,
                     rl.hc_ffn_norm, rl.hc_ffn_di, rl.hc_ffn_up,
-                    self.sc.res_hc, self.sc.block_in, self.sc.block_in_q, k_cnt, fuse_mid,
+                    self.sc.res_hc, self.sc.block_in, self.sc.block_in_q, total_b, fuse_mid,
                 );
-                let _ = self.launch_moe_layer_r(dev, cfg, rl, k_cnt);
+                let _ = self.launch_moe_layer_r(dev, cfg, rl, total_b);
                 let fuse_next = fuse_hc_ok
                     && l + 1 < cfg.n_layers
                     && !(sl0_arc.layers[l + 1].ple_conv_bytes > 0 && !ple_batch.is_empty())
@@ -19098,11 +19232,11 @@ impl GpuStreamPlan {
                     && self.resolved_layers[l + 1].hc_attn_up.is_some();
                 if fuse_next {
                     self.launch_hc_combine_norm_q8_1(
-                        dev, cfg, self.resolved_layers[l + 1].hc_attn_norm, self.sc.res_hc, self.sc.block_out, k_cnt,
+                        dev, cfg, self.resolved_layers[l + 1].hc_attn_norm, self.sc.res_hc, self.sc.block_out, total_b,
                     );
                     prev_hc_norm_fused = true;
                 } else {
-                    self.launch_hc_combine(dev, cfg, self.sc.res_hc, self.sc.block_out, k_cnt);
+                    self.launch_hc_combine(dev, cfg, self.sc.res_hc, self.sc.block_out, total_b);
                     prev_hc_norm_fused = false;
                 }
             }
@@ -19110,8 +19244,14 @@ impl GpuStreamPlan {
             {
                 let sg = self.slots.read().unwrap();
                 for (bi, &sid) in slot_ids.iter().enumerate() {
-                    let src = (self.sc.res_hc as *const u8).add(bi * hc_dim * 4) as *const _;
-                    let _ = dev.raw_d2d_async(sg[sid].h_trunk_ptr, src, hc_dim * 4);
+                    let bc = b_counts[bi];
+                    let ro = row_offsets[bi];
+                    if bc >= 2 && !sg[sid].h_verify_ptr.is_null() {
+                        let src_v = (self.sc.res_hc as *const u8).add(ro * hc_dim * 4) as *const _;
+                        let _ = dev.raw_d2d_async(sg[sid].h_verify_ptr, src_v, bc * hc_dim * 4);
+                    }
+                    let src_last = (self.sc.res_hc as *const u8).add((ro + bc - 1) * hc_dim * 4) as *const _;
+                    let _ = dev.raw_d2d_async(sg[sid].h_trunk_ptr, src_last, hc_dim * 4);
                 }
             }
             if logit_mode == LogitMode::None {
@@ -19121,33 +19261,33 @@ impl GpuStreamPlan {
             self.launch_hc_mix_w(
                 dev, cfg,
                 self.w_out_hc_norm, self.w_out_hc_di, self.w_out_hc_up,
-                self.sc.res_hc, self.sc.block_in, self.sc.block_in_q, k_cnt, false,
+                self.sc.res_hc, self.sc.block_in, self.sc.block_in_q, total_b, false,
             );
             if let Some(wout) = self.w_output {
-                self.launch_gemm(dev, wout, self.sc.block_in, self.sc.block_in_q, self.sc.logits, k_cnt, cfg.vocab_size);
-                self.launch_lora_opt(dev, self.w_output_lora, self.sc.block_in, self.sc.logits, k_cnt, cfg.vocab_size);
+                self.launch_gemm(dev, wout, self.sc.block_in, self.sc.block_in_q, self.sc.logits, total_b, cfg.vocab_size);
+                self.launch_lora_opt(dev, self.w_output_lora, self.sc.block_in, self.sc.logits, total_b, cfg.vocab_size);
             }
-            self.maybe_launch_vocab_mask_lockstep(dev, slot_ids, cfg.vocab_size);
+            self.maybe_launch_vocab_mask_lockstep(dev, &row_slot_ids, cfg.vocab_size);
             if matches!(logit_mode, LogitMode::Full) {
-                self.launch_logit_scale_softcap(dev, cfg, k_cnt);
+                self.launch_logit_scale_softcap(dev, cfg, total_b);
             }
             let eff_mode = match logit_mode {
                 LogitMode::None => LogitMode::None,
                 LogitMode::Argmax => {
-                    self.launch_argmax_scaled(dev, cfg.vocab_size, k_cnt, cfg.logit_scale, cfg.final_logit_softcap, self.sc.argmax_out_dev);
+                    self.launch_argmax_scaled(dev, cfg.vocab_size, total_b, cfg.logit_scale, cfg.final_logit_softcap, self.sc.argmax_out_dev);
                     LogitMode::Argmax
                 }
                 LogitMode::TopK(req_k) => {
-                    if let Some(k_eff) = self.launch_topk_scaled(dev, cfg.vocab_size, k_cnt, req_k, cfg.logit_scale, cfg.final_logit_softcap, self.sc.topk_out_dev) {
+                    if let Some(k_eff) = self.launch_topk_scaled(dev, cfg.vocab_size, total_b, req_k, cfg.logit_scale, cfg.final_logit_softcap, self.sc.topk_out_dev) {
                         LogitMode::TopK(k_eff)
                     } else {
-                        self.launch_logit_scale_softcap(dev, cfg, k_cnt);
-                        let _ = dev.raw_d2h_async(self.sc.logits_host, self.sc.logits, k_cnt * cfg.vocab_size * 4);
+                        self.launch_logit_scale_softcap(dev, cfg, total_b);
+                        let _ = dev.raw_d2h_async(self.sc.logits_host, self.sc.logits, total_b * cfg.vocab_size * 4);
                         LogitMode::Full
                     }
                 }
                 LogitMode::Full => {
-                    let _ = dev.raw_d2h_async(self.sc.logits_host, self.sc.logits, k_cnt * cfg.vocab_size * 4);
+                    let _ = dev.raw_d2h_async(self.sc.logits_host, self.sc.logits, total_b * cfg.vocab_size * 4);
                     LogitMode::Full
                 }
             };
@@ -19157,20 +19297,20 @@ impl GpuStreamPlan {
             match eff_mode {
                 LogitMode::None => Ok(TrunkBatchOut::default()),
                 LogitMode::Argmax => {
-                    let mut ids = vec![0u32; k_cnt];
-                    std::ptr::copy_nonoverlapping(self.sc.argmax_out_host as *const u32, ids.as_mut_ptr(), k_cnt);
+                    let mut ids = vec![0u32; total_b];
+                    std::ptr::copy_nonoverlapping(self.sc.argmax_out_host as *const u32, ids.as_mut_ptr(), total_b);
                     Ok(TrunkBatchOut { argmax_ids: ids, topk: Vec::new(), logits: Vec::new() })
                 }
                 LogitMode::TopK(k_eff) => {
-                    let src = std::slice::from_raw_parts(self.sc.topk_out_host as *const TopKPair, k_cnt * k_eff);
-                    let mut topk = Vec::with_capacity(k_cnt);
-                    for b in 0..k_cnt {
+                    let src = std::slice::from_raw_parts(self.sc.topk_out_host as *const TopKPair, total_b * k_eff);
+                    let mut topk = Vec::with_capacity(total_b);
+                    for b in 0..total_b {
                         topk.push(src[b * k_eff..(b + 1) * k_eff].iter().map(|p| (p.id, p.val)).collect());
                     }
                     Ok(TrunkBatchOut { argmax_ids: Vec::new(), topk, logits: Vec::new() })
                 }
                 LogitMode::Full => {
-                    let n_el = k_cnt * cfg.vocab_size;
+                    let n_el = total_b * cfg.vocab_size;
                     let mut logits = vec![0.0f32; n_el];
                     std::ptr::copy_nonoverlapping(self.sc.logits_host as *const f32, logits.as_mut_ptr(), n_el);
                     Ok(TrunkBatchOut { argmax_ids: Vec::new(), topk: Vec::new(), logits })
@@ -19588,6 +19728,215 @@ impl GpuStreamPlan {
         }
     }
 
+    pub fn mtp_refresh_and_draft_multi_slot(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        reqs: &[MtpSlotDraftIn<'_>],
+    ) -> Result<Vec<(Vec<u32>, f32, f32, Option<u32>)>, String> {
+        let _g = self.mu.lock().unwrap();
+        self.mtp_refresh_and_draft_multi_slot_unlocked(rocm, cfg, reqs)
+    }
+
+    fn mtp_refresh_and_draft_multi_slot_unlocked(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        reqs: &[MtpSlotDraftIn<'_>],
+    ) -> Result<Vec<(Vec<u32>, f32, f32, Option<u32>)>, String> {
+        let mut results: Vec<(Vec<u32>, f32, f32, Option<u32>)> =
+            reqs.iter().map(|_| (Vec::new(), 10.0f32, 10.0f32, None)).collect();
+        if reqs.is_empty() || cfg.n_nextn_layers == 0 {
+            return Ok(results);
+        }
+        let mtp_l = cfg.n_layers;
+        if self.resolved_layers.get(mtp_l).and_then(|r| r.nextn_eh_proj).is_none() {
+            return Ok(results);
+        }
+        rocm.set_device_active();
+        let d = cfg.n_embd;
+        let hc = cfg.hc_count;
+        let hc_dim = d * hc;
+        unsafe {
+            // Step 1: refresh pending accepted KV rows + optional `refresh_cur_kv_only` (zero `blk.40` KV holes).
+            for r in reqs {
+                let r_cnt = r.refresh_h_idx.len();
+                let extra = if r.want_draft { r.n_draft.min(2) } else if r.refresh_cur_kv_only { 1 } else { 0 };
+                let max_tok = (if r_cnt > 0 { r.refresh_pos0 + r_cnt } else { 0 })
+                    .max(r.cur_pos + extra)
+                    .min(self.slot_ctx);
+                if max_tok == 0 {
+                    continue;
+                }
+                self.ensure_and_sync_slot_pt(rocm, r.slot_id, max_tok)?;
+                let sl_arc = self.slot_arc(r.slot_id).expect("valid slot_id");
+                let sl = sl_arc.as_ref();
+                if r_cnt > 0 && r.refresh_embs.len() == r_cnt * d && r.refresh_pos0 + r_cnt <= self.slot_ctx {
+                    let _ = self.stage_chunk_inputs(rocm, r_cnt, d, r.refresh_embs, &[]);
+                    let h_src_base = if !sl.h_verify_ptr.is_null() {
+                        sl.h_verify_ptr as *const u8
+                    } else {
+                        self.sc.h_batch_dev as *const u8
+                    };
+                    for (bi, &hi) in r.refresh_h_idx.iter().enumerate() {
+                        let dst = (self.sc.mtp_h_in as *mut u8).add(bi * hc_dim * 4) as *mut _;
+                        let src = h_src_base.add(hi * hc_dim * 4) as *const _;
+                        let _ = rocm.raw_d2d_async(dst, src, hc_dim * 4);
+                    }
+                    self.launch_mtp_block(
+                        rocm, cfg, mtp_l, r.slot_id, "", sl.pt_dev,
+                        self.sc.emb, self.sc.mtp_h_in, r.refresh_pos0, r_cnt,
+                        false, std::ptr::null_mut(), std::ptr::null_mut(),
+                    );
+                }
+                if !r.want_draft && r.refresh_cur_kv_only && r.cur_emb.len() == d && r.cur_pos < self.slot_ctx {
+                    let _ = self.stage_chunk_inputs(rocm, 1, d, r.cur_emb, &[]);
+                    self.launch_mtp_block(
+                        rocm, cfg, mtp_l, r.slot_id, "", sl.pt_dev,
+                        self.sc.emb, sl.h_trunk_ptr, r.cur_pos, 1,
+                        false, std::ptr::null_mut(), std::ptr::null_mut(),
+                    );
+                }
+            }
+
+            // Step 2: ONE batched Draft-1 forward across all drafting slots (shares `weh`, QKV, MoE, LM head!).
+            let draft_idxs: Vec<usize> = reqs
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.want_draft && r.n_draft >= 1 && r.cur_emb.len() == d && r.cur_pos < self.slot_ctx)
+                .map(|(i, _)| i)
+                .collect();
+            if draft_idxs.is_empty() {
+                return Ok(results);
+            }
+            let m = draft_idxs.len();
+            let rl = &self.resolved_layers[mtp_l];
+            let Some(weh) = rl.nextn_eh_proj else { return Ok(results); };
+            let mut d1_embs = Vec::with_capacity(m * d);
+            let mut d_sids = Vec::with_capacity(m);
+            let mut d_pos = Vec::with_capacity(m);
+            for &oi in &draft_idxs {
+                let r = &reqs[oi];
+                d1_embs.extend_from_slice(r.cur_emb);
+                d_sids.push(r.slot_id);
+                d_pos.push(r.cur_pos);
+            }
+            let ones = vec![1usize; m];
+            let row_offs: Vec<usize> = (0..=m).collect();
+            let _ = self.stage_chunk_inputs(rocm, m, d, &d1_embs, &[]);
+            for (bi, &sid) in d_sids.iter().enumerate() {
+                let sl_arc = self.slot_arc(sid).expect("valid slot_id");
+                let dst = (self.sc.mtp_h_in as *mut u8).add(bi * hc_dim * 4) as *mut _;
+                let _ = rocm.raw_d2d_async(dst, sl_arc.h_trunk_ptr, hc_dim * 4);
+            }
+            self.launch_grouped_norm(rocm, self.sc.emb, rl.nextn_enorm, self.sc.mtp_e_norm, d, 1, cfg.rms_eps, m);
+            self.launch_grouped_norm(rocm, self.sc.mtp_h_in, rl.nextn_hnorm, self.sc.mtp_h_norm, d, hc, cfg.rms_eps, m);
+            {
+                let mut ep = self.sc.mtp_e_norm;
+                let mut hp = self.sc.mtp_h_norm;
+                let mut eh = self.sc.mtp_eh_in;
+                let mut di = d as i32;
+                let mut hci = hc as i32;
+                let mut bc = m as i32;
+                let mut ps: [*mut core::ffi::c_void; 6] = [
+                    &mut ep as *mut _ as *mut _, &mut hp as *mut _ as *mut _, &mut eh as *mut _ as *mut _,
+                    &mut di as *mut _ as *mut _, &mut hci as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                ];
+                let _ = rocm.raw_launch(self.k.mtp_concat_eh, hc as u32, m as u32, 1, 256, 1, 1, 0, &mut ps);
+            }
+            self.launch_quant(rocm, self.sc.mtp_eh_in, self.sc.mtp_eh_q, m * hc * d * 2);
+            self.launch_gemm(rocm, weh, self.sc.mtp_eh_in, self.sc.mtp_eh_q, self.sc.mtp_res_hc, m * hc, d);
+            self.launch_hc_mix_w(rocm, cfg, rl.hc_attn_norm, rl.hc_attn_di, rl.hc_attn_up, self.sc.mtp_res_hc, self.sc.block_in, self.sc.block_in_q, m, false);
+            self.launch_full_attn_layer_lockstep(rocm, cfg, mtp_l, &d_sids, &d_pos, &ones, &row_offs);
+            let fuse_hc_ok = phase_b_hc_on() && d % 32 == 0 && d <= 4096;
+            let fuse_mid = fuse_hc_ok && rl.hc_ffn_di.is_some() && rl.hc_ffn_up.is_some();
+            if fuse_mid {
+                self.launch_hc_combine_norm_q8_1(rocm, cfg, rl.hc_ffn_norm, self.sc.mtp_res_hc, self.sc.block_out, m);
+            } else {
+                self.launch_hc_combine(rocm, cfg, self.sc.mtp_res_hc, self.sc.block_out, m);
+            }
+            self.launch_hc_mix_w(rocm, cfg, rl.hc_ffn_norm, rl.hc_ffn_di, rl.hc_ffn_up, self.sc.mtp_res_hc, self.sc.block_in, self.sc.block_in_q, m, fuse_mid);
+            let _ = self.launch_moe_layer_r(rocm, cfg, rl, m);
+            self.launch_hc_combine(rocm, cfg, self.sc.mtp_res_hc, self.sc.block_out, m);
+            self.launch_hc_mix_w(rocm, cfg, rl.nextn_hc_head_norm, rl.nextn_hc_head_di, rl.nextn_hc_head_up, self.sc.mtp_res_hc, self.sc.block_in, self.sc.block_in_q, m, false);
+            if let Some(wout) = self.w_output {
+                self.launch_gemm(rocm, wout, self.sc.block_in, self.sc.block_in_q, self.sc.logits, m, cfg.vocab_size);
+                self.launch_lora_opt(rocm, self.w_output_lora, self.sc.block_in, self.sc.logits, m, cfg.vocab_size);
+            }
+            self.maybe_launch_vocab_mask_lockstep(rocm, &d_sids, cfg.vocab_size);
+            std::ptr::write_bytes(self.sc.draft_out_host as *mut u8, 0, 32);
+            let margin_ptr = if m <= 8 { self.sc.draft_out_dev } else { std::ptr::null_mut() };
+            self.launch_argmax_with_margin_id2(
+                rocm, cfg.vocab_size, m, cfg.logit_scale, cfg.final_logit_softcap,
+                self.sc.argmax_out_dev, margin_ptr, std::ptr::null_mut(),
+            );
+            let seq_before = self.in_ring_seq.load(Ordering::Acquire);
+            rocm.raw_stream_sync()?;
+            self.in_ring_synced.fetch_max(seq_before, Ordering::Release);
+            let mut d1_ids = vec![0u32; m];
+            std::ptr::copy_nonoverlapping(self.sc.argmax_out_host as *const u32, d1_ids.as_mut_ptr(), m);
+            for (bi, &oi) in draft_idxs.iter().enumerate() {
+                let m1 = if m <= 8 {
+                    let v = *((self.sc.draft_out_host as *const f32).add(bi));
+                    if v.is_finite() { v } else { 10.0 }
+                } else {
+                    10.0
+                };
+                results[oi].0.push(d1_ids[bi]);
+                results[oi].1 = m1;
+            }
+
+            // Step 3: optional Draft-2 chaining for any slot granted `n_draft >= 2`.
+            let d2_list: Vec<(usize, usize)> = draft_idxs
+                .iter()
+                .enumerate()
+                .filter(|(_, &oi)| reqs[oi].n_draft >= 2 && reqs[oi].cur_pos + 2 < self.slot_ctx)
+                .map(|(bi, &oi)| (bi, oi))
+                .collect();
+            if !d2_list.is_empty() {
+                if let Some(wemb) = self.w_token_embd {
+                    let emb_fn = match wemb.qtype {
+                        GgmlType::Q5K => self.k.embed_tok_q5_k,
+                        qt if qt.is_generic() && d % 256 == 0 => self.k.embed_gen[gen_index(qt).unwrap()],
+                        _ => self.k.embed_tok_f32,
+                    };
+                    // Snapshot all needed `mtp_res_hc` rows into `h_batch_dev` so D2 passes cannot clobber each other.
+                    for &(bi, _) in &d2_list {
+                        let dst = (self.sc.h_batch_dev as *mut u8).add(bi * hc_dim * 4) as *mut _;
+                        let src = (self.sc.mtp_res_hc as *const u8).add(bi * hc_dim * 4) as *const _;
+                        let _ = rocm.raw_d2d_async(dst, src, hc_dim * 4);
+                    }
+                    for &(bi, oi) in &d2_list {
+                        let r = &reqs[oi];
+                        let sl_arc = self.slot_arc(r.slot_id).expect("valid slot_id");
+                        let mut wp = wemb.ptr;
+                        let mut tp = (self.sc.argmax_out_dev as *mut u8).add(bi * 4) as *mut core::ffi::c_void;
+                        let mut ci = d as i32;
+                        let mut op = self.sc.emb;
+                        let mut ps: [*mut core::ffi::c_void; 4] = [
+                            &mut wp as *mut _ as *mut _, &mut tp as *mut _ as *mut _,
+                            &mut ci as *mut _ as *mut _, &mut op as *mut _ as *mut _,
+                        ];
+                        let _ = rocm.raw_launch(emb_fn, 1, 1, 1, 256, 1, 1, 0, &mut ps);
+                        let h_src = (self.sc.h_batch_dev as *const u8).add(bi * hc_dim * 4) as *mut _;
+                        let d2_out = (self.sc.draft_out_dev as *mut u8).add(16) as *mut _;
+                        let d2_m = (self.sc.draft_out_dev as *mut u8).add(20) as *mut _;
+                        self.launch_mtp_block(
+                            rocm, cfg, mtp_l, r.slot_id, "", sl_arc.pt_dev,
+                            self.sc.emb, h_src, r.cur_pos + 1, 1, true, d2_out, d2_m,
+                        );
+                        rocm.raw_stream_sync()?;
+                        let d2_tok = *((self.sc.draft_out_host as *const u8).add(16) as *const u32);
+                        let d2_mv = *((self.sc.draft_out_host as *const u8).add(20) as *const f32);
+                        results[oi].0.push(d2_tok);
+                        results[oi].2 = if d2_mv.is_finite() { d2_mv } else { 10.0 };
+                    }
+                }
+            }
+            Ok(results)
+        }
+    }
+
     pub fn free_all(&mut self, rocm: &dyn StreamGpuDevice) {
         rocm.set_device_active();
         for b in self.owned_bufs.drain(..) {
@@ -19661,7 +20010,32 @@ impl GpuStreamPlan {
     }
 }
 
+pub struct MtpSlotDraftIn<'a> {
+    pub slot_id: usize,
+    pub refresh_embs: &'a [f32],
+    pub refresh_h_idx: &'a [usize],
+    pub refresh_pos0: usize,
+    pub cur_emb: &'a [f32],
+    pub cur_pos: usize,
+    pub n_draft: usize,
+    pub want_draft: bool,
+    pub refresh_cur_kv_only: bool,
+}
+
 impl<'a> DecodeStepGuard<'a> {
+    pub fn num_dev_snaps(&self) -> usize {
+        self.plan.num_dev_snaps()
+    }
+
+    pub fn mtp_refresh_and_draft_multi_slot(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        reqs: &[MtpSlotDraftIn<'_>],
+    ) -> Result<Vec<(Vec<u32>, f32, f32, Option<u32>)>, String> {
+        self.plan.mtp_refresh_and_draft_multi_slot_unlocked(rocm, cfg, reqs)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn mtp_refresh_and_draft<F: FnOnce()>(
         &self,
@@ -19798,8 +20172,25 @@ impl<'a> DecodeStepGuard<'a> {
         ple_batch: &[f32],
         logit_mode: LogitMode,
     ) -> Result<TrunkBatchOut, String> {
-        let _ = self;
-        self.plan.forward_multi_slot_batch(dev, cfg, slot_ids, positions, emb_batch, ple_batch, logit_mode)
+        let b_counts = vec![1usize; slot_ids.len()];
+        let snap_indices = vec![-1i32; slot_ids.len()];
+        self.plan.forward_multi_slot_spec_batch_unlocked(dev, cfg, slot_ids, positions, &b_counts, &snap_indices, emb_batch, ple_batch, logit_mode)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_multi_slot_spec_batch(
+        &self,
+        dev: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        slot_ids: &[usize],
+        positions: &[usize],
+        b_counts: &[usize],
+        snap_indices: &[i32],
+        emb_batch: &[f32],
+        ple_batch: &[f32],
+        logit_mode: LogitMode,
+    ) -> Result<TrunkBatchOut, String> {
+        self.plan.forward_multi_slot_spec_batch_unlocked(dev, cfg, slot_ids, positions, b_counts, snap_indices, emb_batch, ple_batch, logit_mode)
     }
 }
 
@@ -21429,6 +21820,25 @@ impl DualStreamPlan {
         self.forward_multi_slot_batch(dev0, dev1, slot_ids, &positions, emb_batch, ple_batch, logit_mode)
     }
 
+    pub fn num_dev_snaps(&self) -> usize {
+        match self {
+            Self::Tp2(t) => t.ranks[0].num_dev_snaps().min(t.ranks[1].num_dev_snaps()),
+            Self::Pp2(p) => p.stage0.num_dev_snaps().min(p.stage1.num_dev_snaps()),
+        }
+    }
+
+    pub fn mtp_refresh_and_draft_multi_slot(
+        &self,
+        dev0: &dyn StreamGpuDevice,
+        dev1: &dyn StreamGpuDevice,
+        reqs: &[MtpSlotDraftIn<'_>],
+    ) -> Result<Vec<(Vec<u32>, f32, f32, Option<u32>)>, String> {
+        match self {
+            Self::Tp2(t) => t.mtp_refresh_and_draft_multi_slot(dev0, dev1, reqs),
+            Self::Pp2(p) => p.stage1.mtp_refresh_and_draft_multi_slot(dev1, &p.stage1.local_cfg, reqs),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn forward_multi_slot_batch(
         &self,
@@ -21440,9 +21850,27 @@ impl DualStreamPlan {
         ple_batch: &[f32],
         logit_mode: LogitMode,
     ) -> Result<TrunkBatchOut, String> {
+        let b_counts = vec![1usize; slot_ids.len()];
+        let snap_indices = vec![-1i32; slot_ids.len()];
+        self.forward_multi_slot_spec_batch(dev0, dev1, slot_ids, positions, &b_counts, &snap_indices, emb_batch, ple_batch, logit_mode)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_multi_slot_spec_batch(
+        &self,
+        dev0: &dyn StreamGpuDevice,
+        dev1: &dyn StreamGpuDevice,
+        slot_ids: &[usize],
+        positions: &[usize],
+        b_counts: &[usize],
+        snap_indices: &[i32],
+        emb_batch: &[f32],
+        ple_batch: &[f32],
+        logit_mode: LogitMode,
+    ) -> Result<TrunkBatchOut, String> {
         match self {
-            Self::Tp2(t) => t.forward_multi_slot_batch(dev0, dev1, slot_ids, positions, emb_batch, ple_batch, logit_mode),
-            Self::Pp2(p) => p.forward_multi_slot_batch(dev0, dev1, slot_ids, positions, emb_batch, ple_batch, logit_mode),
+            Self::Tp2(t) => t.forward_multi_slot_spec_batch(dev0, dev1, slot_ids, positions, b_counts, snap_indices, emb_batch, ple_batch, logit_mode),
+            Self::Pp2(p) => p.forward_multi_slot_spec_batch(dev0, dev1, slot_ids, positions, b_counts, snap_indices, emb_batch, ple_batch, logit_mode),
         }
     }
 
@@ -25431,6 +25859,10 @@ impl Tp2StreamPlan {
         dev: &dyn StreamGpuDevice,
         slot_ids: &[usize],
         positions: &[usize],
+        b_counts: &[usize],
+        row_offsets: &[usize],
+        row_slot_ids: &[usize],
+        snap_indices: &[i32],
         emb_batch: &[f32],
         ple_batch: &[f32],
         logit_mode: LogitMode,
@@ -25446,27 +25878,28 @@ impl Tp2StreamPlan {
         let hc = cfg.hc_count;
         let hc_dim = d * hc;
         let k_cnt = slot_ids.len();
+        let total_b = row_offsets[k_cnt];
         for (bi, &sid) in slot_ids.iter().enumerate() {
-            r.ensure_and_sync_slot_pt(dev, sid, positions[bi] + 1)?;
+            r.ensure_and_sync_slot_pt(dev, sid, positions[bi] + b_counts[bi])?;
         }
-        let (in_rslot, ple_dev) = r.stage_chunk_inputs(dev, k_cnt, d, emb_batch, ple_batch);
+        let (in_rslot, ple_dev) = r.stage_chunk_inputs(dev, total_b, d, emb_batch, ple_batch);
         {
             let mut ep = r.sc.emb;
             let mut rp = r.sc.res_hc;
             let mut di = d as i32;
             let mut hci = hc as i32;
-            let mut bc = k_cnt as i32;
+            let mut bc = total_b as i32;
             let mut ps: [*mut core::ffi::c_void; 5] = [
                 &mut ep as *mut _ as *mut _, &mut rp as *mut _ as *mut _,
                 &mut di as *mut _ as *mut _, &mut hci as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
             ];
-            let _ = dev.raw_launch(r.k.hc_broadcast_emb, ((d as u32) + 255) / 256, k_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
+            let _ = dev.raw_launch(r.k.hc_broadcast_emb, ((d as u32) + 255) / 256, total_b as u32, 1, 256, 1, 1, 0, &mut ps);
             if cfg.embd_norm {
-                r.launch_grouped_norm(dev, r.sc.res_hc, std::ptr::null_mut(), r.sc.res_hc, d, 1, cfg.rms_eps, k_cnt);
+                r.launch_grouped_norm(dev, r.sc.res_hc, std::ptr::null_mut(), r.sc.res_hc, d, 1, cfg.rms_eps, total_b);
             }
         }
         let fuse_hc_ok = phase_b_hc_on() && d % 32 == 0 && d <= 4096 && hc <= 8;
-        let ar_mode = self.ar_mode_non_p2p(k_cnt * d);
+        let ar_mode = self.ar_mode_non_p2p(total_b * d);
         let mut ar_c = ar_start;
         let mut prev_hc_norm_fused = false;
 
@@ -25475,39 +25908,44 @@ impl Tp2StreamPlan {
             let rl = &r.resolved_layers[l];
             let has_ple_l = sl0_ls.layers[l].ple_conv_bytes > 0 && !ple_batch.is_empty();
             if has_ple_l {
-                r.run_ple_lockstep(dev, rl, l, slot_ids, ple_dev);
+                r.run_ple_lockstep(dev, rl, l, slot_ids, b_counts, row_offsets, snap_indices, ple_dev);
                 prev_hc_norm_fused = false;
             }
             r.launch_hc_mix_w(
                 dev, &r.local_cfg,
                 rl.hc_attn_norm, rl.hc_attn_di, rl.hc_attn_up,
-                r.sc.res_hc, r.sc.block_in, r.sc.block_in_q, k_cnt, prev_hc_norm_fused,
+                r.sc.res_hc, r.sc.block_in, r.sc.block_in_q, total_b, prev_hc_norm_fused,
             );
             if !cfg.is_recurrent_layer(l) {
-                r.launch_full_attn_layer_lockstep(dev, &r.local_cfg, l, slot_ids, positions);
+                r.launch_full_attn_layer_lockstep(dev, &r.local_cfg, l, slot_ids, positions, b_counts, row_offsets);
             } else {
-                r.launch_deltanet_layer_lockstep(dev, &r.local_cfg, rl, l, slot_ids);
+                r.launch_deltanet_layer_lockstep(dev, &r.local_cfg, rl, l, slot_ids, b_counts, row_offsets, snap_indices);
             }
             let fuse_mid = fuse_hc_ok && rl.hc_ffn_di.is_some() && rl.hc_ffn_up.is_some();
             if flag_mode {
                 let slot_k = l * 2;
-                self.rank_ar_publish_flag(idx, dev, slot_k, r.sc.block_out, k_cnt * d, fgen, std::ptr::null_mut());
-                self.rank_ar_hc_combine_consume_flag(idx, dev, slot_k, k_cnt, d, hc, cfg.rms_eps, r.sc.res_hc, rl.hc_ffn_norm, fuse_mid, fgen, std::ptr::null_mut());
+                self.rank_ar_publish_flag(idx, dev, slot_k, r.sc.block_out, total_b * d, fgen, std::ptr::null_mut());
+                self.rank_ar_hc_combine_consume_flag(idx, dev, slot_k, total_b, d, hc, cfg.rms_eps, r.sc.res_hc, rl.hc_ffn_norm, fuse_mid, fgen, std::ptr::null_mut());
             } else if fuse_hc_ok {
-                self.rank_ar_publish(idx, dev, ar_c, r.sc.block_out, k_cnt * d, ar_mode, true);
-                self.rank_ar_hc_combine_consume(idx, dev, ar_c, k_cnt, d, hc, cfg.rms_eps, ar_mode, r.sc.res_hc, rl.hc_ffn_norm, fuse_mid, true);
+                self.rank_ar_publish(idx, dev, ar_c, r.sc.block_out, total_b * d, ar_mode, true);
+                self.rank_ar_hc_combine_consume(idx, dev, ar_c, total_b, d, hc, cfg.rms_eps, ar_mode, r.sc.res_hc, rl.hc_ffn_norm, fuse_mid, true);
             } else {
-                self.rank_ar_publish(idx, dev, ar_c, r.sc.block_out, k_cnt * d, ar_mode, true);
+                self.rank_ar_publish(idx, dev, ar_c, r.sc.block_out, total_b * d, ar_mode, true);
                 let seq = ar_c % TP_EV_RING;
                 let slot = ar_c % TP_RING_SLOTS;
                 while self.ev_ready_rec[1 - idx][seq].load(Ordering::Acquire) < ar_c + 1 { std::hint::spin_loop(); }
                 let _ = dev.raw_stream_wait_event(self.ev_ready[1 - idx][seq]);
                 let peer = (self.ring_peer_view[idx] as *mut u8).add(slot * self.ring_slot_bytes) as *mut core::ffi::c_void;
-                let total_elems = k_cnt * d;
+                let total_elems = total_b * d;
                 let pe = if total_elems % 8 == 0 { total_elems / 8 } else if total_elems % 4 == 0 { total_elems / 4 } else { total_elems };
                 let mut dp = r.sc.block_out; let mut pp = peer; let mut n = total_elems as i32;
                 let mut ps: [*mut core::ffi::c_void; 3] = [&mut dp as *mut _ as *mut _, &mut pp as *mut _ as *mut _, &mut n as *mut _ as *mut _];
-                if ar_mode == 1 {
+                if ar_mode == 2 {
+                    let tb = total_elems / 32;
+                    let mut ntb = tb as i32;
+                    let mut qps: [*mut core::ffi::c_void; 3] = [&mut dp as *mut _ as *mut _, &mut pp as *mut _ as *mut _, &mut ntb as *mut _ as *mut _];
+                    let _ = dev.raw_launch(r.k.add_q8_ar_to_f32, ((tb as u32) + 3) / 4, 1, 1, 128, 1, 1, 0, &mut qps);
+                } else if ar_mode == 1 {
                     let _ = dev.raw_launch(r.k.add_bf16_to_f32, ((pe as u32) + 255) / 256, 1, 1, 256, 1, 1, 0, &mut ps);
                 } else {
                     let mut o = r.sc.block_out;
@@ -25516,15 +25954,15 @@ impl Tp2StreamPlan {
                 }
                 dev.raw_event_record(self.ev_done[idx][seq]);
                 self.ev_done_rec[idx][seq].store(ar_c + 1, Ordering::Release);
-                r.launch_hc_combine(dev, &r.local_cfg, r.sc.res_hc, r.sc.block_out, k_cnt);
+                r.launch_hc_combine(dev, &r.local_cfg, r.sc.res_hc, r.sc.block_out, total_b);
             }
             ar_c += 1;
             r.launch_hc_mix_w(
                 dev, &r.local_cfg,
                 rl.hc_ffn_norm, rl.hc_ffn_di, rl.hc_ffn_up,
-                r.sc.res_hc, r.sc.block_in, r.sc.block_in_q, k_cnt, fuse_mid,
+                r.sc.res_hc, r.sc.block_in, r.sc.block_in_q, total_b, fuse_mid,
             );
-            let _ = r.launch_moe_layer_r(dev, &r.local_cfg, rl, k_cnt);
+            let _ = r.launch_moe_layer_r(dev, &r.local_cfg, rl, total_b);
             let fuse_next = fuse_hc_ok
                 && l + 1 < cfg.n_layers
                 && !(sl0_ls.layers[l + 1].ple_conv_bytes > 0 && !ple_batch.is_empty())
@@ -25533,25 +25971,30 @@ impl Tp2StreamPlan {
             let next_nw = if fuse_next { r.resolved_layers[l + 1].hc_attn_norm } else { std::ptr::null_mut() };
             if flag_mode {
                 let slot_k = l * 2 + 1;
-                self.rank_ar_publish_flag(idx, dev, slot_k, r.sc.block_out, k_cnt * d, fgen, std::ptr::null_mut());
-                self.rank_ar_hc_combine_consume_flag(idx, dev, slot_k, k_cnt, d, hc, cfg.rms_eps, r.sc.res_hc, next_nw, fuse_next, fgen, std::ptr::null_mut());
+                self.rank_ar_publish_flag(idx, dev, slot_k, r.sc.block_out, total_b * d, fgen, std::ptr::null_mut());
+                self.rank_ar_hc_combine_consume_flag(idx, dev, slot_k, total_b, d, hc, cfg.rms_eps, r.sc.res_hc, next_nw, fuse_next, fgen, std::ptr::null_mut());
                 prev_hc_norm_fused = fuse_next;
             } else if fuse_hc_ok {
-                self.rank_ar_publish(idx, dev, ar_c, r.sc.block_out, k_cnt * d, ar_mode, true);
-                self.rank_ar_hc_combine_consume(idx, dev, ar_c, k_cnt, d, hc, cfg.rms_eps, ar_mode, r.sc.res_hc, next_nw, fuse_next, true);
+                self.rank_ar_publish(idx, dev, ar_c, r.sc.block_out, total_b * d, ar_mode, true);
+                self.rank_ar_hc_combine_consume(idx, dev, ar_c, total_b, d, hc, cfg.rms_eps, ar_mode, r.sc.res_hc, next_nw, fuse_next, true);
                 prev_hc_norm_fused = fuse_next;
             } else {
-                self.rank_ar_publish(idx, dev, ar_c, r.sc.block_out, k_cnt * d, ar_mode, true);
+                self.rank_ar_publish(idx, dev, ar_c, r.sc.block_out, total_b * d, ar_mode, true);
                 let seq = ar_c % TP_EV_RING;
                 let slot = ar_c % TP_RING_SLOTS;
                 while self.ev_ready_rec[1 - idx][seq].load(Ordering::Acquire) < ar_c + 1 { std::hint::spin_loop(); }
                 let _ = dev.raw_stream_wait_event(self.ev_ready[1 - idx][seq]);
                 let peer = (self.ring_peer_view[idx] as *mut u8).add(slot * self.ring_slot_bytes) as *mut core::ffi::c_void;
-                let total_elems = k_cnt * d;
+                let total_elems = total_b * d;
                 let pe = if total_elems % 8 == 0 { total_elems / 8 } else if total_elems % 4 == 0 { total_elems / 4 } else { total_elems };
                 let mut dp = r.sc.block_out; let mut pp = peer; let mut n = total_elems as i32;
                 let mut ps: [*mut core::ffi::c_void; 3] = [&mut dp as *mut _ as *mut _, &mut pp as *mut _ as *mut _, &mut n as *mut _ as *mut _];
-                if ar_mode == 1 {
+                if ar_mode == 2 {
+                    let tb = total_elems / 32;
+                    let mut ntb = tb as i32;
+                    let mut qps: [*mut core::ffi::c_void; 3] = [&mut dp as *mut _ as *mut _, &mut pp as *mut _ as *mut _, &mut ntb as *mut _ as *mut _];
+                    let _ = dev.raw_launch(r.k.add_q8_ar_to_f32, ((tb as u32) + 3) / 4, 1, 1, 128, 1, 1, 0, &mut qps);
+                } else if ar_mode == 1 {
                     let _ = dev.raw_launch(r.k.add_bf16_to_f32, ((pe as u32) + 255) / 256, 1, 1, 256, 1, 1, 0, &mut ps);
                 } else {
                     let mut o = r.sc.block_out;
@@ -25560,7 +26003,7 @@ impl Tp2StreamPlan {
                 }
                 dev.raw_event_record(self.ev_done[idx][seq]);
                 self.ev_done_rec[idx][seq].store(ar_c + 1, Ordering::Release);
-                r.launch_hc_combine(dev, &r.local_cfg, r.sc.res_hc, r.sc.block_out, k_cnt);
+                r.launch_hc_combine(dev, &r.local_cfg, r.sc.res_hc, r.sc.block_out, total_b);
                 prev_hc_norm_fused = false;
             }
             ar_c += 1;
@@ -25569,7 +26012,13 @@ impl Tp2StreamPlan {
         {
             let sg = r.slots.read().unwrap();
             for (bi, &sid) in slot_ids.iter().enumerate() {
-                let src = (r.sc.res_hc as *const u8).add(bi * hc_dim * 4) as *const _;
+                let bc = b_counts[bi];
+                let ro = row_offsets[bi];
+                if bc >= 2 && !sg[sid].h_verify_ptr.is_null() {
+                    let src_v = (r.sc.res_hc as *const u8).add(ro * hc_dim * 4) as *const _;
+                    let _ = dev.raw_d2d_async(sg[sid].h_verify_ptr, src_v, bc * hc_dim * 4);
+                }
+                let src = (r.sc.res_hc as *const u8).add((ro + bc - 1) * hc_dim * 4) as *const _;
                 let _ = dev.raw_d2d_async(sg[sid].h_trunk_ptr, src, hc_dim * 4);
             }
         }
@@ -25578,20 +26027,20 @@ impl Tp2StreamPlan {
             r.launch_hc_mix_w(
                 dev, &r.local_cfg,
                 r.w_out_hc_norm, r.w_out_hc_di, r.w_out_hc_up,
-                r.sc.res_hc, r.sc.block_in, r.sc.block_in_q, k_cnt, false,
+                r.sc.res_hc, r.sc.block_in, r.sc.block_in_q, total_b, false,
             );
             if let Some(wout) = r.w_output {
-                r.launch_gemm(dev, wout, r.sc.block_in, r.sc.block_in_q, r.sc.logits, k_cnt, r.local_cfg.vocab_size);
-                r.launch_lora_opt(dev, r.w_output_lora, r.sc.block_in, r.sc.logits, k_cnt, r.local_cfg.vocab_size);
+                r.launch_gemm(dev, wout, r.sc.block_in, r.sc.block_in_q, r.sc.logits, total_b, r.local_cfg.vocab_size);
+                r.launch_lora_opt(dev, r.w_output_lora, r.sc.block_in, r.sc.logits, total_b, r.local_cfg.vocab_size);
             }
-            r.maybe_launch_vocab_mask_lockstep(dev, slot_ids, r.local_cfg.vocab_size);
+            r.maybe_launch_vocab_mask_lockstep(dev, row_slot_ids, r.local_cfg.vocab_size);
             match logit_mode {
                 LogitMode::None => {}
                 LogitMode::Argmax => {
-                    self.rank_launch_argmax_stage1_ex(idx, dev, k_cnt, 256, r.local_cfg.vocab_size as i32, 0, lseq0, flag_mode, std::ptr::null_mut());
+                    self.rank_launch_argmax_stage1_ex(idx, dev, total_b, 256, r.local_cfg.vocab_size as i32, 0, lseq0, flag_mode, std::ptr::null_mut());
                     if idx == 0 {
                         self.rank0_launch_argmax_stage2_ex(
-                            dev, k_cnt, 256, 256, false, 0, lseq0,
+                            dev, total_b, 256, 256, false, 0, lseq0,
                             r.sc.argmax_out_dev, std::ptr::null_mut(), std::ptr::null_mut(),
                             !flag_mode, flag_mode, std::ptr::null_mut(),
                         );
@@ -25599,20 +26048,20 @@ impl Tp2StreamPlan {
                 }
                 LogitMode::TopK(req_k) => {
                     let kk = r.launch_topk_scaled(
-                        dev, r.local_cfg.vocab_size, k_cnt, req_k,
+                        dev, r.local_cfg.vocab_size, total_b, req_k,
                         self.full_cfg.logit_scale, self.full_cfg.final_logit_softcap, r.sc.topk_out_dev,
                     );
                     if kk.is_none() {
                         let lv = r.local_cfg.vocab_size;
-                        r.launch_logit_scale_softcap(dev, &r.local_cfg, k_cnt);
-                        let _ = dev.raw_d2h_async(r.sc.logits_host, r.sc.logits, k_cnt * lv * 4);
+                        r.launch_logit_scale_softcap(dev, &r.local_cfg, total_b);
+                        let _ = dev.raw_d2h_async(r.sc.logits_host, r.sc.logits, total_b * lv * 4);
                     }
                     n_blk_out = kk.unwrap_or(0) as u32;
                 }
                 LogitMode::Full => {
                     let lv = r.local_cfg.vocab_size;
-                    r.launch_logit_scale_softcap(dev, &r.local_cfg, k_cnt);
-                    let _ = dev.raw_d2h_async(r.sc.logits_host, r.sc.logits, k_cnt * lv * 4);
+                    r.launch_logit_scale_softcap(dev, &r.local_cfg, total_b);
+                    let _ = dev.raw_d2h_async(r.sc.logits_host, r.sc.logits, total_b * lv * 4);
                 }
             }
         }
@@ -25621,12 +26070,14 @@ impl Tp2StreamPlan {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn forward_multi_slot_batch(
+    fn forward_multi_slot_spec_batch(
         &self,
         dev0: &dyn StreamGpuDevice,
         dev1: &dyn StreamGpuDevice,
         slot_ids: &[usize],
         positions: &[usize],
+        b_counts: &[usize],
+        snap_indices: &[i32],
         emb_batch: &[f32],
         ple_batch: &[f32],
         logit_mode: LogitMode,
@@ -25635,28 +26086,82 @@ impl Tp2StreamPlan {
         if k_cnt == 0 {
             return Ok(TrunkBatchOut::default());
         }
-        if positions.len() != k_cnt {
-            return Err("positions length mismatch".to_string());
+        if positions.len() != k_cnt || b_counts.len() != k_cnt || snap_indices.len() != k_cnt {
+            return Err("positions/b_counts/snap_indices length mismatch".to_string());
         }
-        if k_cnt == 1 || !self.full_cfg.arch.is_qwen4() || !self.mt_enabled || self.worker.is_none() {
+        let mut row_offsets = Vec::with_capacity(k_cnt + 1);
+        row_offsets.push(0usize);
+        let mut row_slot_ids = Vec::new();
+        for (bi, &bc) in b_counts.iter().enumerate() {
+            if bc == 0 {
+                return Err("b_count must be >= 1".to_string());
+            }
+            if snap_indices[bi] >= 0 {
+                let sb = snap_indices[bi] as usize;
+                let need = bc.saturating_sub(1);
+                if self.ranks[0].snap_total_bytes > 0
+                    && (sb + need > 3 || (0..need).any(|k| self.ranks[0].snap_bufs[sb + k].is_null() || self.ranks[1].snap_bufs[sb + k].is_null()))
+                {
+                    return Err(format!("invalid TP2 snap index {} for b_c={}", sb, bc));
+                }
+            }
+            row_offsets.push(row_offsets[bi] + bc);
+            for _ in 0..bc {
+                row_slot_ids.push(slot_ids[bi]);
+            }
+        }
+        let total_b = row_offsets[k_cnt];
+        if (k_cnt == 1 && snap_indices[0] <= 0) || !self.full_cfg.arch.is_qwen4() || !self.mt_enabled || self.worker.is_none() {
             let d = self.full_cfg.n_embd;
-            let ple_d = if ple_batch.is_empty() { 0 } else { ple_batch.len() / k_cnt };
-            let mut merged = TrunkBatchOut::default();
-            for (bi, &sid) in slot_ids.iter().enumerate() {
-                let pb = if ple_d > 0 { &ple_batch[bi * ple_d..(bi + 1) * ple_d] } else { &[] };
+            let ple_d = if ple_batch.is_empty() { 0 } else { ple_batch.len() / total_b };
+            // Run descending by `snap_indices[bi]` so higher `sb` slots relocate their snaps out of
+            // `snap_bufs[0..2]` before `sb == 0` executes last and leaves its snapshot in `snap_bufs[0]`.
+            let mut order: Vec<usize> = (0..k_cnt).collect();
+            order.sort_by(|&a, &b| snap_indices[b].cmp(&snap_indices[a]).then_with(|| b.cmp(&a)));
+            let mut per_slot: Vec<Option<TrunkBatchOut>> = (0..k_cnt).map(|_| None).collect();
+            for bi in order {
+                let sid = slot_ids[bi];
+                let bc = b_counts[bi];
+                let ro = row_offsets[bi];
+                let sb = snap_indices[bi];
+                let s0 = if sb >= 0 && bc >= 2 { 0 } else { -1 };
+                let s1 = if sb >= 0 && bc >= 3 { 1 } else { -1 };
+                let pb = if ple_d > 0 { &ple_batch[ro * ple_d..(ro + bc) * ple_d] } else { &[] };
                 let out = self.forward_trunk_batch_tree(
-                    dev0, dev1, sid, positions[bi], 1,
-                    &emb_batch[bi * d..(bi + 1) * d], pb,
-                    -1, -1, false, logit_mode, true, false, true, 0, 0,
+                    dev0, dev1, sid, positions[bi], bc,
+                    &emb_batch[ro * d..(ro + bc) * d], pb,
+                    s0, s1, false, logit_mode, false, bc >= 2, true, 0, 0,
                 )?;
+                if sb > 0 && bc >= 2 {
+                    let sbu = sb as usize;
+                    for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
+                        let r = &self.ranks[idx];
+                        if r.snap_total_bytes > 0 {
+                            dev.set_device_active();
+                            unsafe {
+                                if bc >= 3 && sbu + 1 < 3 && !r.snap_bufs[1].is_null() && !r.snap_bufs[sbu + 1].is_null() {
+                                    let _ = dev.raw_d2d_async(r.snap_bufs[sbu + 1], r.snap_bufs[1], r.snap_total_bytes);
+                                }
+                                if sbu < 3 && !r.snap_bufs[0].is_null() && !r.snap_bufs[sbu].is_null() {
+                                    let _ = dev.raw_d2d_async(r.snap_bufs[sbu], r.snap_bufs[0], r.snap_total_bytes);
+                                }
+                            }
+                            dev.raw_stream_sync()?;
+                        }
+                    }
+                }
+                per_slot[bi] = Some(out);
+            }
+            let mut merged = TrunkBatchOut::default();
+            for out in per_slot.into_iter().flatten() {
                 merged.argmax_ids.extend(out.argmax_ids);
                 merged.topk.extend(out.topk);
                 merged.logits.extend(out.logits);
             }
             return Ok(merged);
         }
-        if k_cnt > MAX_LOGIT_B || positions.iter().any(|&p| p + 1 > self.ranks[0].slot_ctx) {
-            return Err(format!("invalid TP2 batch k={} positions={:?}", k_cnt, positions));
+        if total_b > MAX_LOGIT_B || positions.iter().zip(b_counts.iter()).any(|(&p, &bc)| p + bc > self.ranks[0].slot_ctx) {
+            return Err(format!("invalid TP2 spec batch k={} total_b={} positions={:?} b_counts={:?}", k_cnt, total_b, positions, b_counts));
         }
         let _g = self.mu.lock().unwrap();
         let worker = self.worker.as_ref().unwrap();
@@ -25664,9 +26169,9 @@ impl Tp2StreamPlan {
         let hc = self.full_cfg.hc_count;
         let fuse_hc_ok = phase_b_hc_on() && d % 32 == 0 && d <= 4096 && hc <= 8;
         let use_flag_ar = self.flag_ar_enabled
-            && k_cnt <= 8
+            && total_b <= 8
             && self.full_cfg.n_layers * 2 <= TP_FLAG_SLOTS
-            && self.ar_mode_non_p2p(k_cnt * d) == 1
+            && self.ar_mode_non_p2p(total_b * d) == 1
             && fuse_hc_ok;
         let ar_start = self.ar_seq.load(Ordering::Relaxed);
         let lseq0 = if matches!(logit_mode, LogitMode::Argmax) {
@@ -25685,16 +26190,16 @@ impl Tp2StreamPlan {
         }
         let (r0, r1) = worker.run_dual(
             || unsafe {
-                self.qwen4_run_lockstep_rank(0, dev0, slot_ids, positions, emb_batch, ple_batch, logit_mode, ar_start, flag_lseq, use_flag_ar, fgen)
+                self.qwen4_run_lockstep_rank(0, dev0, slot_ids, positions, b_counts, &row_offsets, &row_slot_ids, snap_indices, emb_batch, ple_batch, logit_mode, ar_start, flag_lseq, use_flag_ar, fgen)
             },
             || unsafe {
-                self.qwen4_run_lockstep_rank(1, dev1, slot_ids, positions, emb_batch, ple_batch, logit_mode, ar_start, flag_lseq, use_flag_ar, fgen)
+                self.qwen4_run_lockstep_rank(1, dev1, slot_ids, positions, b_counts, &row_offsets, &row_slot_ids, snap_indices, emb_batch, ple_batch, logit_mode, ar_start, flag_lseq, use_flag_ar, fgen)
             },
         );
         let (ar_end, meta0) = r0?;
         let (_, meta1) = r1?;
         if use_flag_ar && unsafe { *(self.flag_err_host as *const u32) } != 0 {
-            return Err("TP=2 flag AllReduce watchdog timeout (lockstep)".to_string());
+            return Err("TP=2 flag AllReduce watchdog timeout (spec batch)".to_string());
         }
         if !use_flag_ar {
             self.ar_seq.store(ar_end, Ordering::Release);
@@ -25706,18 +26211,18 @@ impl Tp2StreamPlan {
             match logit_mode {
                 LogitMode::None => Ok(TrunkBatchOut::default()),
                 LogitMode::Argmax => {
-                    let mut ids = vec![0u32; k_cnt];
-                    std::ptr::copy_nonoverlapping(self.ranks[0].sc.argmax_out_host as *const u32, ids.as_mut_ptr(), k_cnt);
+                    let mut ids = vec![0u32; total_b];
+                    std::ptr::copy_nonoverlapping(self.ranks[0].sc.argmax_out_host as *const u32, ids.as_mut_ptr(), total_b);
                     Ok(TrunkBatchOut { argmax_ids: ids, topk: Vec::new(), logits: Vec::new() })
                 }
                 LogitMode::TopK(req_k) => {
                     if meta0 > 0 && meta1 > 0 {
                         let ke0 = meta0 as usize;
                         let ke1 = meta1 as usize;
-                        let s0 = std::slice::from_raw_parts(self.ranks[0].sc.topk_out_host as *const TopKPair, k_cnt * ke0);
-                        let s1 = std::slice::from_raw_parts(self.ranks[1].sc.topk_out_host as *const TopKPair, k_cnt * ke1);
-                        let mut rows = Vec::with_capacity(k_cnt);
-                        for b in 0..k_cnt {
+                        let s0 = std::slice::from_raw_parts(self.ranks[0].sc.topk_out_host as *const TopKPair, total_b * ke0);
+                        let s1 = std::slice::from_raw_parts(self.ranks[1].sc.topk_out_host as *const TopKPair, total_b * ke1);
+                        let mut rows = Vec::with_capacity(total_b);
+                        for b in 0..total_b {
                             let mut merged: Vec<(u32, f32)> = Vec::with_capacity(ke0 + ke1);
                             for p in &s0[b * ke0..(b + 1) * ke0] {
                                 merged.push((p.id, p.val));
@@ -25733,8 +26238,8 @@ impl Tp2StreamPlan {
                     } else {
                         let v0 = self.ranks[0].local_cfg.vocab_size;
                         let v1 = self.ranks[1].local_cfg.vocab_size;
-                        let mut logits = vec![0.0f32; k_cnt * self.full_cfg.vocab_size];
-                        for b in 0..k_cnt {
+                        let mut logits = vec![0.0f32; total_b * self.full_cfg.vocab_size];
+                        for b in 0..total_b {
                             let dst = &mut logits[b * self.full_cfg.vocab_size..(b + 1) * self.full_cfg.vocab_size];
                             std::ptr::copy_nonoverlapping((self.ranks[0].sc.logits_host as *const f32).add(b * v0), dst.as_mut_ptr(), v0);
                             std::ptr::copy_nonoverlapping((self.ranks[1].sc.logits_host as *const f32).add(b * v1), dst[v0..].as_mut_ptr(), v1);
@@ -25745,8 +26250,8 @@ impl Tp2StreamPlan {
                 LogitMode::Full => {
                     let v0 = self.ranks[0].local_cfg.vocab_size;
                     let v1 = self.ranks[1].local_cfg.vocab_size;
-                    let mut logits = vec![0.0f32; k_cnt * self.full_cfg.vocab_size];
-                    for b in 0..k_cnt {
+                    let mut logits = vec![0.0f32; total_b * self.full_cfg.vocab_size];
+                    for b in 0..total_b {
                         let dst = &mut logits[b * self.full_cfg.vocab_size..(b + 1) * self.full_cfg.vocab_size];
                         std::ptr::copy_nonoverlapping((self.ranks[0].sc.logits_host as *const f32).add(b * v0), dst.as_mut_ptr(), v0);
                         std::ptr::copy_nonoverlapping((self.ranks[1].sc.logits_host as *const f32).add(b * v1), dst[v0..].as_mut_ptr(), v1);
@@ -25755,6 +26260,484 @@ impl Tp2StreamPlan {
                 }
             }
         }
+    }
+
+    fn mtp_refresh_and_draft_multi_slot(
+        &self,
+        dev0: &dyn StreamGpuDevice,
+        dev1: &dyn StreamGpuDevice,
+        reqs: &[MtpSlotDraftIn<'_>],
+    ) -> Result<Vec<(Vec<u32>, f32, f32, Option<u32>)>, String> {
+        let mut results: Vec<(Vec<u32>, f32, f32, Option<u32>)> =
+            reqs.iter().map(|_| (Vec::new(), 10.0f32, 10.0f32, None)).collect();
+        if reqs.is_empty() || self.full_cfg.n_nextn_layers == 0 {
+            return Ok(results);
+        }
+        let mtp_l = self.full_cfg.n_layers;
+        if self.ranks[0].resolved_layers.get(mtp_l).and_then(|r| r.nextn_eh_proj).is_none() {
+            return Ok(results);
+        }
+        let d = self.full_cfg.n_embd;
+        let hc = self.full_cfg.hc_count;
+        let hc_dim = d * hc;
+
+        // Single-thread fallback (1-GPU simulated TP=2 or `p2p_ok` without worker threads):
+        // sequential `run_d1_rank(0)` would spin forever waiting for `ev_ready_rec[1]`.
+        if !self.mt_enabled || self.worker.is_none() {
+            let mut seq_results = Vec::with_capacity(reqs.len());
+            for req in reqs {
+                if req.want_draft && req.n_draft >= 1 {
+                    let q = self.mtp_refresh_and_draft_with_runner_up(
+                        dev0, dev1, req.slot_id,
+                        req.refresh_embs, req.refresh_h_idx, req.refresh_pos0,
+                        req.cur_emb, req.cur_pos, req.n_draft.min(2),
+                        || {},
+                    )?;
+                    seq_results.push(q);
+                } else {
+                    let _g = self.mu.lock().unwrap();
+                    let r_cnt = req.refresh_h_idx.len();
+                    let extra = if req.refresh_cur_kv_only { 1 } else { 0 };
+                    let max_tok = (if r_cnt > 0 { req.refresh_pos0 + r_cnt } else { 0 })
+                        .max(req.cur_pos + extra)
+                        .min(self.ranks[0].slot_ctx);
+                    if max_tok > 0 {
+                        unsafe {
+                            for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
+                                dev.set_device_active();
+                                self.ranks[idx].ensure_and_sync_slot_pt(dev, req.slot_id, max_tok)?;
+                            }
+                            if r_cnt > 0 && req.refresh_embs.len() == r_cnt * d && req.refresh_pos0 + r_cnt <= self.ranks[0].slot_ctx {
+                                for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
+                                    dev.set_device_active();
+                                    let r = &self.ranks[idx];
+                                    let sl = r.slot_arc(req.slot_id).expect("valid slot_id");
+                                    let _ = r.stage_chunk_inputs(dev, r_cnt, d, req.refresh_embs, &[]);
+                                    let h_src_base = if !sl.h_verify_ptr.is_null() { sl.h_verify_ptr as *const u8 } else { r.sc.h_batch_dev as *const u8 };
+                                    for (bi, &hi) in req.refresh_h_idx.iter().enumerate() {
+                                        let dst = (r.sc.mtp_h_in as *mut u8).add(bi * hc_dim * 4) as *mut _;
+                                        let src = h_src_base.add(hi * hc_dim * 4) as *const _;
+                                        let _ = dev.raw_d2d_async(dst, src, hc_dim * 4);
+                                    }
+                                }
+                                self.launch_dual_mtp_block(
+                                    dev0, dev1, mtp_l, req.slot_id,
+                                    [self.ranks[0].sc.emb, self.ranks[1].sc.emb],
+                                    [self.ranks[0].sc.mtp_h_in, self.ranks[1].sc.mtp_h_in],
+                                    req.refresh_pos0, r_cnt, false, 0, false, std::ptr::null_mut(), std::ptr::null_mut(),
+                                );
+                            }
+                            if req.refresh_cur_kv_only && req.cur_emb.len() == d && req.cur_pos < self.ranks[0].slot_ctx {
+                                for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
+                                    dev.set_device_active();
+                                    let _ = self.ranks[idx].stage_chunk_inputs(dev, 1, d, req.cur_emb, &[]);
+                                }
+                                let h0 = self.ranks[0].slot_arc(req.slot_id).expect("valid slot_id").h_trunk_ptr;
+                                let h1 = self.ranks[1].slot_arc(req.slot_id).expect("valid slot_id").h_trunk_ptr;
+                                self.launch_dual_mtp_block(
+                                    dev0, dev1, mtp_l, req.slot_id,
+                                    [self.ranks[0].sc.emb, self.ranks[1].sc.emb],
+                                    [h0, h1],
+                                    req.cur_pos, 1, false, 0, false, std::ptr::null_mut(), std::ptr::null_mut(),
+                                );
+                            }
+                            dev0.set_device_active();
+                            dev0.raw_stream_sync()?;
+                            dev1.set_device_active();
+                            dev1.raw_stream_sync()?;
+                        }
+                    }
+                    seq_results.push((Vec::new(), 10.0, 10.0, None));
+                }
+            }
+            return Ok(seq_results);
+        }
+
+        let _g = self.mu.lock().unwrap();
+        let worker = self.worker.as_ref().unwrap();
+
+        // Step 1: refresh pending accepted KV rows + optional `refresh_cur_kv_only` on both ranks (zero AR needed).
+        let run_step1 = |idx: usize, dev: &dyn StreamGpuDevice| -> Result<(), String> {
+            dev.set_device_active();
+            let r = &self.ranks[idx];
+            let mut ar_dummy = 0usize;
+            unsafe {
+                for req in reqs {
+                    let r_cnt = req.refresh_h_idx.len();
+                    let extra = if req.want_draft { req.n_draft.min(2) } else if req.refresh_cur_kv_only { 1 } else { 0 };
+                    let max_tok = (if r_cnt > 0 { req.refresh_pos0 + r_cnt } else { 0 })
+                        .max(req.cur_pos + extra)
+                        .min(r.slot_ctx);
+                    if max_tok == 0 {
+                        continue;
+                    }
+                    r.ensure_and_sync_slot_pt(dev, req.slot_id, max_tok)?;
+                    let sl_arc = r.slot_arc(req.slot_id).expect("valid slot_id");
+                    let sl = sl_arc.as_ref();
+                    if r_cnt > 0 && req.refresh_embs.len() == r_cnt * d && req.refresh_pos0 + r_cnt <= r.slot_ctx {
+                        let _ = r.stage_chunk_inputs(dev, r_cnt, d, req.refresh_embs, &[]);
+                        let h_src_base = if !sl.h_verify_ptr.is_null() {
+                            sl.h_verify_ptr as *const u8
+                        } else {
+                            r.sc.h_batch_dev as *const u8
+                        };
+                        for (bi, &hi) in req.refresh_h_idx.iter().enumerate() {
+                            let dst = (r.sc.mtp_h_in as *mut u8).add(bi * hc_dim * 4) as *mut _;
+                            let src = h_src_base.add(hi * hc_dim * 4) as *const _;
+                            let _ = dev.raw_d2d_async(dst, src, hc_dim * 4);
+                        }
+                        let _ = self.launch_mtp_block_rank(
+                            idx, dev, mtp_l, req.slot_id, r.sc.emb, r.sc.mtp_h_in,
+                            req.refresh_pos0, r_cnt, false, &mut ar_dummy, 0, 0, false, false, 0, 0, std::ptr::null_mut(),
+                        );
+                    }
+                    if !req.want_draft && req.refresh_cur_kv_only && req.cur_emb.len() == d && req.cur_pos < r.slot_ctx {
+                        let _ = r.stage_chunk_inputs(dev, 1, d, req.cur_emb, &[]);
+                        let _ = self.launch_mtp_block_rank(
+                            idx, dev, mtp_l, req.slot_id, r.sc.emb, sl.h_trunk_ptr,
+                            req.cur_pos, 1, false, &mut ar_dummy, 0, 0, false, false, 0, 0, std::ptr::null_mut(),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        };
+        {
+            let (e0, e1) = worker.run_dual(|| run_step1(0, dev0), || run_step1(1, dev1));
+            e0?;
+            e1?;
+        }
+
+        // Step 2: ONE batched Draft-1 forward across all drafting slots on both ranks!
+        let draft_idxs: Vec<usize> = reqs
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.want_draft && r.n_draft >= 1 && r.cur_emb.len() == d && r.cur_pos < self.ranks[0].slot_ctx)
+            .map(|(i, _)| i)
+            .collect();
+        if draft_idxs.is_empty() {
+            return Ok(results);
+        }
+        let m = draft_idxs.len();
+        let mut d1_embs = Vec::with_capacity(m * d);
+        let mut d_sids = Vec::with_capacity(m);
+        let mut d_pos = Vec::with_capacity(m);
+        for &oi in &draft_idxs {
+            let r = &reqs[oi];
+            d1_embs.extend_from_slice(r.cur_emb);
+            d_sids.push(r.slot_id);
+            d_pos.push(r.cur_pos);
+        }
+        let ones = vec![1usize; m];
+        let row_offs: Vec<usize> = (0..=m).collect();
+        let fuse_hc_ok = phase_b_hc_on() && d % 32 == 0 && d <= 4096 && hc <= 8;
+        let use_flag_ar = self.flag_ar_enabled
+            && fuse_hc_ok
+            && m <= 8
+            && self.ar_mode_non_p2p(m * d) == 1
+            && (self.full_cfg.n_layers * 2 + 6 <= TP_FLAG_SLOTS);
+        let fgen = if use_flag_ar {
+            (self.flag_gen.fetch_add(1, Ordering::Relaxed) as u32).wrapping_add(1).max(1)
+        } else {
+            0
+        };
+        let ar_start = self.ar_seq.load(Ordering::Relaxed);
+        let lseq0 = if use_flag_ar { fgen as usize } else { self.logits_seq[0].load(Ordering::Relaxed) + 1 };
+        let flag_base = (self.full_cfg.n_layers * 2).min(TP_FLAG_SLOTS.saturating_sub(6));
+        unsafe {
+            std::ptr::write_bytes(self.ranks[0].sc.draft_out_host as *mut u8, 0, 32);
+            if use_flag_ar {
+                *(self.flag_err_host as *mut u32) = 0u32;
+            }
+        }
+        let run_d1_rank = |idx: usize, dev: &dyn StreamGpuDevice| -> Result<usize, String> {
+            dev.set_device_active();
+            let r = &self.ranks[idx];
+            let rl = &r.resolved_layers[mtp_l];
+            let Some(weh) = rl.nextn_eh_proj else { return Ok(ar_start); };
+            let mut ar_c = ar_start;
+            let ar_mode = self.ar_mode_non_p2p(m * d);
+            unsafe {
+                let _ = r.stage_chunk_inputs(dev, m, d, &d1_embs, &[]);
+                for (bi, &sid) in d_sids.iter().enumerate() {
+                    let sl_arc = r.slot_arc(sid).expect("valid slot_id");
+                    let dst = (r.sc.mtp_h_in as *mut u8).add(bi * hc_dim * 4) as *mut _;
+                    let _ = dev.raw_d2d_async(dst, sl_arc.h_trunk_ptr, hc_dim * 4);
+                }
+                r.launch_grouped_norm(dev, r.sc.emb, rl.nextn_enorm, r.sc.mtp_e_norm, d, 1, r.local_cfg.rms_eps, m);
+                r.launch_grouped_norm(dev, r.sc.mtp_h_in, rl.nextn_hnorm, r.sc.mtp_h_norm, d, hc, r.local_cfg.rms_eps, m);
+                {
+                    let mut ep = r.sc.mtp_e_norm;
+                    let mut hp = r.sc.mtp_h_norm;
+                    let mut eh = r.sc.mtp_eh_in;
+                    let mut di = d as i32;
+                    let mut hci = hc as i32;
+                    let mut bc = m as i32;
+                    let mut ps: [*mut core::ffi::c_void; 6] = [
+                        &mut ep as *mut _ as *mut _, &mut hp as *mut _ as *mut _, &mut eh as *mut _ as *mut _,
+                        &mut di as *mut _ as *mut _, &mut hci as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                    ];
+                    let _ = dev.raw_launch(r.k.mtp_concat_eh, hc as u32, m as u32, 1, 256, 1, 1, 0, &mut ps);
+                }
+                r.launch_quant(dev, r.sc.mtp_eh_in, r.sc.mtp_eh_q, m * hc * d * 2);
+                r.launch_gemm(dev, weh, r.sc.mtp_eh_in, r.sc.mtp_eh_q, r.sc.mtp_res_hc, m * hc, d);
+                r.launch_hc_mix_w(dev, &r.local_cfg, rl.hc_attn_norm, rl.hc_attn_di, rl.hc_attn_up, r.sc.mtp_res_hc, r.sc.block_in, r.sc.block_in_q, m, false);
+                r.launch_full_attn_layer_lockstep(dev, &r.local_cfg, mtp_l, &d_sids, &d_pos, &ones, &row_offs);
+                let fuse_mid = fuse_hc_ok && rl.hc_ffn_di.is_some() && rl.hc_ffn_up.is_some();
+                if use_flag_ar {
+                    self.rank_ar_publish_flag(idx, dev, flag_base, r.sc.block_out, m * d, fgen, std::ptr::null_mut());
+                    self.rank_ar_hc_combine_consume_flag(idx, dev, flag_base, m, d, hc, r.local_cfg.rms_eps, r.sc.mtp_res_hc, rl.hc_ffn_norm, fuse_mid, fgen, std::ptr::null_mut());
+                } else if fuse_hc_ok {
+                    self.rank_ar_publish(idx, dev, ar_c, r.sc.block_out, m * d, ar_mode, true);
+                    self.rank_ar_hc_combine_consume(idx, dev, ar_c, m, d, hc, r.local_cfg.rms_eps, ar_mode, r.sc.mtp_res_hc, rl.hc_ffn_norm, fuse_mid, true);
+                } else {
+                    self.rank_ar_publish(idx, dev, ar_c, r.sc.block_out, m * d, ar_mode, true);
+                    let seq = ar_c % TP_EV_RING;
+                    let slot = ar_c % TP_RING_SLOTS;
+                    while self.ev_ready_rec[1 - idx][seq].load(Ordering::Acquire) < ar_c + 1 { std::hint::spin_loop(); }
+                    let _ = dev.raw_stream_wait_event(self.ev_ready[1 - idx][seq]);
+                    let peer = (self.ring_peer_view[idx] as *mut u8).add(slot * self.ring_slot_bytes) as *mut core::ffi::c_void;
+                    let total_elems = m * d;
+                    let pe = if total_elems % 8 == 0 { total_elems / 8 } else if total_elems % 4 == 0 { total_elems / 4 } else { total_elems };
+                    let mut dp = r.sc.block_out; let mut pp = peer; let mut n = total_elems as i32;
+                    let mut ps: [*mut core::ffi::c_void; 3] = [&mut dp as *mut _ as *mut _, &mut pp as *mut _ as *mut _, &mut n as *mut _ as *mut _];
+                    if ar_mode == 2 {
+                        let tb = total_elems / 32;
+                        let mut ntb = tb as i32;
+                        let mut qps: [*mut core::ffi::c_void; 3] = [&mut dp as *mut _ as *mut _, &mut pp as *mut _ as *mut _, &mut ntb as *mut _ as *mut _];
+                        let _ = dev.raw_launch(r.k.add_q8_ar_to_f32, ((tb as u32) + 3) / 4, 1, 1, 128, 1, 1, 0, &mut qps);
+                    } else if ar_mode == 1 {
+                        let _ = dev.raw_launch(r.k.add_bf16_to_f32, ((pe as u32) + 255) / 256, 1, 1, 256, 1, 1, 0, &mut ps);
+                    } else {
+                        let mut o = r.sc.block_out;
+                        let mut fps: [*mut core::ffi::c_void; 4] = [&mut dp as *mut _ as *mut _, &mut pp as *mut _ as *mut _, &mut o as *mut _ as *mut _, &mut n as *mut _ as *mut _];
+                        let _ = dev.raw_launch(r.k.vec_add_f32, ((total_elems as u32) + 255) / 256, 1, 1, 256, 1, 1, 0, &mut fps);
+                    }
+                    dev.raw_event_record(self.ev_done[idx][seq]);
+                    self.ev_done_rec[idx][seq].store(ar_c + 1, Ordering::Release);
+                    r.launch_hc_combine(dev, &r.local_cfg, r.sc.mtp_res_hc, r.sc.block_out, m);
+                }
+                ar_c += 1;
+                r.launch_hc_mix_w(dev, &r.local_cfg, rl.hc_ffn_norm, rl.hc_ffn_di, rl.hc_ffn_up, r.sc.mtp_res_hc, r.sc.block_in, r.sc.block_in_q, m, fuse_mid);
+                let _ = r.launch_moe_layer_r(dev, &r.local_cfg, rl, m);
+                if use_flag_ar {
+                    self.rank_ar_publish_flag(idx, dev, flag_base + 1, r.sc.block_out, m * d, fgen, std::ptr::null_mut());
+                    self.rank_ar_hc_combine_consume_flag(idx, dev, flag_base + 1, m, d, hc, r.local_cfg.rms_eps, r.sc.mtp_res_hc, rl.nextn_hc_head_norm, false, fgen, std::ptr::null_mut());
+                } else if fuse_hc_ok {
+                    self.rank_ar_publish(idx, dev, ar_c, r.sc.block_out, m * d, ar_mode, true);
+                    self.rank_ar_hc_combine_consume(idx, dev, ar_c, m, d, hc, r.local_cfg.rms_eps, ar_mode, r.sc.mtp_res_hc, rl.nextn_hc_head_norm, false, true);
+                } else {
+                    self.rank_ar_publish(idx, dev, ar_c, r.sc.block_out, m * d, ar_mode, true);
+                    let seq = ar_c % TP_EV_RING;
+                    let slot = ar_c % TP_RING_SLOTS;
+                    while self.ev_ready_rec[1 - idx][seq].load(Ordering::Acquire) < ar_c + 1 { std::hint::spin_loop(); }
+                    let _ = dev.raw_stream_wait_event(self.ev_ready[1 - idx][seq]);
+                    let peer = (self.ring_peer_view[idx] as *mut u8).add(slot * self.ring_slot_bytes) as *mut core::ffi::c_void;
+                    let total_elems = m * d;
+                    let pe = if total_elems % 8 == 0 { total_elems / 8 } else if total_elems % 4 == 0 { total_elems / 4 } else { total_elems };
+                    let mut dp = r.sc.block_out; let mut pp = peer; let mut n = total_elems as i32;
+                    let mut ps: [*mut core::ffi::c_void; 3] = [&mut dp as *mut _ as *mut _, &mut pp as *mut _ as *mut _, &mut n as *mut _ as *mut _];
+                    if ar_mode == 2 {
+                        let tb = total_elems / 32;
+                        let mut ntb = tb as i32;
+                        let mut qps: [*mut core::ffi::c_void; 3] = [&mut dp as *mut _ as *mut _, &mut pp as *mut _ as *mut _, &mut ntb as *mut _ as *mut _];
+                        let _ = dev.raw_launch(r.k.add_q8_ar_to_f32, ((tb as u32) + 3) / 4, 1, 1, 128, 1, 1, 0, &mut qps);
+                    } else if ar_mode == 1 {
+                        let _ = dev.raw_launch(r.k.add_bf16_to_f32, ((pe as u32) + 255) / 256, 1, 1, 256, 1, 1, 0, &mut ps);
+                    } else {
+                        let mut o = r.sc.block_out;
+                        let mut fps: [*mut core::ffi::c_void; 4] = [&mut dp as *mut _ as *mut _, &mut pp as *mut _ as *mut _, &mut o as *mut _ as *mut _, &mut n as *mut _ as *mut _];
+                        let _ = dev.raw_launch(r.k.vec_add_f32, ((total_elems as u32) + 255) / 256, 1, 1, 256, 1, 1, 0, &mut fps);
+                    }
+                    dev.raw_event_record(self.ev_done[idx][seq]);
+                    self.ev_done_rec[idx][seq].store(ar_c + 1, Ordering::Release);
+                    r.launch_hc_combine(dev, &r.local_cfg, r.sc.mtp_res_hc, r.sc.block_out, m);
+                }
+                ar_c += 1;
+                r.launch_hc_mix_w(dev, &r.local_cfg, rl.nextn_hc_head_norm, rl.nextn_hc_head_di, rl.nextn_hc_head_up, r.sc.mtp_res_hc, r.sc.block_in, r.sc.block_in_q, m, false);
+                if let Some(wout) = r.w_output.or(r.w_token_embd) {
+                    r.launch_gemm(dev, wout, r.sc.block_in, r.sc.block_in_q, r.sc.logits, m, r.local_cfg.vocab_size);
+                    r.launch_lora_opt(dev, r.w_output_lora, r.sc.block_in, r.sc.logits, m, r.local_cfg.vocab_size);
+                }
+                r.maybe_launch_vocab_mask_lockstep(dev, &d_sids, r.local_cfg.vocab_size);
+                self.rank_launch_argmax_stage1_ex(idx, dev, m, 256, r.local_cfg.vocab_size as i32, 0, lseq0, use_flag_ar, std::ptr::null_mut());
+                if idx == 0 {
+                    let margin_ptr = if m <= 8 { r.sc.draft_out_dev } else { std::ptr::null_mut() };
+                    self.rank0_launch_argmax_stage2_ex(
+                        dev, m, 256, 256, false, 0, lseq0,
+                        r.sc.argmax_out_dev, margin_ptr, std::ptr::null_mut(),
+                        !use_flag_ar, use_flag_ar, std::ptr::null_mut(),
+                    );
+                }
+                dev.raw_stream_sync()?;
+            }
+            Ok(ar_c)
+        };
+        let (r0, r1) = worker.run_dual(|| run_d1_rank(0, dev0), || run_d1_rank(1, dev1));
+        let ar_end = r0?;
+        let _ = r1?;
+        if use_flag_ar && unsafe { *(self.flag_err_host as *const u32) } != 0 {
+            return Err("TP=2 MTP batched draft flag AllReduce watchdog timeout".to_string());
+        }
+        if !use_flag_ar {
+            self.ar_seq.store(ar_end, Ordering::Release);
+            self.logits_seq[0].store(lseq0, Ordering::Release);
+        }
+        let mut d1_ids = vec![0u32; m];
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.ranks[0].sc.argmax_out_host as *const u32, d1_ids.as_mut_ptr(), m);
+            for (bi, &oi) in draft_idxs.iter().enumerate() {
+                let m1 = if m <= 8 {
+                    let v = *((self.ranks[0].sc.draft_out_host as *const f32).add(bi));
+                    if v.is_finite() { v } else { 10.0 }
+                } else {
+                    10.0
+                };
+                results[oi].0.push(d1_ids[bi]);
+                results[oi].1 = m1;
+            }
+        }
+
+        // Step 3: optional Draft-2 chaining for any slot granted `n_draft >= 2`.
+        let d2_list: Vec<(usize, usize)> = draft_idxs
+            .iter()
+            .enumerate()
+            .filter(|(_, &oi)| reqs[oi].n_draft >= 2 && reqs[oi].cur_pos + 2 < self.ranks[0].slot_ctx)
+            .map(|(bi, &oi)| (bi, oi))
+            .collect();
+        if !d2_list.is_empty() && self.ranks[0].w_token_embd.is_some() {
+            // Save needed `mtp_res_hc` rows into `h_batch_dev` on both ranks before running any D2.
+            for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
+                dev.set_device_active();
+                let r = &self.ranks[idx];
+                unsafe {
+                    for &(bi, _) in &d2_list {
+                        let dst = (r.sc.h_batch_dev as *mut u8).add(bi * hc_dim * 4) as *mut _;
+                        let src = (r.sc.mtp_res_hc as *const u8).add(bi * hc_dim * 4) as *const _;
+                        let _ = dev.raw_d2d_async(dst, src, hc_dim * 4);
+                    }
+                    dev.raw_stream_sync()?;
+                }
+            }
+            let use_flag_d2 = self.flag_ar_enabled
+                && fuse_hc_ok
+                && self.ar_mode_non_p2p(d) == 1
+                && (self.full_cfg.n_layers * 2 + 6 <= TP_FLAG_SLOTS);
+            for &(bi, oi) in &d2_list {
+                let req = &reqs[oi];
+                let fgen2 = if use_flag_d2 {
+                    (self.flag_gen.fetch_add(1, Ordering::Relaxed) as u32).wrapping_add(1).max(1)
+                } else {
+                    0
+                };
+                let ar2_start = self.ar_seq.load(Ordering::Relaxed);
+                let lseq2 = if use_flag_d2 { fgen2 as usize } else { self.logits_seq[1].load(Ordering::Relaxed) + 1 };
+                let tseq2 = if use_flag_d2 { fgen2 as usize } else { self.mtp_tok_seq.load(Ordering::Relaxed) + 1 };
+                let d2_out = unsafe { (self.ranks[0].sc.draft_out_dev as *mut u8).add(16) as *mut core::ffi::c_void };
+                let d2_m = unsafe { (self.ranks[0].sc.draft_out_dev as *mut u8).add(20) as *mut core::ffi::c_void };
+                let do_embed_d2 = |tok_p: *mut core::ffi::c_void| unsafe {
+                    let r0 = &self.ranks[0];
+                    let Some(wemb) = r0.w_token_embd else { return; };
+                    let emb_fn = match wemb.qtype {
+                        GgmlType::Q5K => r0.k.embed_tok_q5_k,
+                        qt if qt.is_generic() && d % 256 == 0 => r0.k.embed_gen[gen_index(qt).unwrap()],
+                        _ => r0.k.embed_tok_f32,
+                    };
+                    let mut wp = wemb.ptr;
+                    let mut tp = tok_p;
+                    let mut ci = d as i32;
+                    let mut op = self.mtp_tok_d0;
+                    let mut ps: [*mut core::ffi::c_void; 4] = [
+                        &mut wp as *mut _ as *mut _, &mut tp as *mut _ as *mut _,
+                        &mut ci as *mut _ as *mut _, &mut op as *mut _ as *mut _,
+                    ];
+                    let _ = dev0.raw_launch(emb_fn, 1, 1, 1, 256, 1, 1, 0, &mut ps);
+                    if use_flag_d2 {
+                        let mut fp = self.mtp_tok_flag_d0 as *mut core::ffi::c_void;
+                        let mut tg = tseq2 as u32;
+                        let mut mp: *mut core::ffi::c_void = std::ptr::null_mut();
+                        let mut fps: [*mut core::ffi::c_void; 3] = [
+                            &mut fp as *mut _ as *mut _, &mut tg as *mut _ as *mut _, &mut mp as *mut _ as *mut _,
+                        ];
+                        let _ = dev0.raw_launch(r0.k.set_flag_u32, 1, 1, 1, 32, 1, 1, 0, &mut fps);
+                    } else {
+                        dev0.raw_event_record(self.ev_mtp_tok[0]);
+                        self.ev_mtp_tok_rec[0].store(tseq2, Ordering::Release);
+                    }
+                };
+                if use_flag_d2 {
+                    unsafe { *(self.flag_err_host as *mut u32) = 0u32; }
+                }
+                let run_d2_r0 = || unsafe {
+                    dev0.set_device_active();
+                    let r0 = &self.ranks[0];
+                    let mut ar_c = ar2_start;
+                    let tp = (r0.sc.argmax_out_dev as *mut u8).add(bi * 4) as *mut core::ffi::c_void;
+                    do_embed_d2(tp);
+                    let h_src = (r0.sc.h_batch_dev as *const u8).add(bi * hc_dim * 4) as *mut _;
+                    let nb0 = self.launch_mtp_block_rank(
+                        0, dev0, mtp_l, req.slot_id, self.mtp_tok_d0, h_src,
+                        req.cur_pos + 1, 1, true, &mut ar_c, 1, lseq2, false, use_flag_d2, fgen2, flag_base + 2, std::ptr::null_mut(),
+                    );
+                    self.rank0_launch_argmax_stage2_ex(
+                        dev0, 1, nb0, 256, false, 1, lseq2,
+                        d2_out, d2_m, std::ptr::null_mut(), !use_flag_d2, use_flag_d2, std::ptr::null_mut(),
+                    );
+                    dev0.raw_stream_sync()?;
+                    Ok::<usize, String>(ar_c)
+                };
+                let run_d2_r1 = || unsafe {
+                    dev1.set_device_active();
+                    let r1 = &self.ranks[1];
+                    let mut ar_c = ar2_start;
+                    if use_flag_d2 {
+                        let mut ps_src = self.mtp_tok_d1;
+                        let mut ps_dst = r1.sc.emb;
+                        let mut ni = d as i32;
+                        let mut pf = self.mtp_tok_flag_d1;
+                        let mut eo = self.flag_err_dev[1];
+                        let mut tg = tseq2 as u32;
+                        let mut mp: *mut core::ffi::c_void = std::ptr::null_mut();
+                        let mut wps: [*mut core::ffi::c_void; 7] = [
+                            &mut ps_src as *mut _ as *mut _, &mut ps_dst as *mut _ as *mut _,
+                            &mut ni as *mut _ as *mut _, &mut pf as *mut _ as *mut _,
+                            &mut eo as *mut _ as *mut _, &mut tg as *mut _ as *mut _,
+                            &mut mp as *mut _ as *mut _,
+                        ];
+                        let _ = dev1.raw_launch(r1.k.wait_flag_copy_f32, 1, 1, 1, 256, 1, 1, 0, &mut wps);
+                    } else {
+                        while self.ev_mtp_tok_rec[0].load(Ordering::Acquire) < tseq2 { std::hint::spin_loop(); }
+                        let _ = dev1.raw_stream_wait_event(self.ev_mtp_tok[0]);
+                        let _ = dev1.raw_d2d_async(r1.sc.emb, self.mtp_tok_d1, d * 4);
+                    }
+                    let h_src = (r1.sc.h_batch_dev as *const u8).add(bi * hc_dim * 4) as *mut _;
+                    let _ = self.launch_mtp_block_rank(
+                        1, dev1, mtp_l, req.slot_id, r1.sc.emb, h_src,
+                        req.cur_pos + 1, 1, true, &mut ar_c, 1, lseq2, false, use_flag_d2, fgen2, flag_base + 2, std::ptr::null_mut(),
+                    );
+                    dev1.raw_stream_sync()?;
+                    Ok::<usize, String>(ar_c)
+                };
+                let (a0, a1) = worker.run_dual(run_d2_r0, run_d2_r1);
+                let ar2_end = a0?;
+                let _ = a1?;
+                if use_flag_d2 && unsafe { *(self.flag_err_host as *const u32) } != 0 {
+                    return Err("TP=2 MTP D2 flag AllReduce watchdog timeout".to_string());
+                }
+                if !use_flag_d2 {
+                    self.ar_seq.store(ar2_end, Ordering::Release);
+                    self.logits_seq[1].store(lseq2, Ordering::Release);
+                    self.mtp_tok_seq.store(tseq2, Ordering::Release);
+                }
+                unsafe {
+                    let d2_tok = *((self.ranks[0].sc.draft_out_host as *const u8).add(16) as *const u32);
+                    let d2_mv = *((self.ranks[0].sc.draft_out_host as *const u8).add(20) as *const f32);
+                    results[oi].0.push(d2_tok);
+                    results[oi].2 = if d2_mv.is_finite() { d2_mv } else { 10.0 };
+                }
+            }
+        }
+        Ok(results)
     }
 
     /// Destroy cached CUDA/HIP graphs referencing `slot_id >= min_slot_id` before
@@ -26520,28 +27503,46 @@ impl Pp2StreamPlan {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn forward_multi_slot_batch(
+    fn forward_multi_slot_spec_batch(
         &self,
         dev0: &dyn StreamGpuDevice,
         dev1: &dyn StreamGpuDevice,
         slot_ids: &[usize],
         positions: &[usize],
+        b_counts: &[usize],
+        snap_indices: &[i32],
         emb_batch: &[f32],
         ple_batch: &[f32],
         logit_mode: LogitMode,
     ) -> Result<TrunkBatchOut, String> {
         let k_cnt = slot_ids.len();
         if k_cnt == 0 { return Ok(TrunkBatchOut::default()); }
-        if positions.len() != k_cnt { return Err("positions length mismatch".to_string()); }
-        if k_cnt == 1 || !self.stage1.local_cfg.arch.is_qwen4() {
+        if positions.len() != k_cnt || b_counts.len() != k_cnt || snap_indices.len() != k_cnt {
+            return Err("positions/b_counts/snap_indices length mismatch".to_string());
+        }
+        let mut row_offsets = Vec::with_capacity(k_cnt + 1);
+        row_offsets.push(0usize);
+        let mut row_slot_ids = Vec::new();
+        for (bi, &bc) in b_counts.iter().enumerate() {
+            if bc == 0 { return Err("b_count must be >= 1".to_string()); }
+            row_offsets.push(row_offsets[bi] + bc);
+            for _ in 0..bc { row_slot_ids.push(slot_ids[bi]); }
+        }
+        let total_b = row_offsets[k_cnt];
+        if (k_cnt == 1 && snap_indices[0] <= 0) || !self.stage1.local_cfg.arch.is_qwen4() {
             let d = self.stage1.local_cfg.n_embd;
-            let ple_d = if ple_batch.is_empty() { 0 } else { ple_batch.len() / k_cnt };
+            let ple_d = if ple_batch.is_empty() { 0 } else { ple_batch.len() / total_b };
             let mut merged = TrunkBatchOut::default();
             for (bi, &sid) in slot_ids.iter().enumerate() {
-                let pb = if ple_d > 0 { &ple_batch[bi * ple_d..(bi + 1) * ple_d] } else { &[] };
+                let bc = b_counts[bi];
+                let ro = row_offsets[bi];
+                let sb = snap_indices[bi];
+                let s0 = if sb >= 0 && bc >= 2 { 0 } else { -1 };
+                let s1 = if sb >= 0 && bc >= 3 { 1 } else { -1 };
+                let pb = if ple_d > 0 { &ple_batch[ro * ple_d..(ro + bc) * ple_d] } else { &[] };
                 let out = self.forward_trunk_batch_tree(
-                    dev0, dev1, sid, positions[bi], 1, &emb_batch[bi * d..(bi + 1) * d], pb,
-                    -1, -1, false, logit_mode, true, false, true, 0, 0,
+                    dev0, dev1, sid, positions[bi], bc, &emb_batch[ro * d..(ro + bc) * d], pb,
+                    s0, s1, false, logit_mode, false, bc >= 2, true, 0, 0,
                 )?;
                 merged.argmax_ids.extend(out.argmax_ids);
                 merged.topk.extend(out.topk);
@@ -26555,19 +27556,19 @@ impl Pp2StreamPlan {
         let d = cfg.n_embd;
         let hc = cfg.hc_count;
         let hc_dim = d * hc;
-        let xfer_bytes = k_cnt * hc_dim * 4;
+        let xfer_bytes = total_b * hc_dim * 4;
         {
             let _g0 = s0.mu.lock().unwrap();
             dev0.set_device_active();
             unsafe {
-                for (bi, &sid) in slot_ids.iter().enumerate() { s0.ensure_and_sync_slot_pt(dev0, sid, positions[bi] + 1)?; }
-                let (in_rs0, ple_dev0) = s0.stage_chunk_inputs(dev0, k_cnt, d, emb_batch, ple_batch);
+                for (bi, &sid) in slot_ids.iter().enumerate() { s0.ensure_and_sync_slot_pt(dev0, sid, positions[bi] + b_counts[bi])?; }
+                let (in_rs0, ple_dev0) = s0.stage_chunk_inputs(dev0, total_b, d, emb_batch, ple_batch);
                 let mut ep = s0.sc.emb; let mut rp = s0.sc.res_hc;
-                let mut di = d as i32; let mut hci = hc as i32; let mut bc = k_cnt as i32;
+                let mut di = d as i32; let mut hci = hc as i32; let mut bc = total_b as i32;
                 let mut ps: [*mut core::ffi::c_void; 5] = [&mut ep as *mut _ as *mut _, &mut rp as *mut _ as *mut _, &mut di as *mut _ as *mut _, &mut hci as *mut _ as *mut _, &mut bc as *mut _ as *mut _];
-                let _ = dev0.raw_launch(s0.k.hc_broadcast_emb, ((d as u32) + 255) / 256, k_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
-                if cfg.embd_norm { s0.launch_grouped_norm(dev0, s0.sc.res_hc, std::ptr::null_mut(), s0.sc.res_hc, d, 1, cfg.rms_eps, k_cnt); }
-                run_pp_stage_layers_lockstep(s0, dev0, slot_ids, positions, ple_batch.is_empty(), ple_dev0);
+                let _ = dev0.raw_launch(s0.k.hc_broadcast_emb, ((d as u32) + 255) / 256, total_b as u32, 1, 256, 1, 1, 0, &mut ps);
+                if cfg.embd_norm { s0.launch_grouped_norm(dev0, s0.sc.res_hc, std::ptr::null_mut(), s0.sc.res_hc, d, 1, cfg.rms_eps, total_b); }
+                run_pp_stage_layers_lockstep(s0, dev0, slot_ids, positions, b_counts, &row_offsets, snap_indices, ple_batch.is_empty(), ple_dev0);
                 s0.finish_chunk_inputs(dev0, in_rs0, !ple_batch.is_empty());
                 let _ = dev0.raw_stream_wait_event(self.ev_handoff_done);
                 let _ = dev0.raw_d2d_async(self.handoff_d0, s0.sc.res_hc, xfer_bytes);
@@ -26577,8 +27578,8 @@ impl Pp2StreamPlan {
         let _g1 = s1.mu.lock().unwrap();
         dev1.set_device_active();
         unsafe {
-            for (bi, &sid) in slot_ids.iter().enumerate() { s1.ensure_and_sync_slot_pt(dev1, sid, positions[bi] + 1)?; }
-            let (in_rs1, ple_dev1) = if !ple_batch.is_empty() { s1.stage_chunk_inputs(dev1, k_cnt, d, &[], ple_batch) } else { (0usize, s1.sc.ple_emb_mapped_dev) };
+            for (bi, &sid) in slot_ids.iter().enumerate() { s1.ensure_and_sync_slot_pt(dev1, sid, positions[bi] + b_counts[bi])?; }
+            let (in_rs1, ple_dev1) = if !ple_batch.is_empty() { s1.stage_chunk_inputs(dev1, total_b, d, &[], ple_batch) } else { (0usize, s1.sc.ple_emb_mapped_dev) };
             let _ = dev1.raw_stream_wait_event(self.ev_handoff);
             if self.p2p_ok && dev0.device_index() != dev1.device_index() {
                 let _ = dev1.raw_peer_copy_async(s1.sc.res_hc, dev0, self.handoff_d0, xfer_bytes);
@@ -26586,53 +27587,59 @@ impl Pp2StreamPlan {
                 let _ = dev1.raw_d2d_async(s1.sc.res_hc, self.handoff_d1, xfer_bytes);
             }
             dev1.raw_event_record(self.ev_handoff_done);
-            run_pp_stage_layers_lockstep(s1, dev1, slot_ids, positions, ple_batch.is_empty(), ple_dev1);
+            run_pp_stage_layers_lockstep(s1, dev1, slot_ids, positions, b_counts, &row_offsets, snap_indices, ple_batch.is_empty(), ple_dev1);
             s1.finish_chunk_inputs(dev1, in_rs1, !ple_batch.is_empty());
             {
                 let sg = s1.slots.read().unwrap();
                 for (bi, &sid) in slot_ids.iter().enumerate() {
-                    let src = (s1.sc.res_hc as *const u8).add(bi * hc_dim * 4) as *const _;
+                    let bc = b_counts[bi];
+                    let ro = row_offsets[bi];
+                    if bc >= 2 && !sg[sid].h_verify_ptr.is_null() {
+                        let src_v = (s1.sc.res_hc as *const u8).add(ro * hc_dim * 4) as *const _;
+                        let _ = dev1.raw_d2d_async(sg[sid].h_verify_ptr, src_v, bc * hc_dim * 4);
+                    }
+                    let src = (s1.sc.res_hc as *const u8).add((ro + bc - 1) * hc_dim * 4) as *const _;
                     let _ = dev1.raw_d2d_async(sg[sid].h_trunk_ptr, src, hc_dim * 4);
                 }
             }
             if logit_mode == LogitMode::None { dev1.raw_stream_sync()?; return Ok(TrunkBatchOut::default()); }
-            s1.launch_hc_mix_w(dev1, cfg, s1.w_out_hc_norm, s1.w_out_hc_di, s1.w_out_hc_up, s1.sc.res_hc, s1.sc.block_in, s1.sc.block_in_q, k_cnt, false);
+            s1.launch_hc_mix_w(dev1, cfg, s1.w_out_hc_norm, s1.w_out_hc_di, s1.w_out_hc_up, s1.sc.res_hc, s1.sc.block_in, s1.sc.block_in_q, total_b, false);
             if let Some(wout) = s1.w_output {
-                s1.launch_gemm(dev1, wout, s1.sc.block_in, s1.sc.block_in_q, s1.sc.logits, k_cnt, cfg.vocab_size);
-                s1.launch_lora_opt(dev1, s1.w_output_lora, s1.sc.block_in, s1.sc.logits, k_cnt, cfg.vocab_size);
+                s1.launch_gemm(dev1, wout, s1.sc.block_in, s1.sc.block_in_q, s1.sc.logits, total_b, cfg.vocab_size);
+                s1.launch_lora_opt(dev1, s1.w_output_lora, s1.sc.block_in, s1.sc.logits, total_b, cfg.vocab_size);
             }
-            s1.maybe_launch_vocab_mask_lockstep(dev1, slot_ids, cfg.vocab_size);
-            if matches!(logit_mode, LogitMode::Full) { s1.launch_logit_scale_softcap(dev1, cfg, k_cnt); }
+            s1.maybe_launch_vocab_mask_lockstep(dev1, &row_slot_ids, cfg.vocab_size);
+            if matches!(logit_mode, LogitMode::Full) { s1.launch_logit_scale_softcap(dev1, cfg, total_b); }
             let eff_mode = match logit_mode {
                 LogitMode::None => LogitMode::None,
-                LogitMode::Argmax => { s1.launch_argmax_scaled(dev1, cfg.vocab_size, k_cnt, cfg.logit_scale, cfg.final_logit_softcap, s1.sc.argmax_out_dev); LogitMode::Argmax }
+                LogitMode::Argmax => { s1.launch_argmax_scaled(dev1, cfg.vocab_size, total_b, cfg.logit_scale, cfg.final_logit_softcap, s1.sc.argmax_out_dev); LogitMode::Argmax }
                 LogitMode::TopK(req_k) => {
-                    if let Some(ke) = s1.launch_topk_scaled(dev1, cfg.vocab_size, k_cnt, req_k, cfg.logit_scale, cfg.final_logit_softcap, s1.sc.topk_out_dev) {
+                    if let Some(ke) = s1.launch_topk_scaled(dev1, cfg.vocab_size, total_b, req_k, cfg.logit_scale, cfg.final_logit_softcap, s1.sc.topk_out_dev) {
                         LogitMode::TopK(ke)
                     } else {
-                        s1.launch_logit_scale_softcap(dev1, cfg, k_cnt);
-                        let _ = dev1.raw_d2h_async(s1.sc.logits_host, s1.sc.logits, k_cnt * cfg.vocab_size * 4);
+                        s1.launch_logit_scale_softcap(dev1, cfg, total_b);
+                        let _ = dev1.raw_d2h_async(s1.sc.logits_host, s1.sc.logits, total_b * cfg.vocab_size * 4);
                         LogitMode::Full
                     }
                 }
-                LogitMode::Full => { let _ = dev1.raw_d2h_async(s1.sc.logits_host, s1.sc.logits, k_cnt * cfg.vocab_size * 4); LogitMode::Full }
+                LogitMode::Full => { let _ = dev1.raw_d2h_async(s1.sc.logits_host, s1.sc.logits, total_b * cfg.vocab_size * 4); LogitMode::Full }
             };
             dev1.raw_stream_sync()?;
             match eff_mode {
                 LogitMode::None => Ok(TrunkBatchOut::default()),
                 LogitMode::Argmax => {
-                    let mut ids = vec![0u32; k_cnt];
-                    std::ptr::copy_nonoverlapping(s1.sc.argmax_out_host as *const u32, ids.as_mut_ptr(), k_cnt);
+                    let mut ids = vec![0u32; total_b];
+                    std::ptr::copy_nonoverlapping(s1.sc.argmax_out_host as *const u32, ids.as_mut_ptr(), total_b);
                     Ok(TrunkBatchOut { argmax_ids: ids, topk: Vec::new(), logits: Vec::new() })
                 }
                 LogitMode::TopK(ke) => {
-                    let src = std::slice::from_raw_parts(s1.sc.topk_out_host as *const TopKPair, k_cnt * ke);
-                    let mut rows = Vec::with_capacity(k_cnt);
-                    for b in 0..k_cnt { rows.push(src[b * ke..(b + 1) * ke].iter().map(|p| (p.id, p.val)).collect()); }
+                    let src = std::slice::from_raw_parts(s1.sc.topk_out_host as *const TopKPair, total_b * ke);
+                    let mut rows = Vec::with_capacity(total_b);
+                    for b in 0..total_b { rows.push(src[b * ke..(b + 1) * ke].iter().map(|p| (p.id, p.val)).collect()); }
                     Ok(TrunkBatchOut { argmax_ids: Vec::new(), topk: rows, logits: Vec::new() })
                 }
                 LogitMode::Full => {
-                    let mut logits = vec![0.0f32; k_cnt * cfg.vocab_size];
+                    let mut logits = vec![0.0f32; total_b * cfg.vocab_size];
                     std::ptr::copy_nonoverlapping(s1.sc.logits_host as *const f32, logits.as_mut_ptr(), logits.len());
                     Ok(TrunkBatchOut { argmax_ids: Vec::new(), topk: Vec::new(), logits })
                 }
@@ -26660,46 +27667,49 @@ unsafe fn run_pp_stage_layers_lockstep(
     dev: &dyn StreamGpuDevice,
     slot_ids: &[usize],
     positions: &[usize],
+    b_counts: &[usize],
+    row_offsets: &[usize],
+    snap_indices: &[i32],
     ple_batch_empty: bool,
     ple_dev: *mut core::ffi::c_void,
 ) {
     let cfg = &stage.local_cfg;
     let d = cfg.n_embd;
     let hc = cfg.hc_count;
-    let k_cnt = slot_ids.len();
+    let total_b = row_offsets[slot_ids.len()];
     let fuse_hc_ok = cfg.arch.is_qwen4() && phase_b_hc_on() && d % 32 == 0 && d <= 4096 && hc <= 8;
     let mut prev_hc_norm_fused = false;
     let sl0_pp = stage.slot_arc(slot_ids[0]).expect("valid slot_id");
     for l in stage.layer_start..stage.layer_end {
         let rl = &stage.resolved_layers[l];
         if sl0_pp.layers[l].ple_conv_bytes > 0 && !ple_batch_empty {
-            stage.run_ple_lockstep(dev, rl, l, slot_ids, ple_dev);
+            stage.run_ple_lockstep(dev, rl, l, slot_ids, b_counts, row_offsets, snap_indices, ple_dev);
             prev_hc_norm_fused = false;
         }
-        stage.launch_hc_mix_w(dev, cfg, rl.hc_attn_norm, rl.hc_attn_di, rl.hc_attn_up, stage.sc.res_hc, stage.sc.block_in, stage.sc.block_in_q, k_cnt, prev_hc_norm_fused);
+        stage.launch_hc_mix_w(dev, cfg, rl.hc_attn_norm, rl.hc_attn_di, rl.hc_attn_up, stage.sc.res_hc, stage.sc.block_in, stage.sc.block_in_q, total_b, prev_hc_norm_fused);
         if !cfg.is_recurrent_layer(l) {
-            stage.launch_full_attn_layer_lockstep(dev, cfg, l, slot_ids, positions);
+            stage.launch_full_attn_layer_lockstep(dev, cfg, l, slot_ids, positions, b_counts, row_offsets);
         } else {
-            stage.launch_deltanet_layer_lockstep(dev, cfg, rl, l, slot_ids);
+            stage.launch_deltanet_layer_lockstep(dev, cfg, rl, l, slot_ids, b_counts, row_offsets, snap_indices);
         }
         let fuse_mid = fuse_hc_ok && rl.hc_ffn_di.is_some() && rl.hc_ffn_up.is_some();
         if fuse_mid {
-            stage.launch_hc_combine_norm_q8_1(dev, cfg, rl.hc_ffn_norm, stage.sc.res_hc, stage.sc.block_out, k_cnt);
+            stage.launch_hc_combine_norm_q8_1(dev, cfg, rl.hc_ffn_norm, stage.sc.res_hc, stage.sc.block_out, total_b);
         } else {
-            stage.launch_hc_combine(dev, cfg, stage.sc.res_hc, stage.sc.block_out, k_cnt);
+            stage.launch_hc_combine(dev, cfg, stage.sc.res_hc, stage.sc.block_out, total_b);
         }
-        stage.launch_hc_mix_w(dev, cfg, rl.hc_ffn_norm, rl.hc_ffn_di, rl.hc_ffn_up, stage.sc.res_hc, stage.sc.block_in, stage.sc.block_in_q, k_cnt, fuse_mid);
-        let _ = stage.launch_moe_layer_r(dev, cfg, rl, k_cnt);
+        stage.launch_hc_mix_w(dev, cfg, rl.hc_ffn_norm, rl.hc_ffn_di, rl.hc_ffn_up, stage.sc.res_hc, stage.sc.block_in, stage.sc.block_in_q, total_b, fuse_mid);
+        let _ = stage.launch_moe_layer_r(dev, cfg, rl, total_b);
         let fuse_next = fuse_hc_ok
             && l + 1 < stage.layer_end
             && !(sl0_pp.layers[l + 1].ple_conv_bytes > 0 && !ple_batch_empty)
             && stage.resolved_layers[l + 1].hc_attn_di.is_some()
             && stage.resolved_layers[l + 1].hc_attn_up.is_some();
         if fuse_next {
-            stage.launch_hc_combine_norm_q8_1(dev, cfg, stage.resolved_layers[l + 1].hc_attn_norm, stage.sc.res_hc, stage.sc.block_out, k_cnt);
+            stage.launch_hc_combine_norm_q8_1(dev, cfg, stage.resolved_layers[l + 1].hc_attn_norm, stage.sc.res_hc, stage.sc.block_out, total_b);
             prev_hc_norm_fused = true;
         } else {
-            stage.launch_hc_combine(dev, cfg, stage.sc.res_hc, stage.sc.block_out, k_cnt);
+            stage.launch_hc_combine(dev, cfg, stage.sc.res_hc, stage.sc.block_out, total_b);
             prev_hc_norm_fused = false;
         }
     }
@@ -27403,6 +28413,19 @@ impl PpNStreamPlan {
         self.forward_multi_slot_batch(devs, slot_ids, &positions, emb_batch, ple_batch, logit_mode)
     }
 
+    pub fn num_dev_snaps(&self) -> usize {
+        self.stages.iter().map(|s| s.num_dev_snaps()).min().unwrap_or(0)
+    }
+
+    pub fn mtp_refresh_and_draft_multi_slot(
+        &self,
+        devs: &[&dyn StreamGpuDevice],
+        reqs: &[MtpSlotDraftIn<'_>],
+    ) -> Result<Vec<(Vec<u32>, f32, f32, Option<u32>)>, String> {
+        let last = self.stages.len() - 1;
+        self.stages[last].mtp_refresh_and_draft_multi_slot(devs[last], &self.stages[last].local_cfg, reqs)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn forward_multi_slot_batch(
         &self,
@@ -27413,20 +28436,53 @@ impl PpNStreamPlan {
         ple_batch: &[f32],
         logit_mode: LogitMode,
     ) -> Result<TrunkBatchOut, String> {
+        let b_counts = vec![1usize; slot_ids.len()];
+        let snap_indices = vec![-1i32; slot_ids.len()];
+        self.forward_multi_slot_spec_batch(devs, slot_ids, positions, &b_counts, &snap_indices, emb_batch, ple_batch, logit_mode)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_multi_slot_spec_batch(
+        &self,
+        devs: &[&dyn StreamGpuDevice],
+        slot_ids: &[usize],
+        positions: &[usize],
+        b_counts: &[usize],
+        snap_indices: &[i32],
+        emb_batch: &[f32],
+        ple_batch: &[f32],
+        logit_mode: LogitMode,
+    ) -> Result<TrunkBatchOut, String> {
         let k_cnt = slot_ids.len();
         if k_cnt == 0 { return Ok(TrunkBatchOut::default()); }
-        if positions.len() != k_cnt { return Err("positions length mismatch".to_string()); }
+        if positions.len() != k_cnt || b_counts.len() != k_cnt || snap_indices.len() != k_cnt {
+            return Err("positions/b_counts/snap_indices length mismatch".to_string());
+        }
+        let mut row_offsets = Vec::with_capacity(k_cnt + 1);
+        row_offsets.push(0usize);
+        let mut row_slot_ids = Vec::new();
+        for (bi, &bc) in b_counts.iter().enumerate() {
+            if bc == 0 { return Err("b_count must be >= 1".to_string()); }
+            row_offsets.push(row_offsets[bi] + bc);
+            for _ in 0..bc { row_slot_ids.push(slot_ids[bi]); }
+        }
+        let total_b = row_offsets[k_cnt];
         let n = self.stages.len();
         let cfg = &self.stages[n - 1].local_cfg;
-        if k_cnt == 1 || !cfg.arch.is_qwen4() {
+        if (k_cnt == 1 && snap_indices[0] <= 0) || !cfg.arch.is_qwen4() {
             let d = cfg.n_embd;
-            let ple_d = if ple_batch.is_empty() { 0 } else { ple_batch.len() / k_cnt };
+            let ple_d = if ple_batch.is_empty() { 0 } else { ple_batch.len() / total_b };
             let mut merged = TrunkBatchOut::default();
             for (bi, &sid) in slot_ids.iter().enumerate() {
-                let pb = if ple_d > 0 { &ple_batch[bi * ple_d..(bi + 1) * ple_d] } else { &[] };
+                let bc = b_counts[bi];
+                let ro = row_offsets[bi];
+                let sb = snap_indices[bi];
+                let s0 = if sb >= 0 && bc >= 2 { 0 } else { -1 };
+                let s1 = if sb >= 0 && bc >= 3 { 1 } else { -1 };
+                let pb = if ple_d > 0 { &ple_batch[ro * ple_d..(ro + bc) * ple_d] } else { &[] };
                 let out = self.forward_trunk_batch_tree(
-                    devs, sid, positions[bi], 1, &emb_batch[bi * d..(bi + 1) * d], pb,
-                    -1, -1, false, logit_mode, true, false, true, 0, 0,
+                    devs, sid, positions[bi], bc, &emb_batch[ro * d..(ro + bc) * d], pb,
+                    s0, s1, false, logit_mode, false, bc >= 2, true, 0, 0,
                 )?;
                 merged.argmax_ids.extend(out.argmax_ids);
                 merged.topk.extend(out.topk);
@@ -27437,24 +28493,24 @@ impl PpNStreamPlan {
         let d = cfg.n_embd;
         let hc = cfg.hc_count;
         let hc_dim = d * hc;
-        let xfer_bytes = k_cnt * hc_dim * 4;
+        let xfer_bytes = total_b * hc_dim * 4;
         for i in 0..n {
             let st = &self.stages[i];
             let dev = devs[i];
             let _g = st.mu.lock().unwrap();
             dev.set_device_active();
             unsafe {
-                for (bi, &sid) in slot_ids.iter().enumerate() { st.ensure_and_sync_slot_pt(dev, sid, positions[bi] + 1)?; }
+                for (bi, &sid) in slot_ids.iter().enumerate() { st.ensure_and_sync_slot_pt(dev, sid, positions[bi] + b_counts[bi])?; }
                 let (in_rs, ple_dev) = if i == 0 {
-                    let (rs, pd) = st.stage_chunk_inputs(dev, k_cnt, d, emb_batch, ple_batch);
+                    let (rs, pd) = st.stage_chunk_inputs(dev, total_b, d, emb_batch, ple_batch);
                     let mut ep = st.sc.emb; let mut rp = st.sc.res_hc;
-                    let mut di = d as i32; let mut hci = hc as i32; let mut bc = k_cnt as i32;
+                    let mut di = d as i32; let mut hci = hc as i32; let mut bc = total_b as i32;
                     let mut ps: [*mut core::ffi::c_void; 5] = [&mut ep as *mut _ as *mut _, &mut rp as *mut _ as *mut _, &mut di as *mut _ as *mut _, &mut hci as *mut _ as *mut _, &mut bc as *mut _ as *mut _];
-                    let _ = dev.raw_launch(st.k.hc_broadcast_emb, ((d as u32) + 255) / 256, k_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
-                    if cfg.embd_norm { st.launch_grouped_norm(dev, st.sc.res_hc, std::ptr::null_mut(), st.sc.res_hc, d, 1, cfg.rms_eps, k_cnt); }
+                    let _ = dev.raw_launch(st.k.hc_broadcast_emb, ((d as u32) + 255) / 256, total_b as u32, 1, 256, 1, 1, 0, &mut ps);
+                    if cfg.embd_norm { st.launch_grouped_norm(dev, st.sc.res_hc, std::ptr::null_mut(), st.sc.res_hc, d, 1, cfg.rms_eps, total_b); }
                     (rs, pd)
                 } else {
-                    let (rs, pd) = if !ple_batch.is_empty() { st.stage_chunk_inputs(dev, k_cnt, d, &[], ple_batch) } else { (0usize, st.sc.ple_emb_mapped_dev) };
+                    let (rs, pd) = if !ple_batch.is_empty() { st.stage_chunk_inputs(dev, total_b, d, &[], ple_batch) } else { (0usize, st.sc.ple_emb_mapped_dev) };
                     let _ = dev.raw_stream_wait_event(self.ev_handoff[i - 1]);
                     if self.p2p_links[i - 1] {
                         let _ = dev.raw_peer_copy_async(st.sc.res_hc, devs[i - 1], self.handoff_src[i - 1], xfer_bytes);
@@ -27464,7 +28520,7 @@ impl PpNStreamPlan {
                     dev.raw_event_record(self.ev_handoff_done[i - 1]);
                     (rs, pd)
                 };
-                run_pp_stage_layers_lockstep(st, dev, slot_ids, positions, ple_batch.is_empty(), ple_dev);
+                run_pp_stage_layers_lockstep(st, dev, slot_ids, positions, b_counts, &row_offsets, snap_indices, ple_batch.is_empty(), ple_dev);
                 st.finish_chunk_inputs(dev, in_rs, !ple_batch.is_empty());
                 if i + 1 < n {
                     let _ = dev.raw_stream_wait_event(self.ev_handoff_done[i]);
@@ -27475,48 +28531,54 @@ impl PpNStreamPlan {
                 {
                     let sg = st.slots.read().unwrap();
                     for (bi, &sid) in slot_ids.iter().enumerate() {
-                        let src = (st.sc.res_hc as *const u8).add(bi * hc_dim * 4) as *const _;
+                        let bc = b_counts[bi];
+                        let ro = row_offsets[bi];
+                        if bc >= 2 && !sg[sid].h_verify_ptr.is_null() {
+                            let src_v = (st.sc.res_hc as *const u8).add(ro * hc_dim * 4) as *const _;
+                            let _ = dev.raw_d2d_async(sg[sid].h_verify_ptr, src_v, bc * hc_dim * 4);
+                        }
+                        let src = (st.sc.res_hc as *const u8).add((ro + bc - 1) * hc_dim * 4) as *const _;
                         let _ = dev.raw_d2d_async(sg[sid].h_trunk_ptr, src, hc_dim * 4);
                     }
                 }
                 if logit_mode == LogitMode::None { dev.raw_stream_sync()?; return Ok(TrunkBatchOut::default()); }
-                st.launch_hc_mix_w(dev, cfg, st.w_out_hc_norm, st.w_out_hc_di, st.w_out_hc_up, st.sc.res_hc, st.sc.block_in, st.sc.block_in_q, k_cnt, false);
+                st.launch_hc_mix_w(dev, cfg, st.w_out_hc_norm, st.w_out_hc_di, st.w_out_hc_up, st.sc.res_hc, st.sc.block_in, st.sc.block_in_q, total_b, false);
                 if let Some(wout) = st.w_output {
-                    st.launch_gemm(dev, wout, st.sc.block_in, st.sc.block_in_q, st.sc.logits, k_cnt, cfg.vocab_size);
-                    st.launch_lora_opt(dev, st.w_output_lora, st.sc.block_in, st.sc.logits, k_cnt, cfg.vocab_size);
+                    st.launch_gemm(dev, wout, st.sc.block_in, st.sc.block_in_q, st.sc.logits, total_b, cfg.vocab_size);
+                    st.launch_lora_opt(dev, st.w_output_lora, st.sc.block_in, st.sc.logits, total_b, cfg.vocab_size);
                 }
-                st.maybe_launch_vocab_mask_lockstep(dev, slot_ids, cfg.vocab_size);
-                if matches!(logit_mode, LogitMode::Full) { st.launch_logit_scale_softcap(dev, cfg, k_cnt); }
+                st.maybe_launch_vocab_mask_lockstep(dev, &row_slot_ids, cfg.vocab_size);
+                if matches!(logit_mode, LogitMode::Full) { st.launch_logit_scale_softcap(dev, cfg, total_b); }
                 let eff_mode = match logit_mode {
                     LogitMode::None => LogitMode::None,
-                    LogitMode::Argmax => { st.launch_argmax_scaled(dev, cfg.vocab_size, k_cnt, cfg.logit_scale, cfg.final_logit_softcap, st.sc.argmax_out_dev); LogitMode::Argmax }
+                    LogitMode::Argmax => { st.launch_argmax_scaled(dev, cfg.vocab_size, total_b, cfg.logit_scale, cfg.final_logit_softcap, st.sc.argmax_out_dev); LogitMode::Argmax }
                     LogitMode::TopK(req_k) => {
-                        if let Some(ke) = st.launch_topk_scaled(dev, cfg.vocab_size, k_cnt, req_k, cfg.logit_scale, cfg.final_logit_softcap, st.sc.topk_out_dev) {
+                        if let Some(ke) = st.launch_topk_scaled(dev, cfg.vocab_size, total_b, req_k, cfg.logit_scale, cfg.final_logit_softcap, st.sc.topk_out_dev) {
                             LogitMode::TopK(ke)
                         } else {
-                            st.launch_logit_scale_softcap(dev, cfg, k_cnt);
-                            let _ = dev.raw_d2h_async(st.sc.logits_host, st.sc.logits, k_cnt * cfg.vocab_size * 4);
+                            st.launch_logit_scale_softcap(dev, cfg, total_b);
+                            let _ = dev.raw_d2h_async(st.sc.logits_host, st.sc.logits, total_b * cfg.vocab_size * 4);
                             LogitMode::Full
                         }
                     }
-                    LogitMode::Full => { let _ = dev.raw_d2h_async(st.sc.logits_host, st.sc.logits, k_cnt * cfg.vocab_size * 4); LogitMode::Full }
+                    LogitMode::Full => { let _ = dev.raw_d2h_async(st.sc.logits_host, st.sc.logits, total_b * cfg.vocab_size * 4); LogitMode::Full }
                 };
                 dev.raw_stream_sync()?;
                 return match eff_mode {
                     LogitMode::None => Ok(TrunkBatchOut::default()),
                     LogitMode::Argmax => {
-                        let mut ids = vec![0u32; k_cnt];
-                        std::ptr::copy_nonoverlapping(st.sc.argmax_out_host as *const u32, ids.as_mut_ptr(), k_cnt);
+                        let mut ids = vec![0u32; total_b];
+                        std::ptr::copy_nonoverlapping(st.sc.argmax_out_host as *const u32, ids.as_mut_ptr(), total_b);
                         Ok(TrunkBatchOut { argmax_ids: ids, topk: Vec::new(), logits: Vec::new() })
                     }
                     LogitMode::TopK(ke) => {
-                        let src = std::slice::from_raw_parts(st.sc.topk_out_host as *const TopKPair, k_cnt * ke);
-                        let mut rows = Vec::with_capacity(k_cnt);
-                        for b in 0..k_cnt { rows.push(src[b * ke..(b + 1) * ke].iter().map(|p| (p.id, p.val)).collect()); }
+                        let src = std::slice::from_raw_parts(st.sc.topk_out_host as *const TopKPair, total_b * ke);
+                        let mut rows = Vec::with_capacity(total_b);
+                        for b in 0..total_b { rows.push(src[b * ke..(b + 1) * ke].iter().map(|p| (p.id, p.val)).collect()); }
                         Ok(TrunkBatchOut { argmax_ids: Vec::new(), topk: rows, logits: Vec::new() })
                     }
                     LogitMode::Full => {
-                        let mut logits = vec![0.0f32; k_cnt * cfg.vocab_size];
+                        let mut logits = vec![0.0f32; total_b * cfg.vocab_size];
                         std::ptr::copy_nonoverlapping(st.sc.logits_host as *const f32, logits.as_mut_ptr(), logits.len());
                         Ok(TrunkBatchOut { argmax_ids: Vec::new(), topk: Vec::new(), logits })
                     }
@@ -36439,6 +37501,297 @@ mod tests {
             assert_eq!(am, tp_ref_am[sid], "TP2 argmax mismatch slot {}", sid);
         }
         tp_bat.free_all(dev, d1_ref);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v029_multi_slot_batched_mtp_spec_verify_greedy_parity() {
+        let eng = crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Auto, None, 2, None);
+        let Some(dev) = eng.gpu.as_ref().and_then(|g| g.as_stream_device()) else { return; };
+        let path = std::env::temp_dir().join(format!("ferrum_v029_spec_{}.gguf", std::process::id()));
+        std::fs::write(&path, build_mini_qwen4_dual_gpu_gguf(64)).unwrap();
+        let gguf = GgufModelFile::open(&path).unwrap();
+        let tok = crate::tokenizer::Tokenizer::from_gguf(&gguf);
+        let cfg = ModelConfig::from_gguf(&gguf, tok.vocab_size());
+        let d = cfg.n_embd;
+        let v = cfg.vocab_size;
+
+        let make_emb = |seed: usize, len: usize| -> Vec<f32> {
+            (0..len * d).map(|i| (((i * 7 + seed * 19) % 23) as f32 - 11.0) * 0.04).collect()
+        };
+        let tok_emb = |t: u32| -> Vec<f32> { make_emb((t as usize) + 50, 1) };
+        let lens = [4usize, 7usize, 11usize];
+        let cur_init = [3u32, 9u32, 17u32];
+
+        // Single-GPU reference: run each slot solo (prefill + 10 steps + 4 follow-up solo steps)
+        // Free ref before bat to fit tight VRAM!
+        let mut ref_tokens: Vec<Vec<u32>> = vec![Vec::new(); 3];
+        {
+            let mut sg_ref = GpuStreamPlan::try_build(dev, &gguf, &cfg, 3, 128, 768, true, KvQuant::F16, KvQuant::F16, 128, 0).unwrap();
+            for (sid, &len) in lens.iter().enumerate() {
+                let pe = make_emb(sid + 1, len);
+                sg_ref.on_slot_acquired(sid, 0);
+                let _ = sg_ref.forward_trunk_batch(dev, &cfg, sid, 0, len, &pe, &[], -1, -1, false, LogitMode::None, true, true, true).unwrap();
+                let mut pos = len;
+                let mut cur = cur_init[sid];
+                let mut ref_hist = Vec::new();
+                for _ in 0..14 {
+                    let ce = tok_emb(cur);
+                    let out = sg_ref.forward_trunk_batch(dev, &cfg, sid, pos, 1, &ce, &[], -1, -1, false, LogitMode::Argmax, true, false, true).unwrap();
+                    let next = out.argmax_ids[0];
+                    ref_hist.push(next);
+                    cur = next;
+                    pos += 1;
+                }
+                ref_tokens[sid] = ref_hist;
+            }
+            sg_ref.free_all(dev);
+        }
+
+        // Single-GPU batched MTP draft + spec verify across 3 hetero slots (mixed acceptance + rollbacks + follow-up solo!)
+        {
+            let mut sg_bat = GpuStreamPlan::try_build(dev, &gguf, &cfg, 3, 128, 768, true, KvQuant::F16, KvQuant::F16, 0, 0).unwrap();
+            let n_snaps = sg_bat.num_dev_snaps();
+            eprintln!("v029 test: single-GPU n_snaps={}", n_snaps);
+            assert!(n_snaps >= 2 || cfg.n_layers == 0, "expected >=2 dev snaps, got {}", n_snaps);
+            let mut pos = lens;
+            let mut cur = cur_init;
+            let mut emitted: Vec<Vec<u32>> = vec![Vec::new(); 3];
+            let mut pending: Vec<Vec<(u32, usize, usize)>> = vec![Vec::new(); 3];
+            for (sid, &len) in lens.iter().enumerate() {
+                let pe = make_emb(sid + 1, len);
+                sg_bat.on_slot_acquired(sid, 0);
+                let _ = sg_bat.forward_trunk_batch(dev, &cfg, sid, 0, len, &pe, &[], -1, -1, false, LogitMode::None, true, true, true).unwrap();
+            }
+            for step in 0..10 {
+                let cur_embs: Vec<Vec<f32>> = (0..3).map(|i| tok_emb(cur[i])).collect();
+                let mut ref_embs_v: Vec<Vec<f32>> = vec![Vec::new(); 3];
+                let mut ref_hi_v: Vec<Vec<usize>> = vec![Vec::new(); 3];
+                let mut ref_p0_v = [0usize; 3];
+                for i in 0..3 {
+                    ref_p0_v[i] = pending[i].first().map(|x| x.2).unwrap_or(0);
+                    for &(rt, rh, _) in &pending[i] {
+                        ref_embs_v[i].extend_from_slice(&tok_emb(rt));
+                        ref_hi_v[i].push(rh);
+                    }
+                    pending[i].clear();
+                }
+                let snap_indices = [
+                    if n_snaps > 0 { 0i32 } else { -1 },
+                    if n_snaps > 1 { 1i32 } else { -1 },
+                    if n_snaps > 2 { 2i32 } else { -1 },
+                ];
+                let draft_reqs: Vec<MtpSlotDraftIn<'_>> = (0..3)
+                    .map(|i| MtpSlotDraftIn {
+                        slot_id: i,
+                        refresh_embs: &ref_embs_v[i],
+                        refresh_h_idx: &ref_hi_v[i],
+                        refresh_pos0: ref_p0_v[i],
+                        cur_emb: &cur_embs[i],
+                        cur_pos: pos[i] - 1,
+                        n_draft: if snap_indices[i] >= 0 { 1 } else { 0 },
+                        want_draft: snap_indices[i] >= 0,
+                        refresh_cur_kv_only: snap_indices[i] < 0,
+                    })
+                    .collect();
+                let mut drafts = sg_bat.mtp_refresh_and_draft_multi_slot(dev, &cfg, &draft_reqs).unwrap();
+                // Intentionally perturb slot 1 on step 2 to force a rollback + recovery path!
+                if step == 2 && !drafts[1].0.is_empty() {
+                    drafts[1].0[0] = (drafts[1].0[0] + 1) % (v as u32);
+                }
+                let b_counts: Vec<usize> = (0..3).map(|i| 1 + drafts[i].0.len()).collect();
+                let mut emb_all = Vec::new();
+                for i in 0..3 {
+                    emb_all.extend_from_slice(&cur_embs[i]);
+                    for &dt in &drafts[i].0 {
+                        emb_all.extend_from_slice(&tok_emb(dt));
+                    }
+                }
+                let tout = sg_bat.forward_multi_slot_spec_batch(dev, &cfg, &[0, 1, 2], &pos, &b_counts, &snap_indices, &emb_all, &[], LogitMode::Argmax).unwrap();
+                let mut ro = 0usize;
+                for i in 0..3 {
+                    let bc = b_counts[i];
+                    let am = &tout.argmax_ids[ro..ro + bc];
+                    ro += bc;
+                    let mut di = 0usize;
+                    let mut step_toks = Vec::new();
+                    while di < drafts[i].0.len() {
+                        if am[di] == drafts[i].0[di] {
+                            step_toks.push(drafts[i].0[di]);
+                            pending[i].push((drafts[i].0[di], di, pos[i] + di));
+                            di += 1;
+                        } else {
+                            step_toks.push(am[di]);
+                            if bc > di + 1 {
+                                sg_bat.restore_gpu_snap(dev, i, (snap_indices[i] as usize) + di);
+                                sg_bat.set_last_h_from_batch(dev, i, di);
+                            }
+                            break;
+                        }
+                    }
+                    if di == drafts[i].0.len() {
+                        step_toks.push(am[di]);
+                    }
+                    emitted[i].extend_from_slice(&step_toks);
+                    cur[i] = *step_toks.last().unwrap();
+                    pos[i] += step_toks.len();
+                }
+                dev.raw_stream_sync().unwrap();
+            }
+            // Verify follow-up solo DecodeStepGuard continuity (also exercises no-deadlock `_unlocked` split!)
+            for i in 0..3 {
+                while emitted[i].len() < 14 {
+                    let guard = sg_bat.lock_decode_step();
+                    let ce = tok_emb(cur[i]);
+                    let out = guard.forward_multi_slot_spec_batch(dev, &cfg, &[i], &[pos[i]], &[1], &[-1], &ce, &[], LogitMode::Argmax).unwrap();
+                    let next = out.argmax_ids[0];
+                    drop(guard);
+                    emitted[i].push(next);
+                    cur[i] = next;
+                    pos[i] += 1;
+                }
+                assert_eq!(&emitted[i][..14], &ref_tokens[i][..14], "single-GPU v0.29 spec parity mismatch slot {}", i);
+            }
+            sg_bat.free_all(dev);
+        }
+
+        // TP=2 batched MTP draft + spec verify across 3 hetero slots (free ref before bat)
+        let has_2gpus = crate::backend_cuda::enumerate_cuda_devices().len() >= 2
+            || crate::backend_rocm::enumerate_rocm_devices().len() >= 2;
+        let eng_d1 = if has_2gpus {
+            Some(crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Auto, Some(1), 2, None))
+        } else {
+            None
+        };
+        let d1_ref: &dyn StreamGpuDevice = eng_d1
+            .as_ref()
+            .and_then(|e| e.gpu.as_ref().and_then(|g| g.as_stream_device()))
+            .unwrap_or(dev);
+
+        let mut tp_ref_tokens: Vec<Vec<u32>> = vec![Vec::new(); 3];
+        {
+            let mut tp_ref = DualStreamPlan::Tp2(Box::new(Tp2StreamPlan::try_build(dev, d1_ref, &gguf, &cfg, 3, 128, 768, true, KvQuant::F16, KvQuant::F16, 128, 0, false).unwrap()));
+            for (sid, &len) in lens.iter().enumerate() {
+                let pe = make_emb(sid + 1, len);
+                tp_ref.on_slot_acquired(sid, 0);
+                let _ = tp_ref.forward_trunk_batch(dev, d1_ref, sid, 0, len, &pe, &[], -1, -1, false, LogitMode::None, true, true, true).unwrap();
+                let mut pos = len;
+                let mut cur = cur_init[sid];
+                let mut ref_hist = Vec::new();
+                for _ in 0..14 {
+                    let ce = tok_emb(cur);
+                    let out = tp_ref.forward_trunk_batch(dev, d1_ref, sid, pos, 1, &ce, &[], -1, -1, false, LogitMode::Argmax, true, false, true).unwrap();
+                    let next = out.argmax_ids[0];
+                    ref_hist.push(next);
+                    cur = next;
+                    pos += 1;
+                }
+                tp_ref_tokens[sid] = ref_hist;
+            }
+            tp_ref.free_all(dev, d1_ref);
+        }
+        {
+            let mut tp_bat = DualStreamPlan::Tp2(Box::new(Tp2StreamPlan::try_build(dev, d1_ref, &gguf, &cfg, 3, 128, 768, true, KvQuant::F16, KvQuant::F16, 0, 0, false).unwrap()));
+            let tp_snaps = tp_bat.num_dev_snaps();
+            eprintln!("v029 test: TP2 n_snaps={}", tp_snaps);
+            assert!(tp_snaps >= 2 || cfg.n_layers == 0, "expected >=2 TP2 dev snaps, got {}", tp_snaps);
+            let mut pos = lens;
+            let mut cur = cur_init;
+            let mut emitted: Vec<Vec<u32>> = vec![Vec::new(); 3];
+            let mut pending: Vec<Vec<(u32, usize, usize)>> = vec![Vec::new(); 3];
+            for (sid, &len) in lens.iter().enumerate() {
+                let pe = make_emb(sid + 1, len);
+                tp_bat.on_slot_acquired(sid, 0);
+                let _ = tp_bat.forward_trunk_batch(dev, d1_ref, sid, 0, len, &pe, &[], -1, -1, false, LogitMode::None, true, true, true).unwrap();
+            }
+            for step in 0..10 {
+                let cur_embs: Vec<Vec<f32>> = (0..3).map(|i| tok_emb(cur[i])).collect();
+                let mut ref_embs_v: Vec<Vec<f32>> = vec![Vec::new(); 3];
+                let mut ref_hi_v: Vec<Vec<usize>> = vec![Vec::new(); 3];
+                let mut ref_p0_v = [0usize; 3];
+                for i in 0..3 {
+                    ref_p0_v[i] = pending[i].first().map(|x| x.2).unwrap_or(0);
+                    for &(rt, rh, _) in &pending[i] {
+                        ref_embs_v[i].extend_from_slice(&tok_emb(rt));
+                        ref_hi_v[i].push(rh);
+                    }
+                    pending[i].clear();
+                }
+                let snap_indices = [
+                    if tp_snaps > 0 { 0i32 } else { -1 },
+                    if tp_snaps > 1 { 1i32 } else { -1 },
+                    if tp_snaps > 2 { 2i32 } else { -1 },
+                ];
+                let draft_reqs: Vec<MtpSlotDraftIn<'_>> = (0..3)
+                    .map(|i| MtpSlotDraftIn {
+                        slot_id: i,
+                        refresh_embs: &ref_embs_v[i],
+                        refresh_h_idx: &ref_hi_v[i],
+                        refresh_pos0: ref_p0_v[i],
+                        cur_emb: &cur_embs[i],
+                        cur_pos: pos[i] - 1,
+                        n_draft: if snap_indices[i] >= 0 { 1 } else { 0 },
+                        want_draft: snap_indices[i] >= 0,
+                        refresh_cur_kv_only: snap_indices[i] < 0,
+                    })
+                    .collect();
+                let mut drafts = tp_bat.mtp_refresh_and_draft_multi_slot(dev, d1_ref, &draft_reqs).unwrap();
+                if step == 3 && !drafts[2].0.is_empty() {
+                    drafts[2].0[0] = (drafts[2].0[0] + 1) % (v as u32);
+                }
+                let b_counts: Vec<usize> = (0..3).map(|i| 1 + drafts[i].0.len()).collect();
+                let mut emb_all = Vec::new();
+                for i in 0..3 {
+                    emb_all.extend_from_slice(&cur_embs[i]);
+                    for &dt in &drafts[i].0 {
+                        emb_all.extend_from_slice(&tok_emb(dt));
+                    }
+                }
+                let tout = tp_bat.forward_multi_slot_spec_batch(dev, d1_ref, &[0, 1, 2], &pos, &b_counts, &snap_indices, &emb_all, &[], LogitMode::Argmax).unwrap();
+                let mut ro = 0usize;
+                for i in 0..3 {
+                    let bc = b_counts[i];
+                    let am = &tout.argmax_ids[ro..ro + bc];
+                    ro += bc;
+                    let mut di = 0usize;
+                    let mut step_toks = Vec::new();
+                    while di < drafts[i].0.len() {
+                        if am[di] == drafts[i].0[di] {
+                            step_toks.push(drafts[i].0[di]);
+                            pending[i].push((drafts[i].0[di], di, pos[i] + di));
+                            di += 1;
+                        } else {
+                            step_toks.push(am[di]);
+                            if bc > di + 1 {
+                                tp_bat.restore_gpu_snap(dev, d1_ref, i, (snap_indices[i] as usize) + di);
+                                tp_bat.set_last_h_from_batch(dev, d1_ref, i, di);
+                            }
+                            break;
+                        }
+                    }
+                    if di == drafts[i].0.len() {
+                        step_toks.push(am[di]);
+                    }
+                    emitted[i].extend_from_slice(&step_toks);
+                    cur[i] = *step_toks.last().unwrap();
+                    pos[i] += step_toks.len();
+                }
+                dev.raw_stream_sync().unwrap();
+                d1_ref.raw_stream_sync().unwrap();
+            }
+            for i in 0..3 {
+                while emitted[i].len() < 14 {
+                    let ce = tok_emb(cur[i]);
+                    let out = tp_bat.forward_trunk_batch(dev, d1_ref, i, pos[i], 1, &ce, &[], -1, -1, false, LogitMode::Argmax, true, false, true).unwrap();
+                    let next = out.argmax_ids[0];
+                    emitted[i].push(next);
+                    cur[i] = next;
+                    pos[i] += 1;
+                }
+                assert_eq!(&emitted[i][..14], &tp_ref_tokens[i][..14], "TP2 v0.29 spec parity mismatch slot {}", i);
+            }
+            tp_bat.free_all(dev, d1_ref);
+        }
         let _ = std::fs::remove_file(&path);
     }
 }
