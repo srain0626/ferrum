@@ -14342,6 +14342,17 @@ impl GpuStreamPlan {
         rc == 0
     }
 
+    pub fn read_mtp_res_hc(&self, rocm: &dyn StreamGpuDevice, out: &mut [f32]) -> bool {
+        if self.sc.mtp_res_hc.is_null() || out.len() != self.hc_dim || self.hc_dim == 0 {
+            return false;
+        }
+        let _g = self.mu.lock().unwrap();
+        rocm.set_device_active();
+        let rc = unsafe { rocm.raw_d2h_async(out.as_mut_ptr() as *mut _, self.sc.mtp_res_hc, self.hc_dim * 4) };
+        let _ = rocm.raw_stream_sync();
+        rc == 0
+    }
+
     pub fn read_slot_final_x(&self, rocm: &dyn StreamGpuDevice, sid: usize, out: &mut [f32]) -> bool {
         let Some(sl) = self.slot_arc(sid) else { return false };
         let d = self.local_cfg.n_embd;
@@ -21546,6 +21557,18 @@ impl DualStreamPlan {
         }
     }
 
+    pub fn read_mtp_res_hc(
+        &self,
+        dev0: &dyn StreamGpuDevice,
+        dev1: &dyn StreamGpuDevice,
+        out: &mut [f32],
+    ) -> bool {
+        match self {
+            Self::Tp2(t) => t.read_mtp_res_hc(dev0, out),
+            Self::Pp2(p) => p.stage1.read_mtp_res_hc(dev1, out),
+        }
+    }
+
     pub fn read_slot_final_x(
         &self,
         dev0: &dyn StreamGpuDevice,
@@ -25774,6 +25797,11 @@ impl Tp2StreamPlan {
         self.ranks[0].read_slot_h_trunk(dev0, sid, out)
     }
 
+    pub fn read_mtp_res_hc(&self, dev0: &dyn StreamGpuDevice, out: &mut [f32]) -> bool {
+        let _g = self.mu.lock().unwrap();
+        self.ranks[0].read_mtp_res_hc(dev0, out)
+    }
+
     pub fn read_slot_final_x(&self, dev0: &dyn StreamGpuDevice, sid: usize, out: &mut [f32]) -> bool {
         let _g = self.mu.lock().unwrap();
         self.ranks[0].read_slot_final_x(dev0, sid, out)
@@ -28086,6 +28114,11 @@ impl PpNStreamPlan {
     pub fn read_slot_h_trunk(&self, devs: &[&dyn StreamGpuDevice], sid: usize, out: &mut [f32]) -> bool {
         let last = self.stages.len() - 1;
         self.stages[last].read_slot_h_trunk(devs[last], sid, out)
+    }
+
+    pub fn read_mtp_res_hc(&self, devs: &[&dyn StreamGpuDevice], out: &mut [f32]) -> bool {
+        let last = self.stages.len() - 1;
+        self.stages[last].read_mtp_res_hc(devs[last], out)
     }
 
     pub fn read_slot_final_x(&self, devs: &[&dyn StreamGpuDevice], sid: usize, out: &mut [f32]) -> bool {

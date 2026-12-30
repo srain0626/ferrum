@@ -16,7 +16,7 @@ use crate::backend_cpu::{rms_norm, sigmoid, silu};
 use crate::chat::json;
 use crate::flywheel;
 use crate::gguf::GgufBuilder;
-use crate::hybrid::{BackendChoice, HybridEngine};
+use crate::hybrid::{parse_tensor_split, parse_tensor_split_weights, BackendChoice, DeviceSpec, HybridEngine, MultiGpuMode};
 use crate::model::{LoadOptions, Model};
 use crate::quant::dequantize_row;
 
@@ -33,6 +33,10 @@ pub struct DistillConfig {
     pub cpu_only: bool,
     pub force_write: bool,
     pub n_threads: usize,
+    pub devices: Option<String>,
+    pub multi_gpu: MultiGpuMode,
+    pub tensor_split: Option<String>,
+    pub vram_reserve_mb: u64,
 }
 
 impl Default for DistillConfig {
@@ -49,6 +53,10 @@ impl Default for DistillConfig {
             cpu_only: false,
             force_write: false,
             n_threads: 4,
+            devices: None,
+            multi_gpu: MultiGpuMode::Off,
+            tensor_split: None,
+            vram_reserve_mb: 256,
         }
     }
 }
@@ -93,8 +101,18 @@ impl DistillReport {
 }
 
 struct DistillSample {
-    res_hc: Vec<f32>,
+    x_unit: Vec<f32>, // precomputed grouped unit RMSNorm of res_hc
     w_diff: Vec<f32>, // scaled (w_pos - w_neg) * logit_scale
+}
+
+fn compute_x_unit(res_hc: &[f32], d: usize, hc: usize, eps: f32) -> Vec<f32> {
+    let mut x_unit = vec![0.0f32; d * hc];
+    let ones_d = vec![1.0f32; d];
+    for st in 0..hc {
+        let src = &res_hc[st * d..(st + 1) * d];
+        rms_norm(src, &ones_d, eps, &mut x_unit[st * d..(st + 1) * d]);
+    }
+    x_unit
 }
 
 struct HeadWeights {
@@ -171,97 +189,231 @@ fn softplus_f64(x: f64) -> f64 {
     }
 }
 
-fn forward_sample_diff(hw: &HeadWeights, s: &DistillSample) -> (f32, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+struct ForwardScratch {
+    xn: Vec<f32>,
+    pre_act: Vec<f32>,
+    lo_act: Vec<f32>,
+    gate: Vec<f32>,
+    final_x: Vec<f32>,
+    d_fx: Vec<f32>,
+    d_xn: Vec<f32>,
+    d_gate_pre: Vec<f32>,
+    d_lo: Vec<f32>,
+}
+
+impl ForwardScratch {
+    fn new(hw: &HeadWeights) -> Self {
+        let n = hw.d * hw.hc;
+        let has_hc_proj = hw.down_name.is_some() && hw.up_name.is_some() && hw.lr_rows > 0;
+        let lr = if has_hc_proj { hw.lr_rows } else { 0 };
+        Self {
+            xn: vec![0.0f32; n],
+            pre_act: vec![0.0f32; lr],
+            lo_act: vec![0.0f32; lr],
+            gate: vec![0.0f32; if has_hc_proj { n } else { 0 }],
+            final_x: vec![0.0f32; hw.d],
+            d_fx: vec![0.0f32; hw.d],
+            d_xn: vec![0.0f32; n],
+            d_gate_pre: vec![0.0f32; if has_hc_proj { n } else { 0 }],
+            d_lo: vec![0.0f32; lr],
+        }
+    }
+}
+
+fn forward_sample_diff_scratch(hw: &HeadWeights, s: &DistillSample, sc: &mut ForwardScratch) -> f32 {
     let d = hw.d;
     let hc = hw.hc;
     let n = d * hc;
     let inv_hc = 1.0f32 / (hc as f32);
 
-    // 1. Grouped RMSNorm per HC stream.
-    let mut x_unit = vec![0.0f32; n];
-    let mut xn = vec![0.0f32; n];
-    let ones_d = vec![1.0f32; d];
-    for st in 0..hc {
-        let src = &s.res_hc[st * d..(st + 1) * d];
-        rms_norm(src, &ones_d, hw.eps, &mut x_unit[st * d..(st + 1) * d]);
-    }
     if hw.norm.len() == n {
         for i in 0..n {
-            xn[i] = x_unit[i] * hw.norm[i];
+            sc.xn[i] = s.x_unit[i] * hw.norm[i];
         }
     } else if hw.norm.len() == d {
         for st in 0..hc {
+            let off = st * d;
             for i in 0..d {
-                xn[st * d + i] = x_unit[st * d + i] * hw.norm[i];
+                sc.xn[off + i] = s.x_unit[off + i] * hw.norm[i];
             }
         }
     } else {
-        xn.copy_from_slice(&x_unit);
+        sc.xn.copy_from_slice(&s.x_unit);
     }
 
-    let mut pre_act = Vec::new();
-    let mut lo_act = Vec::new();
-    let mut gate = Vec::new();
-    let mut final_x = vec![0.0f32; d];
+    sc.final_x.fill(0.0);
     if hw.down_name.is_some() && hw.up_name.is_some() && hw.lr_rows > 0 {
         let lr = hw.lr_rows;
-        pre_act.resize(lr, 0.0f32);
-        lo_act.resize(lr, 0.0f32);
         for k in 0..lr {
             let row = &hw.down[k * n..(k + 1) * n];
             let mut acc = 0.0f32;
             for j in 0..n {
-                acc += row[j] * xn[j];
+                acc += row[j] * sc.xn[j];
             }
             let pv = acc * inv_hc;
-            pre_act[k] = pv;
-            lo_act[k] = silu(pv);
+            sc.pre_act[k] = pv;
+            sc.lo_act[k] = silu(pv);
         }
-        gate.resize(n, 0.0f32);
         for j in 0..n {
             let row = &hw.up[j * lr..(j + 1) * lr];
             let mut acc = 0.0f32;
             for k in 0..lr {
-                acc += row[k] * lo_act[k];
+                acc += row[k] * sc.lo_act[k];
             }
-            gate[j] = sigmoid(acc);
+            sc.gate[j] = sigmoid(acc);
         }
         for st in 0..hc {
+            let off = st * d;
             for i in 0..d {
-                let idx = st * d + i;
-                final_x[i] += xn[idx] * gate[idx] * inv_hc;
+                let idx = off + i;
+                sc.final_x[i] += sc.xn[idx] * sc.gate[idx] * inv_hc;
             }
         }
     } else {
         for st in 0..hc {
+            let off = st * d;
             for i in 0..d {
-                final_x[i] += xn[st * d + i] * inv_hc;
+                sc.final_x[i] += sc.xn[off + i] * inv_hc;
             }
         }
     }
     let mut diff = 0.0f32;
     for i in 0..d {
-        diff += final_x[i] * s.w_diff[i];
+        diff += sc.final_x[i] * s.w_diff[i];
     }
-    (diff, x_unit, xn, pre_act, lo_act, gate)
+    diff
 }
 
-fn eval_split(hw: &HeadWeights, samples: &[DistillSample], margin: f32) -> (f64, f64) {
-    if samples.is_empty() {
-        return (0.0, 0.0);
-    }
+#[cfg(test)]
+fn forward_sample_diff(hw: &HeadWeights, s: &DistillSample) -> f32 {
+    let mut sc = ForwardScratch::new(hw);
+    forward_sample_diff_scratch(hw, s, &mut sc)
+}
+
+fn eval_chunk(hw: &HeadWeights, samples: &[DistillSample], margin: f32) -> (f64, usize) {
+    let mut sc = ForwardScratch::new(hw);
     let mut loss_sum = 0.0f64;
     let mut wins = 0usize;
     for s in samples {
-        let (diff, _, _, _, _, _) = forward_sample_diff(hw, s);
+        let diff = forward_sample_diff_scratch(hw, s, &mut sc);
         let delta = (margin - diff) as f64;
         loss_sum += softplus_f64(delta);
         if diff > 0.0 {
             wins += 1;
         }
     }
+    (loss_sum, wins)
+}
+
+fn eval_split(hw: &HeadWeights, samples: &[DistillSample], margin: f32, n_threads: usize) -> (f64, f64) {
+    if samples.is_empty() {
+        return (0.0, 0.0);
+    }
+    let (loss_sum, wins) = if n_threads > 1 && samples.len() >= 32 {
+        let nt = n_threads.min(samples.len());
+        let chunk_sz = (samples.len() + nt - 1) / nt;
+        let parts: Vec<(f64, usize)> = std::thread::scope(|scope| {
+            let hs: Vec<_> = samples
+                .chunks(chunk_sz)
+                .map(|ch| scope.spawn(move || eval_chunk(hw, ch, margin)))
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut ls = 0.0f64;
+        let mut ws = 0usize;
+        for (l, w) in parts {
+            ls += l;
+            ws += w;
+        }
+        (ls, ws)
+    } else {
+        eval_chunk(hw, samples, margin)
+    };
     let denom = samples.len() as f64;
     (loss_sum / denom, wins as f64 / denom)
+}
+
+fn sample_grad_chunk(
+    hw: &HeadWeights,
+    chunk: &[DistillSample],
+    margin: f32,
+    inv_bs: f32,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let d = hw.d;
+    let hc = hw.hc;
+    let n = d * hc;
+    let inv_hc = 1.0f32 / (hc as f32);
+    let has_hc_proj = hw.down_name.is_some() && hw.up_name.is_some() && hw.lr_rows > 0;
+    let lr = hw.lr_rows;
+    let mut g_norm = vec![0.0f32; hw.norm.len()];
+    let mut g_down = vec![0.0f32; hw.down.len()];
+    let mut g_up = vec![0.0f32; hw.up.len()];
+    let mut sc = ForwardScratch::new(hw);
+
+    for s in chunk {
+        let diff = forward_sample_diff_scratch(hw, s, &mut sc);
+        let delta = margin - diff;
+        let coeff = -sigmoid(delta) * inv_bs;
+        for i in 0..d {
+            sc.d_fx[i] = coeff * s.w_diff[i];
+        }
+        sc.d_xn.fill(0.0);
+        if has_hc_proj {
+            for st in 0..hc {
+                let off = st * d;
+                for i in 0..d {
+                    let idx = off + i;
+                    let df = sc.d_fx[i] * inv_hc;
+                    let g = sc.gate[idx];
+                    sc.d_xn[idx] += df * g;
+                    let dg = df * sc.xn[idx];
+                    sc.d_gate_pre[idx] = dg * g * (1.0 - g);
+                }
+            }
+            sc.d_lo.fill(0.0);
+            for j in 0..n {
+                let dgp = sc.d_gate_pre[j];
+                let u_row = &hw.up[j * lr..(j + 1) * lr];
+                let gu_row = &mut g_up[j * lr..(j + 1) * lr];
+                for k in 0..lr {
+                    gu_row[k] += dgp * sc.lo_act[k];
+                    sc.d_lo[k] += dgp * u_row[k];
+                }
+            }
+            for k in 0..lr {
+                let pv = sc.pre_act[k];
+                let sg = sigmoid(pv);
+                let d_silu = sg * (1.0 + pv * (1.0 - sg));
+                let d_pre = sc.d_lo[k] * d_silu * inv_hc;
+                let w_row = &hw.down[k * n..(k + 1) * n];
+                let gd_row = &mut g_down[k * n..(k + 1) * n];
+                for j in 0..n {
+                    gd_row[j] += d_pre * sc.xn[j];
+                    sc.d_xn[j] += d_pre * w_row[j];
+                }
+            }
+        } else {
+            for st in 0..hc {
+                let off = st * d;
+                for i in 0..d {
+                    sc.d_xn[off + i] = sc.d_fx[i] * inv_hc;
+                }
+            }
+        }
+        if hw.norm.len() == n {
+            for i in 0..n {
+                g_norm[i] += sc.d_xn[i] * s.x_unit[i];
+            }
+        } else if hw.norm.len() == d {
+            for st in 0..hc {
+                let off = st * d;
+                for i in 0..d {
+                    g_norm[i] += sc.d_xn[off + i] * s.x_unit[off + i];
+                }
+            }
+        }
+    }
+    (g_norm, g_down, g_up)
 }
 
 fn l2_anchor_grad(w: &[f32], w0: &[f32], g: &mut [f32], l2: f32) {
@@ -303,12 +455,36 @@ pub fn run_distill(cfg: &DistillConfig) -> Result<DistillReport, String> {
         ));
     }
 
-    let backend = if cfg.cpu_only { BackendChoice::Cpu } else { BackendChoice::Auto };
-    let engine = HybridEngine::init(backend, None, cfg.n_threads.max(1), None);
+    let mut engine = if cfg.cpu_only {
+        HybridEngine::init(BackendChoice::Cpu, None, cfg.n_threads.max(1), None)
+    } else {
+        let dev_spec = cfg
+            .devices
+            .as_deref()
+            .and_then(DeviceSpec::parse)
+            .unwrap_or(DeviceSpec::Auto);
+        let ts_opt = cfg.tensor_split.as_deref().and_then(parse_tensor_split);
+        let ts_weights = cfg.tensor_split.as_deref().and_then(parse_tensor_split_weights);
+        let mut eng = HybridEngine::init_multi(
+            BackendChoice::Auto,
+            dev_spec,
+            cfg.multi_gpu,
+            ts_opt,
+            cfg.n_threads.max(1),
+            None,
+        );
+        if let Some(ws) = ts_weights {
+            eng.stage_splits = ws;
+            eng.explicit_tensor_split = true;
+        }
+        eng
+    };
     let mut opts = LoadOptions::default();
     let max_ctx_len = usable.iter().map(|r| r.ctx_tail.len() + r.accepted as usize + 8).max().unwrap_or(64);
     opts.n_ctx = max_ctx_len.max(64).next_power_of_two();
     opts.n_slots = 1;
+    opts.vram_reserve_mb = cfg.vram_reserve_mb;
+    let _ = &mut engine;
     let model = Model::load(&cfg.model_path, engine, opts, None)?;
     if model.cfg.n_nextn_layers == 0 {
         return Err("base model has no MTP nextn layers (n_nextn_layers == 0)".to_string());
@@ -387,8 +563,9 @@ pub fn run_distill(cfg: &DistillConfig) -> Result<DistillReport, String> {
         if !model.dequant_output_row(pos_tok, &mut w_pos) || !model.dequant_output_row(neg_tok, &mut w_neg) {
             continue;
         }
+        let x_unit = compute_x_unit(&res_hc, d, hc, hw.eps);
         let w_diff: Vec<f32> = w_pos.iter().zip(w_neg.iter()).map(|(&p, &g)| (p - g) * lscale).collect();
-        samples.push(DistillSample { res_hc, w_diff });
+        samples.push(DistillSample { x_unit, w_diff });
     }
 
     if samples.is_empty() {
@@ -403,14 +580,14 @@ pub fn run_distill(cfg: &DistillConfig) -> Result<DistillReport, String> {
     let train_count = samples.len() - val_count;
     let (train_set, val_set) = samples.split_at(train_count);
     let eval_val = if val_set.is_empty() { train_set } else { val_set };
+    let nt = cfg.n_threads.max(1);
 
-    let (train_loss_before, _) = eval_split(&hw, train_set, cfg.margin);
-    let (val_loss_before, val_win_before) = eval_split(&hw, eval_val, cfg.margin);
+    let (train_loss_before, _) = eval_split(&hw, train_set, cfg.margin, nt);
+    let (val_loss_before, val_win_before) = eval_split(&hw, eval_val, cfg.margin, nt);
 
     let mut adam_norm = AdamBuf::new(hw.norm.len());
     let mut adam_down = AdamBuf::new(hw.down.len());
     let mut adam_up = AdamBuf::new(hw.up.len());
-    let inv_hc = 1.0f32 / (hc as f32);
     let inv_bs = 1.0f32 / (train_set.len().max(1) as f32);
     let total_steps = cfg.steps.max(1);
     let mut best_val_loss = val_loss_before;
@@ -418,78 +595,36 @@ pub fn run_distill(cfg: &DistillConfig) -> Result<DistillReport, String> {
     let mut best_norm = hw.norm.clone();
     let mut best_down = hw.down.clone();
     let mut best_up = hw.up.clone();
+    let has_hc_proj = hw.down_name.is_some() && hw.up_name.is_some() && hw.lr_rows > 0;
 
     for step in 1..=total_steps {
         let progress = (step - 1) as f32 / total_steps as f32;
         let cosine = 0.5 * (1.0 + (std::f32::consts::PI * progress).cos());
         let step_lr = cfg.lr * (0.1 + 0.9 * cosine);
-        let mut g_norm = vec![0.0f32; hw.norm.len()];
-        let mut g_down = vec![0.0f32; hw.down.len()];
-        let mut g_up = vec![0.0f32; hw.up.len()];
-        let has_hc_proj = hw.down_name.is_some() && hw.up_name.is_some() && hw.lr_rows > 0;
-        let lr = hw.lr_rows;
-
-        for s in train_set {
-            let (diff, x_unit, xn, pre_act, lo_act, gate) = forward_sample_diff(&hw, s);
-            let delta = cfg.margin - diff;
-            let coeff = -sigmoid(delta) * inv_bs;
-            let mut d_fx = vec![0.0f32; d];
-            for i in 0..d {
-                d_fx[i] = coeff * s.w_diff[i];
+        let (mut g_norm, mut g_down, mut g_up) = if nt > 1 && train_set.len() >= 16 {
+            let eff_nt = nt.min(train_set.len());
+            let chunk_sz = (train_set.len() + eff_nt - 1) / eff_nt;
+            let hw_ref = &hw;
+            let margin = cfg.margin;
+            let parts: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = std::thread::scope(|scope| {
+                let hs: Vec<_> = train_set
+                    .chunks(chunk_sz)
+                    .map(|ch| scope.spawn(move || sample_grad_chunk(hw_ref, ch, margin, inv_bs)))
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let mut gn = vec![0.0f32; hw.norm.len()];
+            let mut gd = vec![0.0f32; hw.down.len()];
+            let mut gu = vec![0.0f32; hw.up.len()];
+            for (pn, pd, pu) in parts {
+                for (a, b) in gn.iter_mut().zip(pn.iter()) { *a += *b; }
+                for (a, b) in gd.iter_mut().zip(pd.iter()) { *a += *b; }
+                for (a, b) in gu.iter_mut().zip(pu.iter()) { *a += *b; }
             }
-            let mut d_xn = vec![0.0f32; n];
-            if has_hc_proj {
-                let mut d_gate_pre = vec![0.0f32; n];
-                for st in 0..hc {
-                    for i in 0..d {
-                        let idx = st * d + i;
-                        let df = d_fx[i] * inv_hc;
-                        d_xn[idx] += df * gate[idx];
-                        let dg = df * xn[idx];
-                        d_gate_pre[idx] = dg * gate[idx] * (1.0 - gate[idx]);
-                    }
-                }
-                let mut d_lo = vec![0.0f32; lr];
-                for j in 0..n {
-                    let dgp = d_gate_pre[j];
-                    let u_row = &hw.up[j * lr..(j + 1) * lr];
-                    let gu_row = &mut g_up[j * lr..(j + 1) * lr];
-                    for k in 0..lr {
-                        gu_row[k] += dgp * lo_act[k];
-                        d_lo[k] += dgp * u_row[k];
-                    }
-                }
-                for k in 0..lr {
-                    let pv = pre_act[k];
-                    let sg = sigmoid(pv);
-                    let d_silu = sg * (1.0 + pv * (1.0 - sg));
-                    let d_pre = d_lo[k] * d_silu * inv_hc;
-                    let w_row = &hw.down[k * n..(k + 1) * n];
-                    let gd_row = &mut g_down[k * n..(k + 1) * n];
-                    for j in 0..n {
-                        gd_row[j] += d_pre * xn[j];
-                        d_xn[j] += d_pre * w_row[j];
-                    }
-                }
-            } else {
-                for st in 0..hc {
-                    for i in 0..d {
-                        d_xn[st * d + i] = d_fx[i] * inv_hc;
-                    }
-                }
-            }
-            if hw.norm.len() == n {
-                for i in 0..n {
-                    g_norm[i] += d_xn[i] * x_unit[i];
-                }
-            } else if hw.norm.len() == d {
-                for st in 0..hc {
-                    for i in 0..d {
-                        g_norm[i] += d_xn[st * d + i] * x_unit[st * d + i];
-                    }
-                }
-            }
-        }
+            (gn, gd, gu)
+        } else {
+            sample_grad_chunk(&hw, train_set, cfg.margin, inv_bs)
+        };
         l2_anchor_grad(&hw.norm, &hw.norm0, &mut g_norm, cfg.l2_anchor);
         adam_norm.step(&mut hw.norm, &g_norm, step_lr, step);
         if has_hc_proj {
@@ -506,7 +641,7 @@ pub fn run_distill(cfg: &DistillConfig) -> Result<DistillReport, String> {
             adam_up.step(&mut hw.up, &g_up, step_lr, step);
         }
         // Snapshot best held-out validation checkpoint so extra steps never degrade generalization.
-        let (vl, vw) = eval_split(&hw, eval_val, cfg.margin);
+        let (vl, vw) = eval_split(&hw, eval_val, cfg.margin, nt);
         if (vl < best_val_loss - 1e-7 && vw >= val_win_before)
             || ((vl - best_val_loss).abs() <= 1e-7 && vw > best_val_win)
         {
@@ -521,8 +656,8 @@ pub fn run_distill(cfg: &DistillConfig) -> Result<DistillReport, String> {
     hw.down = best_down;
     hw.up = best_up;
 
-    let (train_loss_after, _) = eval_split(&hw, train_set, cfg.margin);
-    let (val_loss_after, val_win_after) = eval_split(&hw, eval_val, cfg.margin);
+    let (train_loss_after, _) = eval_split(&hw, train_set, cfg.margin, nt);
+    let (val_loss_after, val_win_after) = eval_split(&hw, eval_val, cfg.margin, nt);
     let promoted = val_loss_after < val_loss_before && val_win_after >= val_win_before;
 
     let mut wrote_patch = false;
@@ -597,12 +732,17 @@ pub fn run_cli(args: &[String]) -> i32 {
             "--margin" => cfg.margin = next(&mut i).parse().unwrap_or(cfg.margin),
             "--max-records" => cfg.max_records = next(&mut i).parse().unwrap_or(cfg.max_records),
             "-t" | "--threads" => cfg.n_threads = next(&mut i).parse().unwrap_or(cfg.n_threads).max(1),
+            "--devices" => cfg.devices = Some(next(&mut i)),
+            "--multi-gpu" => cfg.multi_gpu = MultiGpuMode::parse(&next(&mut i)),
+            "--tensor-split" => cfg.tensor_split = Some(next(&mut i)),
+            "--vram-reserve-mb" => cfg.vram_reserve_mb = next(&mut i).parse().unwrap_or(cfg.vram_reserve_mb),
             "--cpu" | "--cpu-only" => cfg.cpu_only = true,
             "--force" | "--force-write" => cfg.force_write = true,
             "-h" | "--help" => {
                 println!(
                     "Usage: ferrum mtp-distill -m <base.gguf> --flywheel-dir <dir> -o <patch.gguf> \
-                     [--steps N] [--lr F] [--max-records M] [--l2-anchor F] [--margin F] [--cpu|--cpu-only] [--force]"
+                     [--steps N] [--lr F] [--max-records M] [--l2-anchor F] [--margin F] \
+                     [--devices CSV] [--multi-gpu auto|tp|pp|off] [--tensor-split A,B] [--vram-reserve-mb N] [--cpu|--cpu-only] [--force]"
                 );
                 return 0;
             }
@@ -756,12 +896,13 @@ mod tests {
         assert!(base_m.dequant_output_row(neg_tok, &mut neg_row));
         let mut best_cand = (neg_tok + 1) % 16;
         let mut best_diff = f32::NEG_INFINITY;
+        let x_unit_base = compute_x_unit(&res_hc_base, 64, 2, base_m.cfg.rms_eps);
         for cand in 0..16u32 {
             if cand == neg_tok { continue; }
             let mut c_row = vec![0.0f32; 64];
             assert!(base_m.dequant_output_row(cand, &mut c_row));
             let w_diff: Vec<f32> = c_row.iter().zip(neg_row.iter()).map(|(&p, &g)| (p - g) * base_m.cfg.logit_scale).collect();
-            let (diff, _, _, _, _, _) = forward_sample_diff(&hw_probe, &DistillSample { res_hc: res_hc_base.clone(), w_diff });
+            let diff = forward_sample_diff(&hw_probe, &DistillSample { x_unit: x_unit_base.clone(), w_diff });
             if diff > best_diff {
                 best_diff = diff;
                 best_cand = cand;
@@ -794,6 +935,7 @@ mod tests {
             cpu_only: true,
             force_write: false,
             n_threads: 2,
+            ..Default::default()
         }).unwrap();
         assert!(rep.samples_used == 8, "samples={}", rep.samples_used);
         assert!(rep.val_loss_after < rep.val_loss_before, "val loss did not drop: {:?}", rep);

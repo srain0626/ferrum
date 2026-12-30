@@ -3549,7 +3549,7 @@ pub fn run_daemon(cfg: &OtaConfig, cli_args: &[String]) -> i32 {
         std::thread::sleep(Duration::from_millis(500));
 
         if gw.pause_now.swap(false, Ordering::SeqCst) {
-            paused_until = Some(Instant::now() + Duration::from_secs(600));
+            paused_until = Some(Instant::now() + Duration::from_secs(900));
             if !gw.paused.load(Ordering::Relaxed) {
                 gw.set_mode(GwMode::Hold);
                 gw.set_phase("draining for pause");
@@ -3570,7 +3570,7 @@ pub fn run_daemon(cfg: &OtaConfig, cli_args: &[String]) -> i32 {
         if want_resume && gw.paused.swap(false, Ordering::SeqCst) {
             paused_until = None;
             if lease_expired {
-                olog("maintenance pause lease expired (600s); resuming backend");
+                olog("maintenance pause lease expired (900s); resuming backend");
             } else {
                 olog("maintenance resume requested; starting backend");
             }
@@ -4160,6 +4160,20 @@ fn cli_distill_mtp(
         n_threads: threads.max(1),
         ..Default::default()
     };
+    if gpu_mode {
+        dcfg.devices = extract_backend_arg_value(&cfg.backend_args, &["--devices"]);
+        if let Some(mg) = extract_backend_arg_value(&cfg.backend_args, &["--multi-gpu"]) {
+            dcfg.multi_gpu = crate::hybrid::MultiGpuMode::parse(&mg);
+        } else if dcfg.devices.as_deref().is_some_and(|s| s.contains(',')) {
+            dcfg.multi_gpu = crate::hybrid::MultiGpuMode::Auto;
+        }
+        dcfg.tensor_split = extract_backend_arg_value(&cfg.backend_args, &["--tensor-split"]);
+        if let Some(rm) = extract_backend_arg_value(&cfg.backend_args, &["--vram-reserve-mb"])
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            dcfg.vram_reserve_mb = rm;
+        }
+    }
     if let Some(lr) = lr_override {
         dcfg.lr = lr;
     }

@@ -4623,19 +4623,70 @@ impl Model {
         let d = c.n_embd;
         let hc_dim = d * hc;
         if self.has_gpu_stream() {
-            let mut h_buf = vec![0.0f32; hc_dim];
-            let ok = if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
-                ppn.read_slot_h_trunk(&devs, slot.id, &mut h_buf)
-            } else if let (Some(dual), Some((d0, d1))) = (&self.dual_stream, self.stream_gpu_pair()) {
-                dual.read_slot_h_trunk(d0, d1, slot.id, &mut h_buf)
-            } else if let (Some(plan), Some(dev)) = (&self.gpu_stream, self.stream_gpu()) {
-                plan.read_slot_h_trunk(dev, slot.id, &mut h_buf)
+            let ppn_ctx = self.ppn_stream.as_ref().zip(self.stream_gpu_list());
+            let dual_ctx = if ppn_ctx.is_none() {
+                self.dual_stream.as_ref().zip(self.stream_gpu_pair())
+            } else {
+                None
+            };
+            let single_ctx = if ppn_ctx.is_none() && dual_ctx.is_none() {
+                self.gpu_stream.as_ref().zip(self.stream_gpu())
+            } else {
+                None
+            };
+            let pos = ctx_tokens.len();
+            let mut r_embs = Vec::new();
+            let mut r_h_idx = Vec::new();
+            let r_pos0 = slot.pending_mtp_refresh.first().map(|x| x.2).unwrap_or(0);
+            for &(rtok, rh_idx, _rpos) in &slot.pending_mtp_refresh {
+                let mut re = vec![0.0f32; d];
+                self.embed_row(rtok, &mut re);
+                r_embs.extend_from_slice(&re);
+                r_h_idx.push(rh_idx);
+            }
+            slot.pending_mtp_refresh.clear();
+            let mut cur_emb = vec![0.0f32; d];
+            self.embed_row(cur_tok, &mut cur_emb);
+
+            let _dual_guard = if dual_ctx.is_some() || ppn_ctx.is_some() {
+                Some(self.dual_step_mu.lock().unwrap())
+            } else {
+                None
+            };
+            let step_guard = if dual_ctx.is_none() && ppn_ctx.is_none() {
+                single_ctx.map(|(p, _)| p.lock_decode_step())
+            } else {
+                None
+            };
+            let draft_res = if let Some((ppn, devs)) = ppn_ctx.as_ref() {
+                ppn.mtp_refresh_and_draft(devs, slot.id, &r_embs, &r_h_idx, r_pos0, &cur_emb, pos - 1, 1, || {})
+            } else if let Some((dual, (dev0, dev1))) = dual_ctx.as_ref() {
+                dual.mtp_refresh_and_draft(*dev0, *dev1, slot.id, &r_embs, &r_h_idx, r_pos0, &cur_emb, pos - 1, 1, || {})
+            } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx.as_ref()) {
+                sg.mtp_refresh_and_draft(*rocm, &self.cfg, slot.id, &r_embs, &r_h_idx, r_pos0, &cur_emb, pos - 1, 1, || {})
+            } else {
+                Err("gpu_stream unavailable".to_string())
+            };
+            drop(step_guard);
+            let (ds, _, _) = draft_res?;
+            if ds.is_empty() {
+                return Err("GPU MTP draft returned empty output (nextn weights missing)".to_string());
+            }
+            let mut res_hc = vec![0.0f32; hc_dim];
+            let ok = if let Some((ppn, devs)) = ppn_ctx.as_ref() {
+                ppn.read_mtp_res_hc(devs, &mut res_hc)
+            } else if let Some((dual, (dev0, dev1))) = dual_ctx.as_ref() {
+                dual.read_mtp_res_hc(*dev0, *dev1, &mut res_hc)
+            } else if let Some((plan, rocm)) = single_ctx.as_ref() {
+                plan.read_mtp_res_hc(*rocm, &mut res_hc)
             } else {
                 false
             };
+            drop(_dual_guard);
             if ok {
-                slot.last_h_nextn = h_buf;
+                return Ok(res_hc);
             }
+            return Err("failed to read GPU mtp_res_hc".to_string());
         }
         if slot.last_h_nextn.len() != hc_dim {
             return Err("failed to read trunk residual last_h_nextn".to_string());
