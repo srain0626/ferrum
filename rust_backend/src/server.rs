@@ -22,10 +22,119 @@ use crate::lang_guard::{OutputLangPolicy, ResolvedLangConstraint, VocabLangTable
 use crate::model::{Model, SpecType};
 use crate::sampler::{Sampler, SamplingParams, ThinkingGuard};
 
+#[derive(Clone, Debug)]
+pub struct ElasticSlotPolicy {
+    pub auto_enabled: bool,
+    pub min_slots: usize,
+    pub max_slots: usize, // 0 = dynamic VRAM headroom cap (up to MAX_HOT_SLOTS)
+    pub idle_shrink_secs: u64,
+    pub baseline_slots: usize,
+    pub active_leases: usize,
+    pub last_activity_unix: u64,
+    pub total_scale_ups: u64,
+    pub total_scale_downs: u64,
+}
+
+impl ElasticSlotPolicy {
+    pub fn new(initial_slots: usize) -> Self {
+        let env_auto = std::env::var("FERRUM_AUTO_SLOTS")
+            .ok()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+            .unwrap_or(true);
+        let env_max = std::env::var("FERRUM_MAX_SLOTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let env_idle = std::env::var("FERRUM_SLOT_IDLE_SHRINK_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(45);
+        let base = initial_slots.clamp(1, crate::gpu_stream::MAX_HOT_SLOTS);
+        Self {
+            auto_enabled: env_auto,
+            min_slots: base,
+            max_slots: env_max.min(crate::gpu_stream::MAX_HOT_SLOTS),
+            idle_shrink_secs: env_idle.max(1),
+            baseline_slots: base,
+            active_leases: 0,
+            last_activity_unix: unix_now(),
+            total_scale_ups: 0,
+            total_scale_downs: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SlotResizeReq {
+    pub n_slots: Option<usize>,
+    pub delta: Option<isize>,
+    pub ensure_at_least: Option<usize>,
+    pub is_lease: bool,
+    pub release_lease: bool,
+    pub auto: Option<bool>,
+    pub min_slots: Option<usize>,
+    pub max_slots: Option<usize>,
+    pub idle_shrink_secs: Option<u64>,
+    pub wait: bool,
+    pub timeout_ms: u64,
+    pub force: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SlotStatusReport {
+    pub active_slots: usize,
+    pub target_slots: usize,
+    pub busy_slots: usize,
+    pub draining_slots: usize,
+    pub baseline_slots: usize,
+    pub active_leases: usize,
+    pub min_slots: usize,
+    pub max_slots_cap: usize,
+    pub max_hot_slots_est: usize,
+    pub per_slot_vram_bytes: u64,
+    pub free_vram_bytes: u64,
+    pub headroom_floor_bytes: u64,
+    pub auto_enabled: bool,
+    pub idle_shrink_secs: u64,
+    pub total_scale_ups: u64,
+    pub total_scale_downs: u64,
+    pub slots: Vec<json::Val>,
+}
+
+impl SlotStatusReport {
+    pub fn to_json(&self) -> json::Val {
+        let mut m = BTreeMap::new();
+        m.insert("active_slots".to_string(), json::Val::Num(self.active_slots as f64));
+        m.insert("target_slots".to_string(), json::Val::Num(self.target_slots as f64));
+        m.insert("busy_slots".to_string(), json::Val::Num(self.busy_slots as f64));
+        m.insert("draining_slots".to_string(), json::Val::Num(self.draining_slots as f64));
+        m.insert("baseline_slots".to_string(), json::Val::Num(self.baseline_slots as f64));
+        m.insert("active_leases".to_string(), json::Val::Num(self.active_leases as f64));
+        m.insert("min_slots".to_string(), json::Val::Num(self.min_slots as f64));
+        m.insert("max_slots_cap".to_string(), json::Val::Num(self.max_slots_cap as f64));
+        m.insert("max_hot_slots_est".to_string(), json::Val::Num(self.max_hot_slots_est as f64));
+        m.insert("per_slot_vram_bytes".to_string(), json::Val::Num(self.per_slot_vram_bytes as f64));
+        m.insert("per_slot_vram_mb".to_string(), json::Val::Num(((self.per_slot_vram_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0));
+        m.insert("free_vram_bytes".to_string(), json::Val::Num(self.free_vram_bytes as f64));
+        m.insert("free_vram_mb".to_string(), json::Val::Num(((self.free_vram_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0));
+        m.insert("headroom_floor_bytes".to_string(), json::Val::Num(self.headroom_floor_bytes as f64));
+        m.insert("auto_enabled".to_string(), json::Val::Bool(self.auto_enabled));
+        m.insert("idle_shrink_secs".to_string(), json::Val::Num(self.idle_shrink_secs as f64));
+        m.insert("total_scale_ups".to_string(), json::Val::Num(self.total_scale_ups as f64));
+        m.insert("total_scale_downs".to_string(), json::Val::Num(self.total_scale_downs as f64));
+        m.insert("slots".to_string(), json::Val::Arr(self.slots.clone()));
+        json::Val::Obj(m)
+    }
+}
+
 pub struct ServerState {
     pub model: Arc<Model>,
     pub kv_pool: Mutex<KvPool>,
-    pub slot_live: Vec<Arc<SlotLive>>,
+    pub slot_live: RwLock<Vec<Arc<SlotLive>>>,
+    pub slot_resize_mu: Mutex<()>,
+    pub slot_release_wait_mu: Mutex<()>,
+    pub slot_release_cv: std::sync::Condvar,
+    pub elastic_policy: Mutex<ElasticSlotPolicy>,
     pub api_key: Option<String>,
     pub no_agent: bool,
     pub agent_cfg_dir: Option<std::path::PathBuf>,
@@ -65,10 +174,15 @@ impl ServerState {
                 eprintln!("ferrum: invalid output_lang ({}), defaulting to off", e);
                 OutputLangPolicy::default()
             });
+        let init_slots = pool.slots.len().max(1);
         Self {
             model,
             kv_pool: Mutex::new(pool),
-            slot_live,
+            slot_live: RwLock::new(slot_live),
+            slot_resize_mu: Mutex::new(()),
+            slot_release_wait_mu: Mutex::new(()),
+            slot_release_cv: std::sync::Condvar::new(),
+            elastic_policy: Mutex::new(ElasticSlotPolicy::new(init_slots)),
             api_key,
             no_agent,
             agent_cfg_dir,
@@ -83,6 +197,399 @@ impl ServerState {
             prefix_cache_hits: AtomicU64::new(0),
             last_rebalance_unix: AtomicU64::new(0),
         }
+    }
+
+    pub fn active_slot_count(&self) -> usize {
+        self.slot_live.read().unwrap().len()
+    }
+
+    pub fn slot_live_snapshot(&self) -> Vec<Arc<SlotLive>> {
+        self.slot_live.read().unwrap().clone()
+    }
+
+    pub fn slot_live_at(&self, sid: usize) -> Arc<SlotLive> {
+        self.slot_live
+            .read()
+            .unwrap()
+            .get(sid)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(SlotLive::new(self.model.opts.n_ctx)))
+    }
+
+    pub fn configure_elastic_slots(&self, auto_enabled: Option<bool>, max_slots: Option<usize>) {
+        let mut pol = self.elastic_policy.lock().unwrap();
+        if let Some(a) = auto_enabled {
+            pol.auto_enabled = a;
+        }
+        if let Some(ms) = max_slots {
+            pol.max_slots = ms.min(crate::gpu_stream::MAX_HOT_SLOTS);
+        }
+    }
+
+    fn effective_max_slots(&self, pol: &ElasticSlotPolicy, est_max: usize) -> usize {
+        let cap = if pol.max_slots > 0 {
+            pol.max_slots.min(crate::gpu_stream::MAX_HOT_SLOTS)
+        } else {
+            crate::gpu_stream::MAX_HOT_SLOTS
+        };
+        est_max.clamp(1, cap.max(1)).max(1)
+    }
+
+    pub fn slot_items_json(&self) -> Vec<json::Val> {
+        let ck_by_slot: Vec<Vec<usize>> = self
+            .kv_pool
+            .try_lock()
+            .ok()
+            .map(|p| p.slots.iter().map(|s| s.checkpoint_positions()).collect())
+            .unwrap_or_default();
+        let lives = self.slot_live_snapshot();
+        lives
+            .iter()
+            .enumerate()
+            .map(|(id, live)| {
+                let n_ctx = live.n_ctx.load(Ordering::Relaxed);
+                let n_past = live.n_past.load(Ordering::Relaxed);
+                let n_decoded = live.n_decoded.load(Ordering::Relaxed);
+                let n_remain = live.n_remain.load(Ordering::Relaxed);
+                let n_prompt = live.n_prompt_tokens.load(Ordering::Relaxed);
+                let n_cache = live.n_prompt_tokens_cache.load(Ordering::Relaxed);
+                let n_proc = live.n_prompt_tokens_processed.load(Ordering::Relaxed).min(n_prompt.max(n_past));
+                let pp_tps = SlotLive::get_f64(&live.pp_tps_bits);
+                let tg_tps = SlotLive::get_f64(&live.tg_tps_bits);
+                let prompt_ms = SlotLive::get_f64(&live.prompt_ms_bits);
+                let eval_ms = SlotLive::get_f64(&live.eval_ms_bits);
+                let draft_acc = live.draft_accepted.load(Ordering::Relaxed);
+                let draft_prop = live.draft_proposed.load(Ordering::Relaxed);
+
+                let mut m = BTreeMap::new();
+                let mut nt = BTreeMap::new();
+                nt.insert("n_decoded".to_string(), json::Val::Num(n_decoded as f64));
+                nt.insert("n_remain".to_string(), json::Val::Num(n_remain as f64));
+                let mut tim = BTreeMap::new();
+                tim.insert("cache_n".to_string(), json::Val::Num(n_cache as f64));
+                tim.insert("prompt_n".to_string(), json::Val::Num(n_prompt.saturating_sub(n_cache) as f64));
+                tim.insert("prompt_ms".to_string(), json::Val::Num(prompt_ms));
+                tim.insert("prompt_per_second".to_string(), json::Val::Num(pp_tps));
+                tim.insert("predicted_n".to_string(), json::Val::Num(n_decoded as f64));
+                tim.insert("predicted_ms".to_string(), json::Val::Num(eval_ms));
+                tim.insert("predicted_per_second".to_string(), json::Val::Num(tg_tps));
+                tim.insert("draft_n".to_string(), json::Val::Num(draft_prop as f64));
+                tim.insert("draft_n_accepted".to_string(), json::Val::Num(draft_acc as f64));
+                let cks = ck_by_slot
+                    .get(id)
+                    .map(|v| v.iter().map(|&p| json::Val::Num(p as f64)).collect())
+                    .unwrap_or_default();
+
+                m.insert("id".to_string(), json::Val::Num(id as f64));
+                m.insert("id_task".to_string(), json::Val::Num(live.id_task.load(Ordering::Relaxed) as f64));
+                m.insert("is_processing".to_string(), json::Val::Bool(live.busy.load(Ordering::Relaxed)));
+                m.insert("draining".to_string(), json::Val::Bool(live.draining.load(Ordering::Relaxed)));
+                m.insert("n_ctx".to_string(), json::Val::Num(n_ctx as f64));
+                m.insert("n_past".to_string(), json::Val::Num(n_past as f64));
+                m.insert("n_decoded".to_string(), json::Val::Num(n_decoded as f64));
+                m.insert("prompt_tokens".to_string(), json::Val::Num(n_prompt as f64));
+                m.insert("n_prompt_tokens".to_string(), json::Val::Num(n_prompt as f64));
+                m.insert("n_prompt_tokens_processed".to_string(), json::Val::Num(n_proc as f64));
+                m.insert("n_prompt_tokens_cache".to_string(), json::Val::Num(n_cache as f64));
+                m.insert("checkpoint_positions".to_string(), json::Val::Arr(cks));
+                m.insert("next_token".to_string(), json::Val::Arr(vec![json::Val::Obj(nt)]));
+                m.insert("timings".to_string(), json::Val::Obj(tim));
+                json::Val::Obj(m)
+            })
+            .collect()
+    }
+
+    pub fn slot_status_report(&self) -> SlotStatusReport {
+        let (active_slots, target_slots, busy_slots, draining_slots) = {
+            let p = self.kv_pool.lock().unwrap();
+            (p.active_slot_count(), p.target_slots, p.busy_slot_count(), p.draining_slot_count())
+        };
+        let hr = self.model.slot_headroom_info(active_slots);
+        let pol = self.elastic_policy.lock().unwrap().clone();
+        SlotStatusReport {
+            active_slots,
+            target_slots,
+            busy_slots,
+            draining_slots,
+            baseline_slots: pol.baseline_slots,
+            active_leases: pol.active_leases,
+            min_slots: pol.min_slots,
+            max_slots_cap: pol.max_slots,
+            max_hot_slots_est: hr.max_hot_slots_est,
+            per_slot_vram_bytes: hr.per_slot_vram_bytes,
+            free_vram_bytes: hr.free_vram_bytes,
+            headroom_floor_bytes: hr.headroom_floor_bytes,
+            auto_enabled: pol.auto_enabled,
+            idle_shrink_secs: pol.idle_shrink_secs,
+            total_scale_ups: pol.total_scale_ups,
+            total_scale_downs: pol.total_scale_downs,
+            slots: self.slot_items_json(),
+        }
+    }
+
+    /// Reclaim any newly-idle tail draining slots after an in-flight generation finishes.
+    /// Strict lock order: `slot_resize_mu` -> `kv_pool` -> drop `kv_pool` -> `model.gpu_resize_slots`.
+    pub fn try_finalize_draining_slots(&self) {
+        let _rg = match self.slot_resize_mu.try_lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let (old_len, new_len) = {
+            let mut pool = self.kv_pool.lock().unwrap();
+            let old_len = pool.slots.len();
+            if old_len <= pool.target_slots {
+                return;
+            }
+            let target = pool.target_slots;
+            let new_len = pool.begin_shrink_to(target);
+            if new_len == old_len {
+                return;
+            }
+            {
+                let mut lv = self.slot_live.write().unwrap();
+                lv.truncate(new_len);
+            }
+            (old_len, new_len)
+        };
+        // `kv_pool` is dropped before acquiring GPU stream locks.
+        if let Err(e) = self.model.gpu_resize_slots(new_len, true) {
+            eprintln!("ferrum-slots: finalize GPU shrink {}->{} warning: {}", old_len, new_len, e);
+        } else {
+            let mut pol = self.elastic_policy.lock().unwrap();
+            pol.total_scale_downs = pol.total_scale_downs.saturating_add(1);
+            eprintln!("ferrum-slots: drained {} -> {} slots (live GPU VRAM freed)", old_len, new_len);
+        }
+    }
+
+    pub fn maybe_reap_idle_burst_slots(&self) {
+        let want_shrink_to = {
+            let pol = self.elastic_policy.lock().unwrap();
+            if !pol.auto_enabled || pol.active_leases > 0 {
+                return;
+            }
+            let now = unix_now();
+            if now.saturating_sub(pol.last_activity_unix) < pol.idle_shrink_secs {
+                return;
+            }
+            pol.baseline_slots.max(pol.min_slots).max(1)
+        };
+        let cur_target = self.kv_pool.lock().unwrap().target_slots;
+        if cur_target > want_shrink_to {
+            let _ = self.resize_slots(SlotResizeReq {
+                n_slots: Some(want_shrink_to),
+                is_lease: true, // preserve baseline_slots
+                ..Default::default()
+            });
+        }
+    }
+
+    pub fn ensure_burst_slots_for_demand(&self, desired_total: usize) -> Result<usize, String> {
+        let eff_target = {
+            let pol = self.elastic_policy.lock().unwrap();
+            if !pol.auto_enabled {
+                return Ok(self.active_slot_count());
+            }
+            let hr = self.model.slot_headroom_info(self.active_slot_count());
+            let cap = self.effective_max_slots(&pol, hr.max_hot_slots_est);
+            desired_total.min(cap).max(1)
+        };
+        let cur = self.active_slot_count();
+        if eff_target <= cur {
+            return Ok(cur);
+        }
+        let rep = self.resize_slots(SlotResizeReq {
+            ensure_at_least: Some(eff_target),
+            is_lease: false,
+            ..Default::default()
+        })?;
+        Ok(rep.active_slots)
+    }
+
+    pub fn resize_slots(&self, req: SlotResizeReq) -> Result<SlotStatusReport, String> {
+        let _rg = self.slot_resize_mu.lock().unwrap();
+        let (cur_len, cur_target) = {
+            let p = self.kv_pool.lock().unwrap();
+            (p.slots.len(), p.target_slots)
+        };
+        let hr = self.model.slot_headroom_info(cur_len);
+
+        // Apply policy updates first.
+        let mut target_opt: Option<usize> = None;
+        let mut update_baseline = false;
+        {
+            let mut pol = self.elastic_policy.lock().unwrap();
+            if let Some(a) = req.auto {
+                pol.auto_enabled = a;
+            }
+            if let Some(mn) = req.min_slots {
+                pol.min_slots = mn.clamp(1, crate::gpu_stream::MAX_HOT_SLOTS);
+            }
+            if let Some(mx) = req.max_slots {
+                pol.max_slots = mx.min(crate::gpu_stream::MAX_HOT_SLOTS);
+            }
+            if let Some(is) = req.idle_shrink_secs {
+                pol.idle_shrink_secs = is.max(1);
+            }
+            if req.release_lease {
+                pol.active_leases = pol.active_leases.saturating_sub(1);
+                pol.last_activity_unix = unix_now();
+                if pol.active_leases == 0 && pol.auto_enabled {
+                    let floor = pol.baseline_slots.max(pol.min_slots).max(1);
+                    if cur_target > floor {
+                        target_opt = Some(floor);
+                    }
+                }
+            } else if let Some(n) = req.n_slots {
+                if n == 0 || n > crate::gpu_stream::MAX_HOT_SLOTS {
+                    return Err(format!("n_slots must be in 1..={}", crate::gpu_stream::MAX_HOT_SLOTS));
+                }
+                target_opt = Some(n);
+                update_baseline = !req.is_lease;
+            } else if let Some(d) = req.delta {
+                let next = if d >= 0 {
+                    cur_target.saturating_add(d as usize)
+                } else {
+                    cur_target.saturating_sub(d.unsigned_abs())
+                };
+                if next == 0 || next > crate::gpu_stream::MAX_HOT_SLOTS {
+                    return Err(format!("resulting n_slots {} out of range 1..={}", next, crate::gpu_stream::MAX_HOT_SLOTS));
+                }
+                target_opt = Some(next);
+                update_baseline = !req.is_lease;
+            } else if let Some(want) = req.ensure_at_least {
+                let cap = if req.force {
+                    crate::gpu_stream::MAX_HOT_SLOTS
+                } else {
+                    self.effective_max_slots(&pol, hr.max_hot_slots_est)
+                };
+                if req.is_lease {
+                    pol.active_leases = pol.active_leases.saturating_add(1);
+                }
+                pol.last_activity_unix = unix_now();
+                let clamped = want.min(cap).max(1);
+                if clamped > cur_len || clamped > cur_target {
+                    target_opt = Some(clamped);
+                }
+            }
+        }
+
+        let Some(target) = target_opt else {
+            return Ok(self.slot_status_report());
+        };
+
+        if target > cur_len {
+            // Grow path: allocate GPU first (rollback on multi-GPU OOM), then append CPU + SlotLive.
+            self.model.gpu_resize_slots(target, req.force)?;
+            {
+                let mut pool = self.kv_pool.lock().unwrap();
+                let mut lv = self.slot_live.write().unwrap();
+                pool.grow_to(target);
+                for s in &mut pool.slots {
+                    if s.live.is_none() {
+                        let live = Arc::new(SlotLive::new(s.n_ctx));
+                        s.live = Some(Arc::clone(&live));
+                        if s.id == lv.len() {
+                            lv.push(live);
+                        }
+                    } else if let Some(ref existing) = s.live {
+                        existing.draining.store(s.draining, Ordering::Relaxed);
+                        if s.id >= lv.len() {
+                            lv.push(Arc::clone(existing));
+                        }
+                    }
+                }
+                while lv.len() < pool.slots.len() {
+                    let sid = lv.len();
+                    let live = Arc::new(SlotLive::new(pool.slots[sid].n_ctx));
+                    pool.slots[sid].live = Some(Arc::clone(&live));
+                    lv.push(live);
+                }
+            }
+            let mut pol = self.elastic_policy.lock().unwrap();
+            pol.total_scale_ups = pol.total_scale_ups.saturating_add(1);
+            pol.last_activity_unix = unix_now();
+            if update_baseline {
+                pol.baseline_slots = target;
+            }
+            eprintln!("ferrum-slots: hot-grew {} -> {} slots (zero-downtime)", cur_len, target);
+        } else if target < cur_len || target != cur_target {
+            // Shrink or un-drain path: update target/draining flags under `kv_pool`,
+            // pop contiguous idle tail slots, drop `kv_pool`, then free GPU slots.
+            let new_phys = {
+                let mut pool = self.kv_pool.lock().unwrap();
+                let np = if target < pool.slots.len() {
+                    pool.begin_shrink_to(target)
+                } else {
+                    pool.target_slots = target;
+                    for s in &mut pool.slots {
+                        let d = s.id >= target;
+                        s.draining = d;
+                        if let Some(ref lv) = s.live {
+                            lv.draining.store(d, Ordering::Relaxed);
+                        }
+                    }
+                    pool.slots.len()
+                };
+                self.slot_live.write().unwrap().truncate(np);
+                np
+            };
+            if new_phys < cur_len {
+                self.model.gpu_resize_slots(new_phys, true)?;
+                let mut pol = self.elastic_policy.lock().unwrap();
+                pol.total_scale_downs = pol.total_scale_downs.saturating_add(1);
+                pol.last_activity_unix = unix_now();
+                if update_baseline {
+                    pol.baseline_slots = target;
+                }
+                eprintln!(
+                    "ferrum-slots: hot-shrunk {} -> {} physical slots (target={}, draining={})",
+                    cur_len,
+                    new_phys,
+                    target,
+                    new_phys.saturating_sub(target)
+                );
+            } else {
+                let mut pol = self.elastic_policy.lock().unwrap();
+                pol.last_activity_unix = unix_now();
+                if update_baseline {
+                    pol.baseline_slots = target;
+                }
+                if new_phys > target {
+                    eprintln!(
+                        "ferrum-slots: shrink scheduled {} -> target={} (draining busy tail slots)",
+                        cur_len, target
+                    );
+                }
+            }
+        }
+
+        // Optional blocking wait until busy draining tail slots finish and reclaim.
+        if req.wait && self.active_slot_count() > target {
+            let deadline = Instant::now() + std::time::Duration::from_millis(req.timeout_ms.max(100).min(120_000));
+            loop {
+                let now_phys = {
+                    let mut pool = self.kv_pool.lock().unwrap();
+                    let np = pool.begin_shrink_to(target);
+                    self.slot_live.write().unwrap().truncate(np);
+                    np
+                };
+                let cur_gpu = self.model.slot_headroom_info(now_phys).current_slots;
+                if now_phys < cur_gpu || (now_phys <= target && self.kv_pool.lock().unwrap().draining_slot_count() == 0) {
+                    let _ = self.model.gpu_resize_slots(now_phys, true);
+                }
+                if now_phys <= target {
+                    break;
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let wg = self.slot_release_wait_mu.lock().unwrap();
+                let _ = self.slot_release_cv.wait_timeout(wg, rem.min(std::time::Duration::from_millis(100)));
+            }
+        }
+
+        Ok(self.slot_status_report())
     }
 
     pub fn with_flywheel(mut self, fw: Arc<crate::flywheel::FlywheelCollector>) -> Self {
@@ -181,6 +688,12 @@ pub fn serve(state: Arc<ServerState>, host: &str, port: u16) -> Result<(), Strin
             }
         }));
     }
+    // Lightweight idle burst-slot reaper (returns auto-bursted aux slots back to baseline).
+    let st_reap = Arc::clone(&state);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        st_reap.maybe_reap_idle_burst_slots();
+    });
     for h in handles { let _ = h.join(); }
     Ok(())
 }
@@ -275,7 +788,7 @@ pre{white-space:pre-wrap;word-break:break-word;margin:6px 0 0;color:#c9d1d9;max-
 </div>
 <div class="pane active" id="pane-0">
   <div class="grid">
-    <div class="card"><h2>Backend &amp; Slots</h2><div id="slots" class="mut">loading...</div></div>
+    <div class="card"><h2>Backend &amp; Slots</h2><div id="slots" class="mut">loading...</div><div class="row" style="margin-top:8px"><button class="sec" onclick="resizeSlotsDelta(-1)">-1 Slot</button><button onclick="resizeSlotsDelta(1)">+1 Slot</button><button class="sec" onclick="toggleAutoSlots()">Auto</button><span id="slot-out" class="mut"></span></div></div>
     <div class="card"><h2>Expert Residency &amp; Rebalance</h2><div id="residency" class="mut">loading...</div><div class="row" style="margin-top:8px"><button onclick="rebalanceNow()">Rebalance Now</button><span id="reb-out" class="mut"></span></div></div>
     <div class="card"><h2>Cluster Peers</h2><div id="cluster" class="mut">loading...</div></div>
     <div class="card"><h2>Flywheel &amp; Agent Status</h2><div id="agent" class="mut">loading...</div><pre id="flywheel"></pre></div>
@@ -321,7 +834,7 @@ async function poll(){
     }
     if(sl.ok){
       const arr=await sl.json();
-      document.getElementById('slots').innerHTML=arr.map(s=>{const pct=Math.min(100,Math.round(100*(s.n_past||0)/Math.max(1,s.n_ctx||1)));const t=s.timings||{};return `<div style="margin-bottom:8px"><b>slot ${s.id}</b> ${s.is_processing?'<span style="color:#d29922">BUSY</span>':'<span style="color:#3fb950">IDLE</span>'} | ${s.n_past}/${s.n_ctx} (${pct}%) | pp ${(t.prompt_per_second||0).toFixed(1)} | tg ${(t.predicted_per_second||0).toFixed(1)}<div class="bar"><i style="width:${pct}%"></i></div></div>`;}).join('');
+      document.getElementById('slots').innerHTML=arr.map(s=>{const pct=Math.min(100,Math.round(100*(s.n_past||0)/Math.max(1,s.n_ctx||1)));const t=s.timings||{};const stLbl=s.draining?'<span style="color:#f85149">DRAINING</span>':(s.is_processing?'<span style="color:#d29922">BUSY</span>':'<span style="color:#3fb950">IDLE</span>');return `<div style="margin-bottom:8px"><b>slot ${s.id}</b> ${stLbl} | ${s.n_past}/${s.n_ctx} (${pct}%) | pp ${(t.prompt_per_second||0).toFixed(1)} | tg ${(t.predicted_per_second||0).toFixed(1)}<div class="bar"><i style="width:${pct}%"></i></div></div>`;}).join('');
     }
     if(ag.ok){const a=await ag.json();document.getElementById('agent').innerHTML=`<div><b>state:</b> ${a.state||'idle'} (${a.phase||''}) | step ${a.step||0}/${a.max_steps||0} | think ${a.think_level||'-'}</div>`;}
     if(fw.ok){const f=await fw.json();document.getElementById('flywheel').textContent=JSON.stringify(f.flywheel||{},null,2);}
@@ -336,6 +849,14 @@ async function poll(){
 async function rebalanceNow(){
   const o=document.getElementById('reb-out');o.textContent='swapping...';
   try{const r=await fetch('/v1/experts/rebalance',{method:'POST',headers:hdrs(),body:JSON.stringify({max_swaps:32,min_drift_pct:0.5})});const j=await r.json();o.textContent=`swaps=${j.swaps_performed||0} ${j.covered_before_pct||0}%→${j.covered_after_pct||0}% (${j.elapsed_ms||0}ms)`;poll();}catch(e){o.textContent='err';}
+}
+async function resizeSlotsDelta(d){
+  const o=document.getElementById('slot-out');o.textContent='resizing...';
+  try{const r=await fetch('/v1/slots/resize',{method:'POST',headers:hdrs(),body:JSON.stringify({delta:d})});const j=await r.json();o.textContent=r.ok?`slots=${j.active_slots} (target ${j.target_slots}, draining ${j.draining_slots})`:(j.error?.message||'err');poll();}catch(e){o.textContent='err';}
+}
+async function toggleAutoSlots(){
+  const o=document.getElementById('slot-out');
+  try{const s=await fetch('/v1/slots/status',{headers:hdrs()}).then(x=>x.json());const nxt=!s.auto_enabled;const r=await fetch('/v1/slots/resize',{method:'POST',headers:hdrs(),body:JSON.stringify({auto:nxt})});const j=await r.json();o.textContent=r.ok?`auto=${j.auto_enabled}`:'err';poll();}catch(e){o.textContent='err';}
 }
 async function readImgDataUrl(){
   const f=document.getElementById('imgfile').files[0];if(!f)return null;
@@ -563,9 +1084,17 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
 
                 let mut dgs = BTreeMap::new();
                 dgs.insert("n_ctx".to_string(), json::Val::Num(state.model.opts.n_ctx as f64));
+                let srep = state.slot_status_report();
                 let mut root = BTreeMap::new();
                 root.insert("default_generation_settings".to_string(), json::Val::Obj(dgs));
-                root.insert("total_slots".to_string(), json::Val::Num(state.model.opts.n_slots as f64));
+                root.insert("total_slots".to_string(), json::Val::Num(srep.active_slots as f64));
+                root.insert("target_slots".to_string(), json::Val::Num(srep.target_slots as f64));
+                root.insert("draining_slots".to_string(), json::Val::Num(srep.draining_slots as f64));
+                root.insert("max_hot_slots_est".to_string(), json::Val::Num(srep.max_hot_slots_est as f64));
+                root.insert("per_slot_vram_mb".to_string(), json::Val::Num(((srep.per_slot_vram_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0));
+                root.insert("free_vram_mb".to_string(), json::Val::Num(((srep.free_vram_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0));
+                root.insert("auto_slots".to_string(), json::Val::Bool(srep.auto_enabled));
+                root.insert("supports_hot_slots".to_string(), json::Val::Bool(true));
                 root.insert("model_path".to_string(), json::Val::Str(state.model.gguf.path.to_string_lossy().into_owned()));
                 root.insert("model_alias".to_string(), json::Val::Str(primary_alias(&state.model.model_alias)));
                 root.insert("ferrum_version".to_string(), json::Val::Str(crate::FERRUM_VERSION.to_string()));
@@ -608,70 +1137,56 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                 write_json_conn(&mut writer, 200, "OK", &json::Val::Obj(root), keep_alive);
             }
             ("GET", "/slots") => {
-                let ck_by_slot: Vec<Vec<usize>> = state
-                    .kv_pool
-                    .try_lock()
-                    .ok()
-                    .map(|p| p.slots.iter().map(|s| s.checkpoint_positions()).collect())
-                    .unwrap_or_default();
-                let items: Vec<json::Val> = state
-                    .slot_live
-                    .iter()
-                    .enumerate()
-                    .map(|(id, live)| {
-                        let n_ctx = live.n_ctx.load(Ordering::Relaxed);
-                        let n_past = live.n_past.load(Ordering::Relaxed);
-                        let n_decoded = live.n_decoded.load(Ordering::Relaxed);
-                        let n_remain = live.n_remain.load(Ordering::Relaxed);
-                        let n_prompt = live.n_prompt_tokens.load(Ordering::Relaxed);
-                        let n_cache = live.n_prompt_tokens_cache.load(Ordering::Relaxed);
-                        let n_proc = live.n_prompt_tokens_processed.load(Ordering::Relaxed).min(n_prompt.max(n_past));
-                        let pp_tps = SlotLive::get_f64(&live.pp_tps_bits);
-                        let tg_tps = SlotLive::get_f64(&live.tg_tps_bits);
-                        let prompt_ms = SlotLive::get_f64(&live.prompt_ms_bits);
-                        let eval_ms = SlotLive::get_f64(&live.eval_ms_bits);
-                        let draft_acc = live.draft_accepted.load(Ordering::Relaxed);
-                        let draft_prop = live.draft_proposed.load(Ordering::Relaxed);
-
-                        let mut m = BTreeMap::new();
-                        let mut nt = BTreeMap::new();
-                        nt.insert("n_decoded".to_string(), json::Val::Num(n_decoded as f64));
-                        nt.insert("n_remain".to_string(), json::Val::Num(n_remain as f64));
-                        let mut tim = BTreeMap::new();
-                        tim.insert("cache_n".to_string(), json::Val::Num(n_cache as f64));
-                        tim.insert("prompt_n".to_string(), json::Val::Num(n_prompt.saturating_sub(n_cache) as f64));
-                        tim.insert("prompt_ms".to_string(), json::Val::Num(prompt_ms));
-                        tim.insert("prompt_per_second".to_string(), json::Val::Num(pp_tps));
-                        tim.insert("predicted_n".to_string(), json::Val::Num(n_decoded as f64));
-                        tim.insert("predicted_ms".to_string(), json::Val::Num(eval_ms));
-                        tim.insert("predicted_per_second".to_string(), json::Val::Num(tg_tps));
-                        tim.insert("draft_n".to_string(), json::Val::Num(draft_prop as f64));
-                        tim.insert("draft_n_accepted".to_string(), json::Val::Num(draft_acc as f64));
-                        let cks = ck_by_slot
-                            .get(id)
-                            .map(|v| v.iter().map(|&p| json::Val::Num(p as f64)).collect())
-                            .unwrap_or_default();
-
-                        m.insert("id".to_string(), json::Val::Num(id as f64));
-                        m.insert("id_task".to_string(), json::Val::Num(live.id_task.load(Ordering::Relaxed) as f64));
-                        m.insert("is_processing".to_string(), json::Val::Bool(live.busy.load(Ordering::Relaxed)));
-                        m.insert("n_ctx".to_string(), json::Val::Num(n_ctx as f64));
-                        m.insert("n_past".to_string(), json::Val::Num(n_past as f64));
-                        m.insert("n_decoded".to_string(), json::Val::Num(n_decoded as f64));
-                        m.insert("prompt_tokens".to_string(), json::Val::Num(n_prompt as f64));
-                        m.insert("n_prompt_tokens".to_string(), json::Val::Num(n_prompt as f64));
-                        m.insert("n_prompt_tokens_processed".to_string(), json::Val::Num(n_proc as f64));
-                        m.insert("n_prompt_tokens_cache".to_string(), json::Val::Num(n_cache as f64));
-                        m.insert("checkpoint_positions".to_string(), json::Val::Arr(cks));
-                        m.insert("next_token".to_string(), json::Val::Arr(vec![json::Val::Obj(nt)]));
-                        m.insert("timings".to_string(), json::Val::Obj(tim));
-                        json::Val::Obj(m)
-                    })
-                    .collect();
+                let items = state.slot_items_json();
                 write_json_conn(&mut writer, 200, "OK", &json::Val::Arr(items), keep_alive);
             }
+            ("GET", "/slots/status") | ("GET", "/v1/slots/status") => {
+                let rep = state.slot_status_report();
+                write_json_conn(&mut writer, 200, "OK", &rep.to_json(), keep_alive);
+            }
+            ("POST", "/slots/resize") | ("POST", "/v1/slots/resize") => {
+                let v = if body_str.trim().is_empty() {
+                    json::Val::Obj(BTreeMap::new())
+                } else {
+                    match json::parse(&body_str) {
+                        Ok(val) => val,
+                        Err(_) => {
+                            write_http_conn(&mut writer, 400, "Bad Request", "application/json", br#"{"error":{"message":"invalid json"}}"#, keep_alive);
+                            if close_after { return Ok(()); }
+                            continue;
+                        }
+                    }
+                };
+                let req = SlotResizeReq {
+                    n_slots: v.get("n_slots").and_then(|x| x.as_f64()).filter(|n| *n >= 0.0).map(|n| n.round() as usize),
+                    delta: v.get("delta").and_then(|x| x.as_f64()).map(|n| n.round() as isize),
+                    ensure_at_least: v.get("ensure_at_least").and_then(|x| x.as_f64()).filter(|n| *n >= 1.0).map(|n| n.round() as usize),
+                    is_lease: v.get("lease").and_then(|x| x.as_bool()).unwrap_or(false),
+                    release_lease: v.get("release_lease").and_then(|x| x.as_bool()).unwrap_or(false),
+                    auto: v.get("auto").and_then(|x| x.as_bool()),
+                    min_slots: v.get("min_slots").and_then(|x| x.as_f64()).filter(|n| *n >= 1.0).map(|n| n.round() as usize),
+                    max_slots: v.get("max_slots").and_then(|x| x.as_f64()).filter(|n| *n >= 0.0).map(|n| n.round() as usize),
+                    idle_shrink_secs: v.get("idle_shrink_secs").and_then(|x| x.as_f64()).filter(|n| *n >= 1.0).map(|n| n.round() as u64),
+                    wait: v.get("wait").and_then(|x| x.as_bool()).unwrap_or(false),
+                    timeout_ms: v.get("timeout_ms").and_then(|x| x.as_f64()).filter(|n| *n >= 0.0).map(|n| n.round() as u64).unwrap_or(15_000),
+                    force: v.get("force").and_then(|x| x.as_bool()).unwrap_or(false),
+                };
+                match state.resize_slots(req) {
+                    Ok(rep) => write_json_conn(&mut writer, 200, "OK", &rep.to_json(), keep_alive),
+                    Err(e) => {
+                        let status = if e.contains("insufficient VRAM") || e.contains("alloc failed") { 507 } else { 400 };
+                        let reason = if status == 507 { "Insufficient Storage" } else { "Bad Request" };
+                        let mut err = BTreeMap::new();
+                        err.insert("message".to_string(), json::Val::Str(e));
+                        let mut wrap = BTreeMap::new();
+                        wrap.insert("error".to_string(), json::Val::Obj(err));
+                        write_json_conn(&mut writer, status, reason, &json::Val::Obj(wrap), keep_alive);
+                    }
+                }
+            }
             ("GET", "/metrics") => {
-                let busy = state.kv_pool.lock().unwrap().slots.iter().filter(|s| s.busy).count();
+                let srep = state.slot_status_report();
+                let busy = srep.busy_slots;
                 let body = format!(
                     "# TYPE ferrum:prompt_tokens_total counter\n\
                      ferrum:prompt_tokens_total {}\n\
@@ -688,7 +1203,19 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                      # TYPE ferrum_requests_total counter\n\
                      ferrum_requests_total {}\n\
                      # TYPE ferrum_prefix_cache_hits_total counter\n\
-                     ferrum_prefix_cache_hits_total {}\n",
+                     ferrum_prefix_cache_hits_total {}\n\
+                     # TYPE ferrum_slots_total gauge\n\
+                     ferrum_slots_total {}\n\
+                     # TYPE ferrum_slots_target gauge\n\
+                     ferrum_slots_target {}\n\
+                     # TYPE ferrum_slots_draining gauge\n\
+                     ferrum_slots_draining {}\n\
+                     # TYPE ferrum_slots_max_estimated gauge\n\
+                     ferrum_slots_max_estimated {}\n\
+                     # TYPE ferrum_slot_scale_ups_total counter\n\
+                     ferrum_slot_scale_ups_total {}\n\
+                     # TYPE ferrum_slot_scale_downs_total counter\n\
+                     ferrum_slot_scale_downs_total {}\n",
                     state.total_prompt_tokens.load(Ordering::Relaxed),
                     state.total_gen_tokens.load(Ordering::Relaxed),
                     busy,
@@ -697,6 +1224,12 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                     busy,
                     state.total_requests.load(Ordering::Relaxed),
                     state.prefix_cache_hits.load(Ordering::Relaxed),
+                    srep.active_slots,
+                    srep.target_slots,
+                    srep.draining_slots,
+                    srep.max_hot_slots_est,
+                    srep.total_scale_ups,
+                    srep.total_scale_downs,
                 );
                 write_http_conn(&mut writer, 200, "OK", "text/plain; version=0.0.4", body.as_bytes(), keep_alive);
             }
@@ -1141,7 +1674,7 @@ fn maybe_auto_rebalance_experts(state: &ServerState) {
         return;
     }
     if let Ok(_guard) = state.kv_pool.try_lock() {
-        if state.slot_live.iter().any(|sl| sl.busy.load(Ordering::Relaxed)) {
+        if state.slot_live_snapshot().iter().any(|sl| sl.busy.load(Ordering::Relaxed)) {
             return;
         }
         state.last_rebalance_unix.store(now, Ordering::Relaxed);
@@ -1325,10 +1858,14 @@ fn generate_best_of_n_batched(
     let prompt_ids = if prompt_ids.is_empty() { vec![0] } else { prompt_ids };
 
     let task_id0 = state.next_task_id.fetch_add(1, Ordering::Relaxed);
+    {
+        let busy_n = state.kv_pool.lock().unwrap().busy_slot_count();
+        let _ = state.ensure_burst_slots_for_demand(busy_n + req_k);
+    }
     let (slot_ids, reuse_n, fork0, mut slots_taken) = {
         let mut pool = state.kv_pool.lock().unwrap();
         state.model.sync_kv_pool_before_acquire(&mut pool);
-        let free_n = pool.slots.iter().filter(|s| !s.busy).count();
+        let free_n = pool.slots.iter().filter(|s| !s.busy && !s.draining).count();
         if free_n < 2 {
             return Ok(None);
         }
@@ -1376,7 +1913,7 @@ fn generate_best_of_n_batched(
             if picked.len() >= req_k {
                 break;
             }
-            if cand_id != s0 && !pool.slots[cand_id].busy {
+            if cand_id != s0 && !pool.slots[cand_id].busy && !pool.slots[cand_id].draining {
                 pool.clock = pool.clock.wrapping_add(1);
                 pool.slots[cand_id].busy = true;
                 pool.slots[cand_id].last_used_seq = pool.clock;
@@ -1416,7 +1953,7 @@ fn generate_best_of_n_batched(
             pool.slots[sid].id_task = tid;
             pool.slots[sid].n_prompt_tokens = prompt_n;
             pool.slots[sid].n_prompt_tokens_cache = t.n_prompt_tokens_cache;
-            let live = &state.slot_live[sid];
+            let live = state.slot_live_at(sid);
             live.n_ctx.store(slot_n_ctx as u64, Ordering::Relaxed);
             live.id_task.store(tid, Ordering::Relaxed);
             live.n_prompt_tokens.store(prompt_n as u64, Ordering::Relaxed);
@@ -1484,7 +2021,7 @@ fn generate_best_of_n_batched(
         let prompt_ms = t_prompt0.elapsed().as_secs_f64() * 1000.0;
         let pp_tps_done = calc_pp_tps(prompt_n, reuse_n, prompt_ms);
         for &sid in &slot_ids {
-            let live = &state.slot_live[sid];
+            let live = state.slot_live_at(sid);
             live.n_prompt_tokens_processed.store(prompt_n as u64, Ordering::Relaxed);
             live.n_past.store(exact_tokens as u64, Ordering::Relaxed);
             SlotLive::set_f64(&live.prompt_ms_bits, prompt_ms);
@@ -1685,7 +2222,7 @@ fn generate_best_of_n_batched(
                 if !c.done {
                     next_active.push(i);
                 }
-                let live = &state.slot_live[slot_ids[i]];
+                let live = state.slot_live_at(slot_ids[i]);
                 live.n_decoded.store(slots_taken[i].n_decoded as u64, Ordering::Relaxed);
                 live.n_past.store(slots_taken[i].n_past as u64, Ordering::Relaxed);
                 live.n_remain.store(p.max_tokens.saturating_sub(c.gen_ids.len()) as u64, Ordering::Relaxed);
@@ -1726,18 +2263,31 @@ fn generate_best_of_n_batched(
         Ok(out)
     })();
 
-    {
+    let need_drain_finalize = {
         let mut pool = state.kv_pool.lock().unwrap();
+        let lives = state.slot_live_snapshot();
         for (i, mut sl) in slots_taken.into_iter().enumerate() {
             let sid = slot_ids[i];
             pool.clock = pool.clock.wrapping_add(1);
+            let was_draining = pool.slots.get(sid).map(|p| p.draining).unwrap_or(false) || sid >= pool.target_slots;
             sl.busy = false;
+            sl.draining = was_draining;
             sl.last_used_seq = pool.clock;
-            pool.slots[sid] = sl;
+            if sid < pool.slots.len() {
+                pool.slots[sid] = sl;
+            }
             state.model.set_slot_vocab_mask_active(sid, false);
             state.model.notify_slot_released(sid);
-            state.slot_live[sid].busy.store(false, Ordering::Relaxed);
+            if let Some(lv) = lives.get(sid) {
+                lv.draining.store(was_draining, Ordering::Relaxed);
+                lv.busy.store(false, Ordering::Relaxed);
+            }
         }
+        pool.slots.len() > pool.target_slots
+    };
+    state.slot_release_cv.notify_all();
+    if need_drain_finalize {
+        state.try_finalize_draining_slots();
     }
     res.map(Some)
 }
@@ -1841,7 +2391,7 @@ fn generate_for_prompt(
 
     // Move slot ownership temporarily out of mutex via index swap while keeping `n_ctx` and
     // lock-free `SlotLive` accurate for concurrent `/slots` polls.
-    let live = Arc::clone(&state.slot_live[slot_id]);
+    let live = state.slot_live_at(slot_id);
     let t_prompt0 = Instant::now();
     let mut slot = {
         let mut pool = state.kv_pool.lock().unwrap();
@@ -2445,17 +2995,27 @@ fn generate_for_prompt(
     // later eviction does not force a full re-prefill (no-op when disabled).
     state.model.ram_snapshot_slot(&slot);
 
-    // Restore slot, mark idle, and emit `slot release` last.
-    {
+    // Restore slot, mark idle (preserving any concurrent shrink `draining` flag!), notify waiters, and reclaim tail draining slots.
+    let need_drain_finalize = {
         let mut pool = state.kv_pool.lock().unwrap();
         pool.clock = pool.clock.wrapping_add(1);
+        let was_draining = pool.slots.get(slot_id).map(|p| p.draining).unwrap_or(false) || slot_id >= pool.target_slots;
         slot.busy = false;
+        slot.draining = was_draining;
         slot.last_used_seq = pool.clock;
-        pool.slots[slot_id] = slot;
+        if slot_id < pool.slots.len() {
+            pool.slots[slot_id] = slot;
+        }
         state.model.set_slot_vocab_mask_active(slot_id, false);
         state.model.notify_slot_released(slot_id);
+        live.draining.store(was_draining, Ordering::Relaxed);
         live.busy.store(false, Ordering::Relaxed);
         eprintln!("slot release: id {} | task {} | stop processing: n_tokens = {}, truncated = 0", slot_id, task_id, n_past_final);
+        pool.slots.len() > pool.target_slots
+    };
+    state.slot_release_cv.notify_all();
+    if need_drain_finalize {
+        state.try_finalize_draining_slots();
     }
     res
 }
@@ -3648,5 +4208,75 @@ mod tests {
         assert!(!should_consensus_early_stop(2, &clean0, Some("ans:42"), "stop", 12.0));
         let trunc0 = [(Some("ans:42"), "length", 15.0)];
         assert!(!should_consensus_early_stop(3, &trunc0, Some("ans:42"), "stop", 12.0));
+    }
+
+    #[test]
+    fn v027_http_slots_resize_and_graceful_drain_while_busy() {
+        let p = std::env::temp_dir().join(format!("ferrum_srv_v027_{}.gguf", std::process::id()));
+        std::fs::write(&p, build_mini_llama_gguf(16, 64, 64)).unwrap();
+        let eng = HybridEngine::init(BackendChoice::Cpu, None, 2, None);
+        let mut opts = LoadOptions::default();
+        opts.n_slots = 1;
+        opts.n_ctx = 128;
+        let model = Arc::new(Model::load(&p, eng, opts, Some("ferrum-v027".to_string())).unwrap());
+        let st = Arc::new(ServerState::new_with_options(model, None, true, None));
+        let srv = spawn_ephemeral_server(Arc::clone(&st)).unwrap();
+        let base = format!("http://127.0.0.1:{}", srv.port);
+
+        let r_grow = crate::agent_tools::http_request(
+            "POST",
+            &format!("{}/v1/slots/resize", base),
+            &[("Content-Type".to_string(), "application/json".to_string())],
+            Some(br#"{"n_slots":4}"#),
+            5,
+        ).unwrap();
+        assert_eq!(r_grow.status, 200);
+        let vg = json::parse(&String::from_utf8_lossy(&r_grow.body)).unwrap();
+        assert_eq!(vg.get("active_slots").and_then(|x| x.as_usize()), Some(4));
+        assert_eq!(vg.get("target_slots").and_then(|x| x.as_usize()), Some(4));
+
+        // Verify `/props` dynamically reports 4.
+        let r_pr = crate::agent_tools::http_request("GET", &format!("{}/props", base), &[], None, 5).unwrap();
+        assert_eq!(r_pr.status, 200);
+        let vp = json::parse(&String::from_utf8_lossy(&r_pr.body)).unwrap();
+        assert_eq!(vp.get("total_slots").and_then(|x| x.as_usize()), Some(4));
+        assert_eq!(vp.get("supports_hot_slots").and_then(|x| x.as_bool()), Some(true));
+
+        // Mark slot 2 busy, leave slot 3 idle, shrink 4 -> 1.
+        {
+            let mut pool = st.kv_pool.lock().unwrap();
+            pool.slots[2].busy = true;
+        }
+        let r_sh = crate::agent_tools::http_request(
+            "POST",
+            &format!("{}/v1/slots/resize", base),
+            &[("Content-Type".to_string(), "application/json".to_string())],
+            Some(br#"{"n_slots":1}"#),
+            5,
+        ).unwrap();
+        assert_eq!(r_sh.status, 200);
+        let vs = json::parse(&String::from_utf8_lossy(&r_sh.body)).unwrap();
+        assert_eq!(vs.get("active_slots").and_then(|x| x.as_usize()), Some(3));
+        assert_eq!(vs.get("target_slots").and_then(|x| x.as_usize()), Some(1));
+        assert_eq!(vs.get("draining_slots").and_then(|x| x.as_usize()), Some(2));
+
+        // Release slot 2 and finalize drain -> immediately drops to 1.
+        {
+            let mut pool = st.kv_pool.lock().unwrap();
+            pool.release_slot(2);
+        }
+        st.try_finalize_draining_slots();
+        let rep = st.slot_status_report();
+        assert_eq!(rep.active_slots, 1);
+        assert_eq!(rep.draining_slots, 0);
+
+        // Verify RAII SlotLeaseGuard grows 1 -> 2 and shrinks 2 -> 1 on Drop.
+        {
+            let _lease = crate::agent::SlotLeaseGuard::acquire(Some(Arc::clone(&st)), "inprocess://ferrum", "", 2).unwrap();
+            assert_eq!(st.active_slot_count(), 2);
+        }
+        assert_eq!(st.active_slot_count(), 1);
+
+        let _ = std::fs::remove_file(&p);
     }
 }

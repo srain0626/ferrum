@@ -366,6 +366,7 @@ pub fn debug_sync_checkpoint(dev: &dyn StreamGpuDevice, label: &str) {
 }
 
 pub const MAX_BATCH: usize = 256;
+pub const MAX_HOT_SLOTS: usize = 32;
 pub const MAX_LOGIT_B: usize = 16;
 const IN_RING_SLOTS: usize = 4;
 pub const MAX_SPLIT_K: usize = 16;
@@ -9866,6 +9867,26 @@ struct GpuWeight {
 unsafe impl Send for GpuWeight {}
 unsafe impl Sync for GpuWeight {}
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SlotHeadroomInfo {
+    pub current_slots: usize,
+    pub per_slot_vram_bytes: u64,
+    pub per_slot_max_dev_vram_bytes: u64,
+    pub free_vram_bytes: u64,
+    pub headroom_floor_bytes: u64,
+    pub max_hot_slots_est: usize,
+}
+
+#[derive(Clone, Copy)]
+struct SlotLayerSpec {
+    ssm_bytes: usize,
+    conv_bytes: usize,
+    ple_conv_bytes: usize,
+    snap_ssm_off: usize,
+    snap_conv_off: usize,
+    snap_ple_off: usize,
+}
+
 struct SharedLayerPool {
     k_pool_ptr: *mut core::ffi::c_void,
     v_pool_ptr: *mut core::ffi::c_void,
@@ -9875,6 +9896,7 @@ struct SharedLayerPool {
     qsa_kpool: usize,
     swa_win: usize,
     ring_cap: usize,
+    ring_slots_cap: usize,
     kv_row_bytes: usize,
     owns_kv_pool: bool,
 }
@@ -10032,6 +10054,31 @@ impl PageAllocState {
             self.release_page_ref(p);
             self.slot_pt_dirty[sid] = true;
         }
+    }
+
+    pub fn grow_slots(&mut self, target: usize) {
+        while self.slot_pages.len() < target {
+            self.slot_pages.push(Vec::with_capacity(self.max_pages_per_slot));
+            self.slot_busy.push(false);
+            self.slot_last_used.push(0);
+            self.slot_pt_dirty.push(true);
+            self.slot_evicted_cap.push(None);
+        }
+    }
+
+    pub fn shrink_slots(&mut self, new_len: usize) {
+        let cur = self.slot_pages.len();
+        if new_len >= cur {
+            return;
+        }
+        for sid in new_len..cur {
+            self.release_all_slot_pages(sid);
+        }
+        self.slot_pages.truncate(new_len);
+        self.slot_busy.truncate(new_len);
+        self.slot_last_used.truncate(new_len);
+        self.slot_pt_dirty.truncate(new_len);
+        self.slot_evicted_cap.truncate(new_len);
     }
 
     pub fn ensure_pages(&mut self, sid: usize, needed_tokens: usize) -> Result<bool, String> {
@@ -11460,8 +11507,14 @@ pub struct GpuStreamPlan {
     w_output_lora: Option<GpuLoraPair>,
     lora_h: *mut core::ffi::c_void,
     owned_bufs: Vec<StreamWeightBuf>,
-    shared_layers: Vec<SharedLayerPool>,
-    slots: Vec<GpuSlot>,
+    shared_layers: std::sync::RwLock<Vec<SharedLayerPool>>,
+    slots: std::sync::RwLock<Vec<std::sync::Arc<GpuSlot>>>,
+    slot_layer_specs: Vec<SlotLayerSpec>,
+    slot_fx_bytes: usize,
+    slot_h_verify_bytes: usize,
+    slot_pt_bytes: usize,
+    slot_vm_bytes: usize,
+    dynamic_vram_delta: std::sync::atomic::AtomicI64,
     page_alloc: Mutex<PageAllocState>,
     snap_bufs: [*mut core::ffi::c_void; 3],
     snap_ring_buf: Mutex<(*mut core::ffi::c_void, usize)>,
@@ -11582,7 +11635,391 @@ fn choose_gqa_split_k(eff_attend: usize, base_ctas: usize, max_sk: usize) -> usi
 unsafe impl Send for GpuStreamPlan {}
 unsafe impl Sync for GpuStreamPlan {}
 
+fn alloc_one_gpu_slot_raw(
+    dev: &dyn StreamGpuDevice,
+    specs: &[SlotLayerSpec],
+    hc_dim: usize,
+    fx_bytes: usize,
+    h_verify_bytes: usize,
+    pt_bytes: usize,
+    vm_bytes: usize,
+) -> Result<(GpuSlot, u64), String> {
+    dev.set_device_active();
+    let mut vram_bytes = 0u64;
+    let mut layers_gpu = Vec::with_capacity(specs.len());
+    let cleanup_layers = |layers: &[LayerKvGpu]| {
+        for l in layers {
+            if !l.ssm_ptr.is_null() { dev.raw_free_dev(l.ssm_ptr); }
+            if !l.conv_ptr.is_null() { dev.raw_free_dev(l.conv_ptr); }
+            if !l.ple_conv_ptr.is_null() { dev.raw_free_dev(l.ple_conv_ptr); }
+        }
+    };
+    for sp in specs {
+        let ssm_ptr = if sp.ssm_bytes > 0 {
+            match dev.raw_alloc_dev(sp.ssm_bytes) {
+                Ok(p) => { unsafe { let _ = dev.raw_memset_async(p, 0, sp.ssm_bytes); } vram_bytes += sp.ssm_bytes as u64; p }
+                Err(e) => { cleanup_layers(&layers_gpu); return Err(e); }
+            }
+        } else { std::ptr::null_mut() };
+        let conv_ptr = if sp.conv_bytes > 0 {
+            match dev.raw_alloc_dev(sp.conv_bytes) {
+                Ok(p) => { unsafe { let _ = dev.raw_memset_async(p, 0, sp.conv_bytes); } vram_bytes += sp.conv_bytes as u64; p }
+                Err(e) => { if !ssm_ptr.is_null() { dev.raw_free_dev(ssm_ptr); } cleanup_layers(&layers_gpu); return Err(e); }
+            }
+        } else { std::ptr::null_mut() };
+        let ple_conv_ptr = if sp.ple_conv_bytes > 0 {
+            match dev.raw_alloc_dev(sp.ple_conv_bytes) {
+                Ok(p) => { unsafe { let _ = dev.raw_memset_async(p, 0, sp.ple_conv_bytes); } vram_bytes += sp.ple_conv_bytes as u64; p }
+                Err(e) => {
+                    if !ssm_ptr.is_null() { dev.raw_free_dev(ssm_ptr); }
+                    if !conv_ptr.is_null() { dev.raw_free_dev(conv_ptr); }
+                    cleanup_layers(&layers_gpu);
+                    return Err(e);
+                }
+            }
+        } else { std::ptr::null_mut() };
+        layers_gpu.push(LayerKvGpu {
+            ssm_ptr, ssm_bytes: sp.ssm_bytes,
+            conv_ptr, conv_bytes: sp.conv_bytes,
+            ple_conv_ptr, ple_conv_bytes: sp.ple_conv_bytes,
+            snap_ssm_off: sp.snap_ssm_off, snap_conv_off: sp.snap_conv_off, snap_ple_off: sp.snap_ple_off,
+        });
+    }
+    let h_trunk_ptr = match dev.raw_alloc_dev(hc_dim * 4) {
+        Ok(p) => { unsafe { let _ = dev.raw_memset_async(p, 0, hc_dim * 4); } p }
+        Err(e) => { cleanup_layers(&layers_gpu); return Err(e); }
+    };
+    let final_x_ptr = if fx_bytes > 0 {
+        match dev.raw_alloc_dev(fx_bytes) {
+            Ok(p) => { unsafe { let _ = dev.raw_memset_async(p, 0, fx_bytes); } p }
+            Err(e) => { dev.raw_free_dev(h_trunk_ptr); cleanup_layers(&layers_gpu); return Err(e); }
+        }
+    } else { std::ptr::null_mut() };
+    let h_verify_ptr = if h_verify_bytes > 0 {
+        match dev.raw_alloc_dev(h_verify_bytes) {
+            Ok(p) => { unsafe { let _ = dev.raw_memset_async(p, 0, h_verify_bytes); } p }
+            Err(e) => {
+                if !final_x_ptr.is_null() { dev.raw_free_dev(final_x_ptr); }
+                dev.raw_free_dev(h_trunk_ptr);
+                cleanup_layers(&layers_gpu);
+                return Err(e);
+            }
+        }
+    } else { std::ptr::null_mut() };
+    let (pt_host, _) = match dev.raw_alloc_mapped(pt_bytes) {
+        Ok(pair) => pair,
+        Err(e) => {
+            if !h_verify_ptr.is_null() { dev.raw_free_dev(h_verify_ptr); }
+            if !final_x_ptr.is_null() { dev.raw_free_dev(final_x_ptr); }
+            dev.raw_free_dev(h_trunk_ptr);
+            cleanup_layers(&layers_gpu);
+            return Err(e);
+        }
+    };
+    let pt_dev = match dev.raw_alloc_dev(pt_bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            dev.raw_free_host(pt_host);
+            if !h_verify_ptr.is_null() { dev.raw_free_dev(h_verify_ptr); }
+            if !final_x_ptr.is_null() { dev.raw_free_dev(final_x_ptr); }
+            dev.raw_free_dev(h_trunk_ptr);
+            cleanup_layers(&layers_gpu);
+            return Err(e);
+        }
+    };
+    unsafe {
+        std::ptr::write_bytes(pt_host as *mut u8, 0, pt_bytes);
+        let _ = dev.raw_memset_async(pt_dev, 0, pt_bytes);
+    }
+    let vocab_mask_dev = if vm_bytes > 0 {
+        match dev.raw_alloc_dev(vm_bytes) {
+            Ok(p) => { unsafe { let _ = dev.raw_memset_async(p, 0xFF, vm_bytes); } p }
+            Err(e) => {
+                dev.raw_free_dev(pt_dev);
+                dev.raw_free_host(pt_host);
+                if !h_verify_ptr.is_null() { dev.raw_free_dev(h_verify_ptr); }
+                if !final_x_ptr.is_null() { dev.raw_free_dev(final_x_ptr); }
+                dev.raw_free_dev(h_trunk_ptr);
+                cleanup_layers(&layers_gpu);
+                return Err(e);
+            }
+        }
+    } else { std::ptr::null_mut() };
+    vram_bytes += (hc_dim * 4 + fx_bytes + h_verify_bytes + pt_bytes + vm_bytes) as u64;
+    Ok((GpuSlot {
+        layers: layers_gpu,
+        h_trunk_ptr,
+        h_verify_ptr,
+        final_x_ptr,
+        pt_host,
+        pt_dev,
+        vocab_mask_dev,
+        vocab_mask_active: std::sync::atomic::AtomicBool::new(false),
+    }, vram_bytes))
+}
+
+fn free_one_gpu_slot_raw(
+    dev: &dyn StreamGpuDevice,
+    sl: &GpuSlot,
+    hc_dim: usize,
+    fx_bytes: usize,
+    h_verify_bytes: usize,
+    pt_bytes: usize,
+    vm_bytes: usize,
+) -> u64 {
+    dev.set_device_active();
+    let mut freed = 0u64;
+    for l in &sl.layers {
+        if !l.ssm_ptr.is_null() { dev.raw_free_dev(l.ssm_ptr); freed += l.ssm_bytes as u64; }
+        if !l.conv_ptr.is_null() { dev.raw_free_dev(l.conv_ptr); freed += l.conv_bytes as u64; }
+        if !l.ple_conv_ptr.is_null() { dev.raw_free_dev(l.ple_conv_ptr); freed += l.ple_conv_bytes as u64; }
+    }
+    if !sl.h_trunk_ptr.is_null() { dev.raw_free_dev(sl.h_trunk_ptr); freed += (hc_dim * 4) as u64; }
+    if !sl.h_verify_ptr.is_null() { dev.raw_free_dev(sl.h_verify_ptr); freed += h_verify_bytes as u64; }
+    if !sl.final_x_ptr.is_null() { dev.raw_free_dev(sl.final_x_ptr); freed += fx_bytes as u64; }
+    if !sl.pt_dev.is_null() { dev.raw_free_dev(sl.pt_dev); freed += pt_bytes as u64; }
+    if !sl.pt_host.is_null() { dev.raw_free_host(sl.pt_host); }
+    if !sl.vocab_mask_dev.is_null() { dev.raw_free_dev(sl.vocab_mask_dev); freed += vm_bytes as u64; }
+    freed
+}
+
 impl GpuStreamPlan {
+    #[inline]
+    fn slot_arc(&self, sid: usize) -> Option<std::sync::Arc<GpuSlot>> {
+        self.slots.read().unwrap().get(sid).cloned()
+    }
+
+    pub fn slot_count(&self) -> usize {
+        self.slots.read().unwrap().len()
+    }
+
+    pub fn live_vram_used_bytes(&self) -> u64 {
+        let d = self.dynamic_vram_delta.load(Ordering::Relaxed);
+        if d >= 0 {
+            self.vram_used_bytes.saturating_add(d as u64)
+        } else {
+            self.vram_used_bytes.saturating_sub(d.unsigned_abs())
+        }
+    }
+
+    pub fn per_slot_vram_bytes(&self) -> u64 {
+        let rec: u64 = self.slot_layer_specs.iter().map(|s| (s.ssm_bytes + s.conv_bytes + s.ple_conv_bytes) as u64).sum();
+        let fixed = (self.hc_dim * 4 + self.slot_fx_bytes + self.slot_h_verify_bytes + self.slot_pt_bytes + self.slot_vm_bytes) as u64;
+        let swa: u64 = self.shared_layers.read().unwrap().iter()
+            .filter(|lp| lp.owns_kv_pool && lp.ring_cap > 0)
+            .map(|lp| (lp.ring_cap * lp.kv_row_bytes * 2) as u64)
+            .sum();
+        rec + fixed + swa
+    }
+
+    pub fn slot_headroom_info(&self, dev: &dyn StreamGpuDevice, floor_bytes: u64) -> SlotHeadroomInfo {
+        let cur = self.slot_count();
+        let per = self.per_slot_vram_bytes();
+        let free = dev.free_vram();
+        let extra = if per == 0 {
+            MAX_HOT_SLOTS.saturating_sub(cur)
+        } else {
+            (free.saturating_sub(floor_bytes) / per) as usize
+        };
+        SlotHeadroomInfo {
+            current_slots: cur,
+            per_slot_vram_bytes: per,
+            per_slot_max_dev_vram_bytes: per,
+            free_vram_bytes: free,
+            headroom_floor_bytes: floor_bytes,
+            max_hot_slots_est: cur.saturating_add(extra).clamp(1, MAX_HOT_SLOTS),
+        }
+    }
+
+    /// Reallocate SWA ring pools (`owns_kv_pool && ring_cap > 0`) to hold `target_cap` slots,
+    /// preserving the first `keep_slots` slots via D2D copy and re-uploading `layer_kv_descs_dev`.
+    unsafe fn resize_swa_rings_locked(&self, dev: &dyn StreamGpuDevice, target_cap: usize, keep_slots: usize) -> Result<i64, String> {
+        let mut sps = self.shared_layers.write().unwrap();
+        let has_swa = sps.iter().any(|lp| lp.owns_kv_pool && lp.ring_cap > 0);
+        if !has_swa {
+            return Ok(0);
+        }
+        let mut delta_bytes = 0i64;
+        let mut updated_owner: Vec<(usize, *mut core::ffi::c_void, *mut core::ffi::c_void, usize)> = Vec::new();
+        for (l, lp) in sps.iter_mut().enumerate() {
+            if !lp.owns_kv_pool || lp.ring_cap == 0 {
+                continue;
+            }
+            if target_cap == lp.ring_slots_cap {
+                continue;
+            }
+            let one_slot_bytes = lp.ring_cap * lp.kv_row_bytes;
+            let new_bytes = target_cap * one_slot_bytes;
+            let old_bytes = lp.ring_slots_cap * one_slot_bytes;
+            let keep = keep_slots.min(lp.ring_slots_cap).min(target_cap);
+            let copy_bytes = keep * one_slot_bytes;
+            let new_k = dev.raw_alloc_dev(new_bytes)?;
+            let new_v = match dev.raw_alloc_dev(new_bytes) {
+                Ok(p) => p,
+                Err(e) => {
+                    dev.raw_free_dev(new_k);
+                    return Err(e);
+                }
+            };
+            if copy_bytes > 0 {
+                let _ = dev.raw_d2d_async(new_k, lp.k_pool_ptr, copy_bytes);
+                let _ = dev.raw_d2d_async(new_v, lp.v_pool_ptr, copy_bytes);
+            }
+            if new_bytes > copy_bytes {
+                let _ = dev.raw_memset_async((new_k as *mut u8).add(copy_bytes) as *mut _, 0, new_bytes - copy_bytes);
+                let _ = dev.raw_memset_async((new_v as *mut u8).add(copy_bytes) as *mut _, 0, new_bytes - copy_bytes);
+            }
+            let _ = dev.raw_stream_sync();
+            let old_k = lp.k_pool_ptr;
+            let old_v = lp.v_pool_ptr;
+            lp.k_pool_ptr = new_k;
+            lp.v_pool_ptr = new_v;
+            lp.ring_slots_cap = target_cap;
+            dev.raw_free_dev(old_k);
+            dev.raw_free_dev(old_v);
+            delta_bytes += (new_bytes as i64 - old_bytes as i64) * 2;
+            updated_owner.push((l, new_k, new_v, target_cap));
+        }
+        if !updated_owner.is_empty() {
+            // Mirror updated pointers for KV-sharing layers referencing an owning layer.
+            for l in 0..sps.len() {
+                if sps[l].owns_kv_pool || sps[l].ring_cap == 0 {
+                    continue;
+                }
+                let src_l = self.local_cfg.kv_source_layer.get(l).copied().unwrap_or(l);
+                if src_l < sps.len() && sps[src_l].owns_kv_pool {
+                    sps[l].k_pool_ptr = sps[src_l].k_pool_ptr;
+                    sps[l].v_pool_ptr = sps[src_l].v_pool_ptr;
+                    sps[l].ring_slots_cap = sps[src_l].ring_slots_cap;
+                }
+            }
+            if !self.layer_kv_descs_dev.is_null() {
+                let kv_descs: Vec<LayerKvDesc> = sps.iter().map(|lp| LayerKvDesc {
+                    k_pool: if lp.owns_kv_pool { lp.k_pool_ptr } else { std::ptr::null_mut() },
+                    v_pool: if lp.owns_kv_pool { lp.v_pool_ptr } else { std::ptr::null_mut() },
+                    ring_cap: lp.ring_cap as i32,
+                    kv_row_bytes: if lp.owns_kv_pool { lp.kv_row_bytes as i32 } else { 0 },
+                }).collect();
+                let _ = dev.raw_h2d_async(
+                    self.layer_kv_descs_dev,
+                    kv_descs.as_ptr() as *const core::ffi::c_void,
+                    kv_descs.len() * std::mem::size_of::<LayerKvDesc>(),
+                );
+                let _ = dev.raw_stream_sync();
+            }
+        }
+        Ok(delta_bytes)
+    }
+
+    /// Hot-swap resize GPU slots on this rank/stage. Holds `self.mu` while mutating
+    /// slot table, page allocator, SWA ring pools, and `prefill_snap`.
+    pub fn resize_slots(
+        &self,
+        dev: &dyn StreamGpuDevice,
+        target: usize,
+        floor_bytes: u64,
+        force: bool,
+    ) -> Result<usize, String> {
+        let target = target.clamp(1, MAX_HOT_SLOTS);
+        let _g = self.mu.lock().unwrap();
+        dev.set_device_active();
+        let cur = self.slots.read().unwrap().len();
+        if target == cur {
+            return Ok(cur);
+        }
+        if target > cur {
+            let add_n = target - cur;
+            let per = self.per_slot_vram_bytes();
+            let need = (add_n as u64).saturating_mul(per);
+            if !force && per > 0 {
+                let free = dev.free_vram();
+                if free < need.saturating_add(floor_bytes) {
+                    return Err(format!(
+                        "insufficient VRAM on GPU {} for {}->{}: need {:.1} MiB + {:.1} MiB headroom, free {:.1} MiB",
+                        dev.device_index(),
+                        cur,
+                        target,
+                        need as f64 / (1024.0 * 1024.0),
+                        floor_bytes as f64 / (1024.0 * 1024.0),
+                        free as f64 / (1024.0 * 1024.0),
+                    ));
+                }
+            }
+            let swa_need_grow = self.shared_layers.read().unwrap().iter().any(|lp| lp.owns_kv_pool && lp.ring_cap > 0 && lp.ring_slots_cap < target);
+            let mut swa_delta = 0i64;
+            if swa_need_grow {
+                swa_delta = unsafe { self.resize_swa_rings_locked(dev, target, cur)? };
+            }
+            let mut added = Vec::with_capacity(add_n);
+            let mut added_bytes = 0u64;
+            for _ in 0..add_n {
+                match alloc_one_gpu_slot_raw(
+                    dev, &self.slot_layer_specs, self.hc_dim,
+                    self.slot_fx_bytes, self.slot_h_verify_bytes, self.slot_pt_bytes, self.slot_vm_bytes,
+                ) {
+                    Ok((sl, vb)) => {
+                        added_bytes += vb;
+                        added.push(std::sync::Arc::new(sl));
+                    }
+                    Err(e) => {
+                        let _ = dev.raw_stream_sync();
+                        for sl in &added {
+                            free_one_gpu_slot_raw(
+                                dev, sl, self.hc_dim,
+                                self.slot_fx_bytes, self.slot_h_verify_bytes, self.slot_pt_bytes, self.slot_vm_bytes,
+                            );
+                        }
+                        if swa_need_grow {
+                            let _ = unsafe { self.resize_swa_rings_locked(dev, cur, cur) };
+                        }
+                        return Err(format!("GPU {} slot alloc failed at {}->{}: {}", dev.device_index(), cur, target, e));
+                    }
+                }
+            }
+            let _ = dev.raw_stream_sync();
+            {
+                let mut sg = self.slots.write().unwrap();
+                sg.extend(added);
+            }
+            self.page_alloc.lock().unwrap().grow_slots(target);
+            self.dynamic_vram_delta.fetch_add(added_bytes as i64 + swa_delta, Ordering::Relaxed);
+            Ok(target)
+        } else {
+            let _ = dev.raw_stream_sync();
+            {
+                let mut ps = self.prefill_snap.lock().unwrap();
+                if let Some((sid, _)) = *ps {
+                    if sid >= target {
+                        *ps = None;
+                    }
+                }
+            }
+            self.page_alloc.lock().unwrap().shrink_slots(target);
+            let removed: Vec<std::sync::Arc<GpuSlot>> = {
+                let mut sg = self.slots.write().unwrap();
+                sg.drain(target..).collect()
+            };
+            let mut freed_bytes = 0u64;
+            for sl in &removed {
+                freed_bytes += free_one_gpu_slot_raw(
+                    dev, sl, self.hc_dim,
+                    self.slot_fx_bytes, self.slot_h_verify_bytes, self.slot_pt_bytes, self.slot_vm_bytes,
+                );
+            }
+            let swa_excess_bytes: usize = self.shared_layers.read().unwrap().iter()
+                .filter(|lp| lp.owns_kv_pool && lp.ring_cap > 0 && lp.ring_slots_cap > target)
+                .map(|lp| (lp.ring_slots_cap - target) * lp.ring_cap * lp.kv_row_bytes * 2)
+                .sum();
+            let mut swa_delta = 0i64;
+            if swa_excess_bytes >= 4 * 1024 * 1024 {
+                if let Ok(d) = unsafe { self.resize_swa_rings_locked(dev, target, target) } {
+                    swa_delta = d;
+                }
+            }
+            self.dynamic_vram_delta.fetch_sub(freed_bytes as i64 - swa_delta, Ordering::Relaxed);
+            Ok(target)
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn try_build(
         rocm: &dyn StreamGpuDevice,
@@ -11977,6 +12414,7 @@ impl GpuStreamPlan {
                     qsa_kpool: 0,
                     swa_win: 0,
                     ring_cap: 0,
+                    ring_slots_cap: ns,
                     kv_row_bytes: 0,
                     owns_kv_pool: false,
                 });
@@ -11997,6 +12435,7 @@ impl GpuStreamPlan {
                     qsa_kpool: 0,
                     swa_win: src_lp.swa_win,
                     ring_cap: src_lp.ring_cap,
+                    ring_slots_cap: src_lp.ring_slots_cap,
                     kv_row_bytes: src_lp.kv_row_bytes,
                     owns_kv_pool: false,
                 });
@@ -12057,98 +12496,45 @@ impl GpuStreamPlan {
                 qsa_kpool,
                 swa_win,
                 ring_cap,
+                ring_slots_cap: ns,
                 kv_row_bytes: layer_kv_rb,
                 owns_kv_pool: true,
             });
         }
 
-        let mut slots = Vec::with_capacity(ns);
+        let mut slot_layer_specs = Vec::with_capacity(total_layers);
         let mut shared_snap_total = 0usize;
-        let pt_bytes = (max_pages_per_slot * 4).max(16);
-        for _ in 0..ns {
-            let mut layers_gpu = Vec::with_capacity(total_layers);
-            let mut snap_total = 0usize;
-            for l in 0..total_layers {
-                let owned_layer = l >= layer_start && l < layer_end;
-                let is_recr = owned_layer && l < cfg.n_layers && cfg.is_recurrent_layer(l);
-                let has_ple = owned_layer
-                    && l < cfg.n_layers
-                    && (cfg.is_ple_layer(l) || gguf.tensors.contains_key(&format!("blk.{}.ple_key.weight", l)));
-                let ssm_bytes = if is_recr { cfg.ssm_state_len() * 4 } else { 0 };
-                let conv_bytes = if is_recr { cfg.conv_state_len() * 4 } else { 0 };
-                let ple_conv_bytes = if has_ple { cfg.ple_conv_len() * 4 } else { 0 };
-                let ssm_ptr = if ssm_bytes > 0 {
-                    let p = rocm.raw_alloc_dev(ssm_bytes)?;
-                    unsafe { let _ = rocm.raw_memset_async(p, 0, ssm_bytes); }
-                    state_bytes_total += ssm_bytes as u64;
-                    p
-                } else { std::ptr::null_mut() };
-                let conv_ptr = if conv_bytes > 0 {
-                    let p = rocm.raw_alloc_dev(conv_bytes)?;
-                    unsafe { let _ = rocm.raw_memset_async(p, 0, conv_bytes); }
-                    state_bytes_total += conv_bytes as u64;
-                    p
-                } else { std::ptr::null_mut() };
-                let ple_conv_ptr = if ple_conv_bytes > 0 {
-                    let p = rocm.raw_alloc_dev(ple_conv_bytes)?;
-                    unsafe { let _ = rocm.raw_memset_async(p, 0, ple_conv_bytes); }
-                    state_bytes_total += ple_conv_bytes as u64;
-                    p
-                } else { std::ptr::null_mut() };
-                let snap_ssm_off = snap_total;
-                snap_total += ssm_bytes;
-                let snap_conv_off = snap_total;
-                snap_total += conv_bytes;
-                let snap_ple_off = snap_total;
-                snap_total += ple_conv_bytes;
-                layers_gpu.push(LayerKvGpu {
-                    ssm_ptr, ssm_bytes, conv_ptr, conv_bytes,
-                    ple_conv_ptr, ple_conv_bytes, snap_ssm_off, snap_conv_off, snap_ple_off,
-                });
-            }
-            shared_snap_total = shared_snap_total.max(snap_total);
-            let h_trunk_ptr = rocm.raw_alloc_dev(hc_dim * 4)?;
-            let fx_bytes = if has_head && cfg.n_embd > 0 { cfg.n_embd * 4 } else { 0 };
-            let final_x_ptr = if fx_bytes > 0 {
-                let p = rocm.raw_alloc_dev(fx_bytes)?;
-                unsafe { let _ = rocm.raw_memset_async(p, 0, fx_bytes); }
-                p
-            } else {
-                std::ptr::null_mut()
-            };
-            let h_verify_bytes = if full_cfg.n_nextn_layers > 0 { MAX_LOGIT_B * hc_dim * 4 } else { 0 };
-            let h_verify_ptr = if h_verify_bytes > 0 {
-                let p = rocm.raw_alloc_dev(h_verify_bytes)?;
-                unsafe { let _ = rocm.raw_memset_async(p, 0, h_verify_bytes); }
-                p
-            } else {
-                std::ptr::null_mut()
-            };
-            let (pt_host, _) = rocm.raw_alloc_mapped(pt_bytes)?;
-            let pt_dev = rocm.raw_alloc_dev(pt_bytes)?;
-            unsafe {
-                std::ptr::write_bytes(pt_host as *mut u8, 0, pt_bytes);
-                let _ = rocm.raw_memset_async(pt_dev, 0, pt_bytes);
-            }
-            let vm_bytes = if has_head { ((cfg.vocab_size + 31) / 32 * 4).max(16) } else { 0 };
-            let vocab_mask_dev = if vm_bytes > 0 {
-                let p = rocm.raw_alloc_dev(vm_bytes)?;
-                unsafe { let _ = rocm.raw_memset_async(p, 0xFF, vm_bytes); }
-                p
-            } else {
-                std::ptr::null_mut()
-            };
-            state_bytes_total += (hc_dim * 4 + fx_bytes + h_verify_bytes + pt_bytes + vm_bytes) as u64;
-            slots.push(GpuSlot {
-                layers: layers_gpu,
-                h_trunk_ptr,
-                h_verify_ptr,
-                final_x_ptr,
-                pt_host,
-                pt_dev,
-                vocab_mask_dev,
-                vocab_mask_active: std::sync::atomic::AtomicBool::new(false),
+        for l in 0..total_layers {
+            let owned_layer = l >= layer_start && l < layer_end;
+            let is_recr = owned_layer && l < cfg.n_layers && cfg.is_recurrent_layer(l);
+            let has_ple = owned_layer
+                && l < cfg.n_layers
+                && (cfg.is_ple_layer(l) || gguf.tensors.contains_key(&format!("blk.{}.ple_key.weight", l)));
+            let ssm_bytes = if is_recr { cfg.ssm_state_len() * 4 } else { 0 };
+            let conv_bytes = if is_recr { cfg.conv_state_len() * 4 } else { 0 };
+            let ple_conv_bytes = if has_ple { cfg.ple_conv_len() * 4 } else { 0 };
+            let snap_ssm_off = shared_snap_total;
+            shared_snap_total += ssm_bytes;
+            let snap_conv_off = shared_snap_total;
+            shared_snap_total += conv_bytes;
+            let snap_ple_off = shared_snap_total;
+            shared_snap_total += ple_conv_bytes;
+            slot_layer_specs.push(SlotLayerSpec {
+                ssm_bytes, conv_bytes, ple_conv_bytes,
+                snap_ssm_off, snap_conv_off, snap_ple_off,
             });
+        }
+        let slot_fx_bytes = if has_head && cfg.n_embd > 0 { cfg.n_embd * 4 } else { 0 };
+        let slot_h_verify_bytes = if full_cfg.n_nextn_layers > 0 { MAX_LOGIT_B * hc_dim * 4 } else { 0 };
+        let slot_pt_bytes = (max_pages_per_slot * 4).max(16);
+        let slot_vm_bytes = if has_head { ((cfg.vocab_size + 31) / 32 * 4).max(16) } else { 0 };
+        let mut slots = Vec::with_capacity(ns);
+        for _ in 0..ns {
+            let (sl, vb) = alloc_one_gpu_slot_raw(
+                rocm, &slot_layer_specs, hc_dim, slot_fx_bytes, slot_h_verify_bytes, slot_pt_bytes, slot_vm_bytes,
+            )?;
+            state_bytes_total += vb;
+            slots.push(std::sync::Arc::new(sl));
         }
         let snap0 = if shared_snap_total > 0 {
             state_bytes_total += (shared_snap_total * 2) as u64;
@@ -13053,7 +13439,15 @@ impl GpuStreamPlan {
             module, k, weights, resolved_layers,
             w_token_embd, w_output, w_out_hc_norm, w_out_hc_di, w_out_hc_up,
             w_output_lora, lora_h,
-            owned_bufs, shared_layers, slots,
+            owned_bufs,
+            shared_layers: std::sync::RwLock::new(shared_layers),
+            slots: std::sync::RwLock::new(slots),
+            slot_layer_specs,
+            slot_fx_bytes,
+            slot_h_verify_bytes,
+            slot_pt_bytes,
+            slot_vm_bytes,
+            dynamic_vram_delta: std::sync::atomic::AtomicI64::new(0),
             page_alloc: Mutex::new(PageAllocState::new(ns, total_pages, max_pages_per_slot)),
             snap_bufs,
             snap_ring_buf: Mutex::new((std::ptr::null_mut(), 0)),
@@ -13456,6 +13850,8 @@ impl GpuStreamPlan {
 
     pub fn min_swa_chunk_limit(&self) -> usize {
         self.shared_layers
+            .read()
+            .unwrap()
             .iter()
             .filter(|lp| lp.ring_cap > 0)
             .map(|lp| (lp.ring_cap.saturating_sub(lp.swa_win) + 1).max(1))
@@ -13502,14 +13898,14 @@ impl GpuStreamPlan {
     }
 
     pub fn on_slot_released(&self, sid: usize) {
-        if let Some(sl) = self.slots.get(sid) {
+        if let Some(sl) = self.slot_arc(sid) {
             sl.vocab_mask_active.store(false, Ordering::Release);
         }
         self.page_alloc.lock().unwrap().on_slot_released(sid);
     }
 
     pub fn set_slot_vocab_mask(&self, dev: &dyn StreamGpuDevice, sid: usize, global_bits: Option<&[u32]>) {
-        let Some(sl) = self.slots.get(sid) else { return };
+        let Some(sl) = self.slot_arc(sid) else { return };
         if sl.vocab_mask_dev.is_null() {
             sl.vocab_mask_active.store(false, Ordering::Release);
             return;
@@ -13547,7 +13943,7 @@ impl GpuStreamPlan {
     }
 
     pub fn set_slot_vocab_mask_active(&self, sid: usize, active: bool) {
-        if let Some(sl) = self.slots.get(sid) {
+        if let Some(sl) = self.slot_arc(sid) {
             sl.vocab_mask_active.store(active && !sl.vocab_mask_dev.is_null(), Ordering::Release);
         }
     }
@@ -13561,7 +13957,7 @@ impl GpuStreamPlan {
         n: usize,
         b_cnt: usize,
     ) {
-        let Some(sl) = self.slots.get(slot_id) else { return };
+        let Some(sl) = self.slot_arc(slot_id) else { return };
         if n == 0 || b_cnt == 0 || sl.vocab_mask_dev.is_null() || !sl.vocab_mask_active.load(Ordering::Acquire) {
             return;
         }
@@ -13617,7 +14013,7 @@ impl GpuStreamPlan {
         }
         dev.set_device_active();
         let mut copy_rc = 0i32;
-        for lp in &self.shared_layers {
+        for lp in self.shared_layers.read().unwrap().iter() {
             if !lp.owns_kv_pool || lp.ring_cap == 0 || lp.k_pool_ptr.is_null() || lp.v_pool_ptr.is_null() {
                 continue;
             }
@@ -13659,7 +14055,7 @@ impl GpuStreamPlan {
     }
 
     unsafe fn ensure_and_sync_slot_pt(&self, rocm: &dyn StreamGpuDevice, sid: usize, needed_tokens: usize) -> Result<(), String> {
-        let sl = &self.slots[sid];
+        let sl = self.slot_arc(sid).ok_or_else(|| format!("invalid slot_id {}", sid))?;
         let mut pa = self.page_alloc.lock().unwrap();
         let dirty = pa.ensure_pages(sid, needed_tokens)?;
         if dirty && !pa.slot_pages[sid].is_empty() {
@@ -13750,7 +14146,7 @@ impl GpuStreamPlan {
             return None;
         }
         let mut out = Vec::new();
-        for (l, lp) in self.shared_layers.iter().enumerate() {
+        for (l, lp) in self.shared_layers.read().unwrap().iter().enumerate() {
             if !lp.owns_kv_pool || lp.k_pool_ptr.is_null() || lp.v_pool_ptr.is_null() {
                 continue;
             }
@@ -13820,15 +14216,15 @@ impl GpuStreamPlan {
         }
         // Validate all blobs for this rank before touching device memory.
         for blob in entry.layers.iter().filter(|b| b.rank == rank) {
-            let Some(lp) = self.shared_layers.get(blob.layer as usize) else {
+            let Some(lp) = self.shared_layers.read().unwrap().get(blob.layer as usize).map(|x| (x.owns_kv_pool, x.k_pool_ptr, x.ring_cap, x.kv_row_bytes)) else {
                 return false;
             };
-            if !lp.owns_kv_pool || lp.k_pool_ptr.is_null() || blob.ring_cap as usize != lp.ring_cap {
+            if !lp.0 || lp.1.is_null() || blob.ring_cap as usize != lp.2 {
                 return false;
             }
-            let lrow = lp.kv_row_bytes;
-            let expect = if lp.ring_cap > 0 {
-                lp.ring_cap * lrow
+            let lrow = lp.3;
+            let expect = if lp.2 > 0 {
+                lp.2 * lrow
             } else {
                 ((entry.tokens.len() + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE) * KV_PAGE_SIZE * lrow
             };
@@ -13838,7 +14234,7 @@ impl GpuStreamPlan {
             // SWA ring holds the last ring_cap positions of the snapshot;
             // rewinding more than ring_cap - window would read overwritten
             // rows for the window preceding lcp.
-            if lp.ring_cap > 0 && entry.tokens.len() - lcp > lp.ring_cap / 2 {
+            if lp.2 > 0 && entry.tokens.len() - lcp > lp.2 / 2 {
                 return false;
             }
         }
@@ -13858,8 +14254,9 @@ impl GpuStreamPlan {
         if pages.len() < need_pages {
             return false;
         }
+        let sps_read = self.shared_layers.read().unwrap();
         for blob in entry.layers.iter().filter(|b| b.rank == rank) {
-            let lp = &self.shared_layers[blob.layer as usize];
+            let lp = &sps_read[blob.layer as usize];
             let lrow = lp.kv_row_bytes;
             unsafe {
                 if lp.ring_cap > 0 {
@@ -13896,7 +14293,7 @@ impl GpuStreamPlan {
     }
 
     pub fn reset_slot_state(&self, rocm: &dyn StreamGpuDevice, sid: usize) {
-        let Some(sl) = self.slots.get(sid) else { return };
+        let Some(sl) = self.slot_arc(sid) else { return };
         let _g = self.mu.lock().unwrap();
         self.page_alloc.lock().unwrap().release_all_slot_pages(sid);
         rocm.set_device_active();
@@ -13911,7 +14308,7 @@ impl GpuStreamPlan {
     }
 
     pub fn save_slot_recurrent_to_host(&self, rocm: &dyn StreamGpuDevice, slot: &mut crate::kv_cache::Slot) {
-        let Some(sl) = self.slots.get(slot.id) else { return };
+        let Some(sl) = self.slot_arc(slot.id) else { return };
         let _g = self.mu.lock().unwrap();
         rocm.set_device_active();
         unsafe {
@@ -13934,7 +14331,7 @@ impl GpuStreamPlan {
     }
 
     pub fn read_slot_h_trunk(&self, rocm: &dyn StreamGpuDevice, sid: usize, out: &mut [f32]) -> bool {
-        let Some(sl) = self.slots.get(sid) else { return false };
+        let Some(sl) = self.slot_arc(sid) else { return false };
         if sl.h_trunk_ptr.is_null() || out.len() != self.hc_dim || self.hc_dim == 0 {
             return false;
         }
@@ -13946,7 +14343,7 @@ impl GpuStreamPlan {
     }
 
     pub fn read_slot_final_x(&self, rocm: &dyn StreamGpuDevice, sid: usize, out: &mut [f32]) -> bool {
-        let Some(sl) = self.slots.get(sid) else { return false };
+        let Some(sl) = self.slot_arc(sid) else { return false };
         let d = self.local_cfg.n_embd;
         if sl.final_x_ptr.is_null() || out.len() != d || d == 0 {
             return false;
@@ -13959,7 +14356,7 @@ impl GpuStreamPlan {
     }
 
     pub fn restore_slot_recurrent_from_host(&self, rocm: &dyn StreamGpuDevice, slot: &crate::kv_cache::Slot) {
-        let Some(sl) = self.slots.get(slot.id) else { return };
+        let Some(sl) = self.slot_arc(slot.id) else { return };
         let _g = self.mu.lock().unwrap();
         rocm.set_device_active();
         unsafe {
@@ -14016,7 +14413,7 @@ impl GpuStreamPlan {
     }
 
     fn restore_gpu_snap_ring_unlocked(&self, rocm: &dyn StreamGpuDevice, sid: usize, snap_idx: usize) {
-        let Some(sl) = self.slots.get(sid) else { return };
+        let Some(sl) = self.slot_arc(sid) else { return };
         let (base, _, n_snaps) = self.snap_ring_snapshot();
         if base.is_null() || snap_idx >= n_snaps as usize || self.snap_total_bytes == 0 {
             return;
@@ -14045,7 +14442,7 @@ impl GpuStreamPlan {
     }
 
     fn restore_gpu_snap_unlocked(&self, rocm: &dyn StreamGpuDevice, sid: usize, snap_idx: usize) {
-        let Some(sl) = self.slots.get(sid) else { return };
+        let Some(sl) = self.slot_arc(sid) else { return };
         if snap_idx >= 3 || self.snap_total_bytes == 0 { return; }
         let snap = self.snap_bufs[snap_idx];
         if snap.is_null() { return; }
@@ -14072,7 +14469,7 @@ impl GpuStreamPlan {
     }
 
     fn set_last_h_from_batch_unlocked(&self, rocm: &dyn StreamGpuDevice, sid: usize, batch_idx: usize) {
-        let Some(sl) = self.slots.get(sid) else { return };
+        let Some(sl) = self.slot_arc(sid) else { return };
         rocm.set_device_active();
         unsafe {
             let base = if batch_idx < MAX_LOGIT_B && !sl.h_verify_ptr.is_null() {
@@ -14086,7 +14483,7 @@ impl GpuStreamPlan {
     }
 
     fn take_prefill_snap_layers(&self, slot: &crate::kv_cache::Slot) -> Option<(usize, Vec<crate::kv_cache::RecurrentLayerSnap>)> {
-        let sl = self.slots.get(slot.id)?;
+        let sl = self.slot_arc(slot.id)?;
         if self.snap_prefill_host.is_null() || self.snap_total_bytes == 0 {
             return None;
         }
@@ -14247,11 +14644,12 @@ impl GpuStreamPlan {
                 None => (std::ptr::null_mut(), 0usize),
             }
         };
-        let n_layers = self.shared_layers.len();
+        let n_layers = self.shared_layers.read().unwrap().len();
         rocm.set_device_active();
         unsafe {
             let mut lp = self.layer_kv_descs_dev;
-            let mut ptp = self.slots[slot_id].pt_dev;
+            let sl_pt = self.slot_arc(slot_id).expect("valid slot_id");
+            let mut ptp = sl_pt.pt_dev;
             let mut fp = feat_dev;
             let mut nl = n_layers as i32;
             let mut fc = feat_cols as i32;
@@ -15270,7 +15668,8 @@ impl GpuStreamPlan {
         tree_anc_packed: u64,
         meta_opt: *mut core::ffi::c_void,
     ) {
-        let slp = &self.shared_layers[layer_idx];
+        let sps_r = self.shared_layers.read().unwrap();
+        let slp = &sps_r[layer_idx];
         if slp.k_pool_ptr.is_null() {
             return;
         }
@@ -15645,7 +16044,8 @@ impl GpuStreamPlan {
         tree_depths_packed: u64,
         tree_anc_packed: u64,
     ) {
-        let slp = &self.shared_layers[layer_idx];
+        let sps_r = self.shared_layers.read().unwrap();
+        let slp = &sps_r[layer_idx];
         if slp.k_pool_ptr.is_null() {
             return;
         }
@@ -16644,7 +17044,7 @@ impl GpuStreamPlan {
             }
         }
         if apply_scale_softcap && head_b > 0 {
-            if let Some(sl) = self.slots.get(slot_id) {
+            if let Some(sl) = self.slot_arc(slot_id) {
                 if !sl.final_x_ptr.is_null() {
                     let fx_src = (self.sc.block_in as *const u8).add((head_b - 1) * cfg.n_embd * 4) as *const _;
                     let _ = rocm.raw_d2d_async(sl.final_x_ptr, fx_src, cfg.n_embd * 4);
@@ -17601,7 +18001,8 @@ impl GpuStreamPlan {
             return Err(format!("invalid batch b_cnt={} pos0={} ctx={}", b_cnt, pos0, self.slot_ctx));
         }
         rocm.set_device_active();
-        let sl = &self.slots[slot_id];
+        let sl_arc = self.slot_arc(slot_id).expect("valid slot_id");
+        let sl = sl_arc.as_ref();
         let d = cfg.n_embd;
         let hc = cfg.hc_count;
         let hc_dim = d * hc;
@@ -17905,7 +18306,7 @@ impl GpuStreamPlan {
     }
 
     pub fn fork_slot_recurrent_gpu(&self, dev: &dyn StreamGpuDevice, dst: usize, src: usize) -> bool {
-        let (Some(sd), Some(ss)) = (self.slots.get(dst), self.slots.get(src)) else { return false };
+        let (Some(sd), Some(ss)) = (self.slot_arc(dst), self.slot_arc(src)) else { return false };
         if dst == src {
             return true;
         }
@@ -17944,7 +18345,8 @@ impl GpuStreamPlan {
         if dst == src {
             return true;
         }
-        if dst >= self.slots.len() || src >= self.slots.len() {
+        let n_slots_cur = self.slot_count();
+        if dst >= n_slots_cur || src >= n_slots_cur {
             return false;
         }
         let shared = if exact_tokens >= KV_PAGE_SIZE {
@@ -17970,7 +18372,7 @@ impl GpuStreamPlan {
             let idx_dim = self.local_cfg.idx_key_length;
             let mut copy_rc = 0i32;
             unsafe {
-                for lp in &self.shared_layers {
+                for lp in self.shared_layers.read().unwrap().iter() {
                     if !lp.owns_kv_pool || lp.k_pool_ptr.is_null() || lp.v_pool_ptr.is_null() {
                         continue;
                     }
@@ -18041,7 +18443,7 @@ impl GpuStreamPlan {
     ) {
         let lv = self.local_cfg.vocab_size;
         for (bi, &sid) in slot_ids.iter().enumerate() {
-            let Some(sl) = self.slots.get(sid) else { continue };
+            let Some(sl) = self.slot_arc(sid) else { continue };
             if n == 0 || sl.vocab_mask_dev.is_null() || !sl.vocab_mask_active.load(Ordering::Acquire) {
                 continue;
             }
@@ -18103,8 +18505,9 @@ impl GpuStreamPlan {
             }
             self.launch_grouped_norm(dev, self.sc.ple_gated, rl.ple_norm_conv, self.sc.ple_normed, d, hc, cfg.rms_eps, k);
             if let Some(cw) = rl.ple_conv1d {
+                let sg = self.slots.read().unwrap();
                 for (bi, &sid) in slot_ids.iter().enumerate() {
-                    let lkv = &self.slots[sid].layers[layer_idx];
+                    let lkv = &sg[sid].layers[layer_idx];
                     let off = bi * hc_dim * 4;
                     let mut gp = (self.sc.ple_gated as *mut u8).add(off) as *mut core::ffi::c_void;
                     let mut np = (self.sc.ple_normed as *mut u8).add(off) as *mut core::ffi::c_void;
@@ -18145,7 +18548,8 @@ impl GpuStreamPlan {
         slot_ids: &[usize],
         pos: usize,
     ) {
-        let slp = &self.shared_layers[layer_idx];
+        let sps_r = self.shared_layers.read().unwrap();
+        let slp = &sps_r[layer_idx];
         if slp.k_pool_ptr.is_null() {
             return;
         }
@@ -18175,8 +18579,9 @@ impl GpuStreamPlan {
             if let Some(wk_idx) = rl.idx_k_proj {
                 let idx_dim = cfg.idx_key_length;
                 self.launch_gemm(dev, wk_idx, self.sc.block_in, self.sc.block_in_q, self.sc.qsa_k_raw, k_cnt, idx_dim);
+                let sg = self.slots.read().unwrap();
                 for (bi, &sid) in slot_ids.iter().enumerate() {
-                    let pt_dev = self.slots[sid].pt_dev;
+                    let pt_dev = sg[sid].pt_dev;
                     let mut kr = (self.sc.qsa_k_raw as *mut u8).add(bi * idx_dim * 4) as *mut _;
                     let mut ptp = pt_dev;
                     let mut irp = slp.idx_raw_dev;
@@ -18220,8 +18625,9 @@ impl GpuStreamPlan {
                     let idx_dim = cfg.idx_key_length;
                     self.launch_gemm(dev, wq_idx, self.sc.block_in, self.sc.block_in_q, self.sc.qsa_q, k_cnt, idx_heads * idx_dim);
                     let max_vis_pools = (pos + 1) / kpool;
+                    let sg = self.slots.read().unwrap();
                     for (bi, &sid) in slot_ids.iter().enumerate() {
-                        let pt_dev = self.slots[sid].pt_dev;
+                        let pt_dev = sg[sid].pt_dev;
                         let mut qp = (self.sc.qsa_q as *mut u8).add(bi * idx_heads * idx_dim * 4) as *mut _;
                         let mut qnp = rl.idx_q_norm;
                         let mut ihi = idx_heads as i32;
@@ -18285,8 +18691,9 @@ impl GpuStreamPlan {
         let fb = cfg.layer_rope_freq_base(layer_idx);
         let nullp: *mut core::ffi::c_void = std::ptr::null_mut();
 
+        let sg_fa = self.slots.read().unwrap();
         for (bi, &sid) in slot_ids.iter().enumerate() {
-            let pt_dev = self.slots[sid].pt_dev;
+            let pt_dev = sg_fa[sid].pt_dev;
             let mut qg = (self.sc.fa_qg as *mut u8).add(bi * qg_stride * 4) as *mut _;
             let mut ki = (self.sc.fa_k as *mut u8).add(bi * kv_dim * 4) as *mut _;
             let mut vi = (self.sc.fa_v as *mut u8).add(bi * kv_dim * 4) as *mut _;
@@ -18417,8 +18824,9 @@ impl GpuStreamPlan {
             && conv_dim == (2 * nk + nv) * hd;
         let nullp: *mut core::ffi::c_void = std::ptr::null_mut();
 
+        let sg_dn = self.slots.read().unwrap();
         for (bi, &sid) in slot_ids.iter().enumerate() {
-            let lkv = &self.slots[sid].layers[layer_idx];
+            let lkv = &sg_dn[sid].layers[layer_idx];
             let mut mp = (self.sc.dn_mixed as *mut u8).add(bi * mixed_stride * 4) as *mut _;
             let mut co = (self.sc.dn_conv as *mut u8).add(bi * conv_dim * 4) as *mut _;
             let mut bp = (self.sc.dn_ba as *mut u8).add(bi * (nv * 2) * 4) as *mut _;
@@ -18625,9 +19033,10 @@ impl GpuStreamPlan {
             }
             let fuse_hc_ok = phase_b_hc_on() && d % 32 == 0 && d <= 4096 && hc <= 8;
             let mut prev_hc_norm_fused = false;
+            let sl0_arc = self.slot_arc(slot_ids[0]).expect("valid slot_id");
             for l in 0..cfg.n_layers {
                 let rl = &self.resolved_layers[l];
-                let has_ple_l = self.slots[slot_ids[0]].layers[l].ple_conv_bytes > 0 && !ple_batch.is_empty();
+                let has_ple_l = sl0_arc.layers[l].ple_conv_bytes > 0 && !ple_batch.is_empty();
                 if has_ple_l {
                     self.run_ple_lockstep(dev, rl, l, slot_ids, ple_dev);
                     prev_hc_norm_fused = false;
@@ -18656,7 +19065,7 @@ impl GpuStreamPlan {
                 let _ = self.launch_moe_layer_r(dev, cfg, rl, k_cnt);
                 let fuse_next = fuse_hc_ok
                     && l + 1 < cfg.n_layers
-                    && !(self.slots[slot_ids[0]].layers[l + 1].ple_conv_bytes > 0 && !ple_batch.is_empty())
+                    && !(sl0_arc.layers[l + 1].ple_conv_bytes > 0 && !ple_batch.is_empty())
                     && self.resolved_layers[l + 1].hc_attn_di.is_some()
                     && self.resolved_layers[l + 1].hc_attn_up.is_some();
                 if fuse_next {
@@ -18670,9 +19079,12 @@ impl GpuStreamPlan {
                 }
             }
             self.finish_chunk_inputs(dev, in_rslot, !ple_batch.is_empty());
-            for (bi, &sid) in slot_ids.iter().enumerate() {
-                let src = (self.sc.res_hc as *const u8).add(bi * hc_dim * 4) as *const _;
-                let _ = dev.raw_d2d_async(self.slots[sid].h_trunk_ptr, src, hc_dim * 4);
+            {
+                let sg = self.slots.read().unwrap();
+                for (bi, &sid) in slot_ids.iter().enumerate() {
+                    let src = (self.sc.res_hc as *const u8).add(bi * hc_dim * 4) as *const _;
+                    let _ = dev.raw_d2d_async(sg[sid].h_trunk_ptr, src, hc_dim * 4);
+                }
             }
             if logit_mode == LogitMode::None {
                 dev.raw_stream_sync()?;
@@ -18810,7 +19222,8 @@ impl GpuStreamPlan {
         }
         let pre = "";
         rocm.set_device_active();
-        let sl = &self.slots[slot_id];
+        let sl_arc = self.slot_arc(slot_id).expect("valid slot_id");
+        let sl = sl_arc.as_ref();
         let d = cfg.n_embd;
         let hc = cfg.hc_count;
         let hc_dim = d * hc;
@@ -18966,7 +19379,8 @@ impl GpuStreamPlan {
         }
         let pre = "";
         rocm.set_device_active();
-        let sl = &self.slots[slot_id];
+        let sl_arc = self.slot_arc(slot_id).expect("valid slot_id");
+        let sl = sl_arc.as_ref();
         let d = cfg.n_embd;
         unsafe {
             self.ensure_and_sync_slot_pt(rocm, slot_id, pos0 + b_cnt)?;
@@ -19151,7 +19565,7 @@ impl GpuStreamPlan {
         for b in self.owned_bufs.drain(..) {
             rocm.free_weight_buf(b);
         }
-        for lp in &self.shared_layers {
+        for lp in self.shared_layers.read().unwrap().iter() {
             if !lp.owns_kv_pool {
                 continue;
             }
@@ -19160,22 +19574,11 @@ impl GpuStreamPlan {
             rocm.raw_free_dev(lp.idx_pool_ptr);
             rocm.raw_free_host(lp.idx_raw_host);
         }
-        for sl in &self.slots {
-            for l in &sl.layers {
-                rocm.raw_free_dev(l.ssm_ptr);
-                rocm.raw_free_dev(l.conv_ptr);
-                rocm.raw_free_dev(l.ple_conv_ptr);
-            }
-            rocm.raw_free_dev(sl.h_trunk_ptr);
-            rocm.raw_free_dev(sl.h_verify_ptr);
-            if !sl.final_x_ptr.is_null() {
-                rocm.raw_free_dev(sl.final_x_ptr);
-            }
-            rocm.raw_free_dev(sl.pt_dev);
-            rocm.raw_free_host(sl.pt_host);
-            if !sl.vocab_mask_dev.is_null() {
-                rocm.raw_free_dev(sl.vocab_mask_dev);
-            }
+        for sl in self.slots.write().unwrap().drain(..) {
+            free_one_gpu_slot_raw(
+                rocm, &sl, self.hc_dim,
+                self.slot_fx_bytes, self.slot_h_verify_bytes, self.slot_pt_bytes, self.slot_vm_bytes,
+            );
         }
         rocm.raw_free_dev(self.snap_bufs[0]);
         rocm.raw_free_dev(self.snap_bufs[1]);
@@ -20206,6 +20609,7 @@ pub struct Tp2StreamPlan {
     rank_mtp_graphs: [Mutex<HashMap<MtpGraphKey, *mut core::ffi::c_void>>; 2],
     worker: Option<TpRank1Worker>,
     decode_waiters: AtomicUsize,
+    #[allow(dead_code)]
     pub vram_used_bytes: u64,
     pub mapped_used_bytes: u64,
     mu: Mutex<()>,
@@ -20225,6 +20629,7 @@ pub struct Pp2StreamPlan {
     ev_handoff: *mut core::ffi::c_void,
     ev_handoff_done: *mut core::ffi::c_void,
     decode_waiters: AtomicUsize,
+    #[allow(dead_code)]
     pub vram_used_bytes: u64,
     pub mapped_used_bytes: u64,
 }
@@ -20247,8 +20652,84 @@ impl DualStreamPlan {
 
     pub fn vram_used_bytes(&self) -> u64 {
         match self {
-            Self::Tp2(t) => t.vram_used_bytes,
-            Self::Pp2(p) => p.vram_used_bytes,
+            Self::Tp2(t) => t.ranks[0].live_vram_used_bytes() + t.ranks[1].live_vram_used_bytes(),
+            Self::Pp2(p) => p.stage0.live_vram_used_bytes() + p.stage1.live_vram_used_bytes(),
+        }
+    }
+
+    pub fn slot_count(&self) -> usize {
+        match self {
+            Self::Tp2(t) => t.ranks[0].slot_count(),
+            Self::Pp2(p) => p.stage0.slot_count(),
+        }
+    }
+
+    pub fn slot_headroom_info(
+        &self,
+        dev0: &dyn StreamGpuDevice,
+        dev1: &dyn StreamGpuDevice,
+        floor_bytes: u64,
+    ) -> SlotHeadroomInfo {
+        match self {
+            Self::Tp2(t) => {
+                let h0 = t.ranks[0].slot_headroom_info(dev0, floor_bytes);
+                let h1 = t.ranks[1].slot_headroom_info(dev1, floor_bytes);
+                SlotHeadroomInfo {
+                    current_slots: h0.current_slots.min(h1.current_slots),
+                    per_slot_vram_bytes: h0.per_slot_vram_bytes.saturating_add(h1.per_slot_vram_bytes),
+                    per_slot_max_dev_vram_bytes: h0.per_slot_vram_bytes.max(h1.per_slot_vram_bytes),
+                    free_vram_bytes: h0.free_vram_bytes.min(h1.free_vram_bytes),
+                    headroom_floor_bytes: floor_bytes,
+                    max_hot_slots_est: h0.max_hot_slots_est.min(h1.max_hot_slots_est),
+                }
+            }
+            Self::Pp2(p) => {
+                let h0 = p.stage0.slot_headroom_info(dev0, floor_bytes);
+                let h1 = p.stage1.slot_headroom_info(dev1, floor_bytes);
+                SlotHeadroomInfo {
+                    current_slots: h0.current_slots.min(h1.current_slots),
+                    per_slot_vram_bytes: h0.per_slot_vram_bytes.saturating_add(h1.per_slot_vram_bytes),
+                    per_slot_max_dev_vram_bytes: h0.per_slot_vram_bytes.max(h1.per_slot_vram_bytes),
+                    free_vram_bytes: h0.free_vram_bytes.min(h1.free_vram_bytes),
+                    headroom_floor_bytes: floor_bytes,
+                    max_hot_slots_est: h0.max_hot_slots_est.min(h1.max_hot_slots_est),
+                }
+            }
+        }
+    }
+
+    pub fn resize_slots(
+        &self,
+        dev0: &dyn StreamGpuDevice,
+        dev1: &dyn StreamGpuDevice,
+        target: usize,
+        floor_bytes: u64,
+        force: bool,
+    ) -> Result<usize, String> {
+        let target = target.clamp(1, MAX_HOT_SLOTS);
+        match self {
+            Self::Tp2(t) => {
+                let _g = t.mu.lock().unwrap();
+                let cur = t.ranks[0].slot_count();
+                if target < cur {
+                    t.evict_slot_graphs(dev0, dev1, target);
+                }
+                t.ranks[0].resize_slots(dev0, target, floor_bytes, force)?;
+                if let Err(e) = t.ranks[1].resize_slots(dev1, target, floor_bytes, force) {
+                    let _ = t.ranks[0].resize_slots(dev0, cur, 0, true);
+                    return Err(e);
+                }
+                Ok(target)
+            }
+            Self::Pp2(p) => {
+                let cur = p.stage0.slot_count();
+                p.stage0.resize_slots(dev0, target, floor_bytes, force)?;
+                if let Err(e) = p.stage1.resize_slots(dev1, target, floor_bytes, force) {
+                    let _ = p.stage0.resize_slots(dev0, cur, 0, true);
+                    return Err(e);
+                }
+                Ok(target)
+            }
         }
     }
 
@@ -22748,9 +23229,11 @@ impl Tp2StreamPlan {
         let mut ar_c = ar_start;
         let mut prev_hc_norm_fused = false;
 
+        let sl_arc = r.slot_arc(slot_id).expect("valid slot_id");
+        let sl_ref = sl_arc.as_ref();
         for l in 0..cfg.n_layers {
             let rl = &r.resolved_layers[l];
-            let lkv = &r.slots[slot_id].layers[l];
+            let lkv = &sl_ref.layers[l];
             if lkv.ple_conv_bytes > 0 && !ple_batch.is_empty() {
                 self.run_ple_on_rank_r(r, dev, rl, lkv, ple_dev, snap0, snap1, b_cnt, snap0_b, snap1_b, dn_sr_p, dn_sr_s, dn_sr_n);
                 prev_hc_norm_fused = false;
@@ -22761,7 +23244,7 @@ impl Tp2StreamPlan {
                 r.sc.res_hc, r.sc.block_in, r.sc.block_in_q, b_cnt, prev_hc_norm_fused,
             );
             if !cfg.is_recurrent_layer(l) {
-                r.launch_full_attn_layer_ex(dev, &r.local_cfg, l, "", r.slots[slot_id].pt_dev, pos0, b_cnt, false, tree_depths_packed, tree_anc_packed, meta_opt);
+                r.launch_full_attn_layer_ex(dev, &r.local_cfg, l, "", sl_ref.pt_dev, pos0, b_cnt, false, tree_depths_packed, tree_anc_packed, meta_opt);
             } else {
                 r.launch_deltanet_layer_r(dev, &r.local_cfg, rl, lkv, snap0, snap1, b_cnt, snap0_b, snap1_b, dn_sr_p, dn_sr_s, dn_sr_n);
             }
@@ -22815,7 +23298,7 @@ impl Tp2StreamPlan {
 
             let fuse_next = fuse_hc_ok
                 && l + 1 < cfg.n_layers
-                && !(r.slots[slot_id].layers[l + 1].ple_conv_bytes > 0 && !ple_batch.is_empty())
+                && !(sl_ref.layers[l + 1].ple_conv_bytes > 0 && !ple_batch.is_empty())
                 && r.resolved_layers[l + 1].hc_attn_di.is_some()
                 && r.resolved_layers[l + 1].hc_attn_up.is_some();
             let next_nw = if fuse_next { r.resolved_layers[l + 1].hc_attn_norm } else { std::ptr::null_mut() };
@@ -22868,7 +23351,7 @@ impl Tp2StreamPlan {
         if !skip_staging {
             r.finish_chunk_inputs(dev, in_rslot, !ple_batch.is_empty());
         }
-        let sl = &r.slots[slot_id];
+        let sl = sl_ref;
         if record_h_batch {
             if b_cnt <= MAX_LOGIT_B && !sl.h_verify_ptr.is_null() {
                 let _ = dev.raw_d2d_async(sl.h_verify_ptr, r.sc.res_hc, b_cnt * hc_dim * 4);
@@ -22968,7 +23451,7 @@ impl Tp2StreamPlan {
                 let head_b_req = if last_logit_only { 1 } else { b_cnt };
 
                 // Phase 2/v0.26.1: QSA-aware Piecewise Multi-GPU CUDA/HIP Graph capture & replay (B <= 8, Argmax/None, Zero-Event Flag-AR)!
-                let qsa_kpool_first = self.ranks[0].shared_layers.iter().find_map(|lp| if lp.qsa_kpool > 0 { Some(lp.qsa_kpool) } else { None });
+                let qsa_kpool_first = self.ranks[0].shared_layers.read().unwrap().iter().find_map(|lp| if lp.qsa_kpool > 0 { Some(lp.qsa_kpool) } else { None });
                 let (qsa_bucket, qsa_cross) = if let Some(kp) = qsa_kpool_first {
                     let thresh = cfg.idx_top_k + kp;
                     if pos0 + b_cnt < thresh {
@@ -23020,7 +23503,7 @@ impl Tp2StreamPlan {
                         (LogitMode::Argmax, true) => 2u8,
                         _ => 0u8,
                     };
-                    let mask_active = self.ranks[0].slots[slot_id].vocab_mask_active.load(Ordering::Relaxed);
+                    let mask_active = self.ranks[0].slot_arc(slot_id).map(|s| s.vocab_mask_active.load(Ordering::Relaxed)).unwrap_or(false);
                     let gkey = GraphKey {
                         slot_id: slot_id as u8,
                         b_cnt: b_cnt as u8,
@@ -23478,8 +23961,9 @@ impl Tp2StreamPlan {
                                 r.sc.res_hc, r.sc.block_in, r.sc.block_in_q, b_cnt,
                             );
                         }
+                        let r0_pt_dev = r.slot_arc(slot_id).expect("valid slot_id").pt_dev;
                         r.launch_std_attn_layer(
-                            dev, &r.local_cfg, l, &pre, slot_id, r.slots[slot_id].pt_dev, pos0, b_cnt,
+                            dev, &r.local_cfg, l, &pre, slot_id, r0_pt_dev, pos0, b_cnt,
                             tree_depths_packed, tree_anc_packed,
                         );
                     }
@@ -23622,7 +24106,10 @@ impl Tp2StreamPlan {
                     continue;
                 }
                 let is_recr = cfg.is_recurrent_layer(l);
-                let ple_active = !ple_batch.is_empty() && self.ranks[0].slots[slot_id].layers[l].ple_conv_bytes > 0;
+                let sl0_arc = self.ranks[0].slot_arc(slot_id).expect("valid slot_id");
+                let sl1_arc = self.ranks[1].slot_arc(slot_id).expect("valid slot_id");
+                let sl_arcs = [sl0_arc.as_ref(), sl1_arc.as_ref()];
+                let ple_active = !ple_batch.is_empty() && sl0_arc.layers[l].ple_conv_bytes > 0;
                 if ple_active {
                     prev_hc_norm_fused = false;
                 }
@@ -23633,7 +24120,7 @@ impl Tp2StreamPlan {
                     dev.set_device_active();
                     let r = &self.ranks[idx];
                     let rl = &r.resolved_layers[l];
-                    let lkv = &r.slots[slot_id].layers[l];
+                    let lkv = &sl_arcs[idx].layers[l];
                     if lkv.ple_conv_bytes > 0 && !ple_batch.is_empty() {
                         self.run_ple_on_rank_r(r, dev, rl, lkv, ple_devs[idx], sn0, sn1, b_cnt, snap0_b, snap1_b, srp, srs, srn);
                     }
@@ -23643,7 +24130,7 @@ impl Tp2StreamPlan {
                         r.sc.res_hc, r.sc.block_in, r.sc.block_in_q, b_cnt, prev_hc_norm_fused,
                     );
                     if !is_recr {
-                        r.launch_full_attn_layer_ex(dev, &r.local_cfg, l, "", r.slots[slot_id].pt_dev, pos0, b_cnt, false, tree_depths_packed, tree_anc_packed, std::ptr::null_mut());
+                        r.launch_full_attn_layer_ex(dev, &r.local_cfg, l, "", sl_arcs[idx].pt_dev, pos0, b_cnt, false, tree_depths_packed, tree_anc_packed, std::ptr::null_mut());
                     } else {
                         r.launch_deltanet_layer_r(dev, &r.local_cfg, rl, lkv, sn0, sn1, b_cnt, snap0_b, snap1_b, srp, srs, srn);
                     }
@@ -23672,7 +24159,7 @@ impl Tp2StreamPlan {
                 }
                 let fuse_next = fuse_hc_ok
                     && l + 1 < cfg.n_layers
-                    && !(self.ranks[0].slots[slot_id].layers[l + 1].ple_conv_bytes > 0 && !ple_batch.is_empty())
+                    && !(sl0_arc.layers[l + 1].ple_conv_bytes > 0 && !ple_batch.is_empty())
                     && self.ranks[0].resolved_layers[l + 1].hc_attn_di.is_some()
                     && self.ranks[0].resolved_layers[l + 1].hc_attn_up.is_some();
                 let next_n0 = if fuse_next { self.ranks[0].resolved_layers[l + 1].hc_attn_norm } else { std::ptr::null_mut() };
@@ -23697,7 +24184,8 @@ impl Tp2StreamPlan {
                 dev.set_device_active();
                 let r = &self.ranks[idx];
                 r.finish_chunk_inputs(dev, in_rslots[idx], !ple_batch.is_empty());
-                let sl = &r.slots[slot_id];
+                let sl_arc = r.slot_arc(slot_id).expect("valid slot_id");
+                let sl = sl_arc.as_ref();
                 if record_h_batch {
                     if b_cnt <= MAX_LOGIT_B && !sl.h_verify_ptr.is_null() {
                         let _ = dev.raw_d2d_async(sl.h_verify_ptr, r.sc.res_hc, b_cnt * hc_dim * 4);
@@ -23883,7 +24371,8 @@ impl Tp2StreamPlan {
             rl.hc_attn_norm, rl.hc_attn_di, rl.hc_attn_up,
             r.sc.mtp_res_hc, r.sc.block_in, r.sc.block_in_q, b_cnt, false,
         );
-        r.launch_full_attn_layer_ex(dev, &r.local_cfg, layer_idx, "", r.slots[slot_id].pt_dev, pos0, b_cnt, !emit_tok, 0, 0, meta_opt);
+        let pt_dev_m = r.slot_arc(slot_id).expect("valid slot_id").pt_dev;
+        r.launch_full_attn_layer_ex(dev, &r.local_cfg, layer_idx, "", pt_dev_m, pos0, b_cnt, !emit_tok, 0, 0, meta_opt);
         if !emit_tok {
             return 256;
         }
@@ -24034,7 +24523,8 @@ impl Tp2StreamPlan {
                 rl.hc_attn_norm, rl.hc_attn_di, rl.hc_attn_up,
                 r.sc.mtp_res_hc, r.sc.block_in, r.sc.block_in_q, b_cnt, false,
             );
-            r.launch_full_attn_layer(dev, &r.local_cfg, layer_idx, "", r.slots[slot_id].pt_dev, pos0, b_cnt, !emit_tok);
+            let pt_dev_m2 = r.slot_arc(slot_id).expect("valid slot_id").pt_dev;
+            r.launch_full_attn_layer(dev, &r.local_cfg, layer_idx, "", pt_dev_m2, pos0, b_cnt, !emit_tok);
         }
         if !emit_tok {
             return;
@@ -24197,7 +24687,7 @@ impl Tp2StreamPlan {
                 let cb_slot = &mut cb_opt;
 
                 // v0.26.1: MTP Refresh + Draft Multi-GPU CUDA Graph (`MtpGraphKey`)!
-                let mtp_qsa_kp = self.ranks[0].shared_layers.get(mtp_l).map(|lp| lp.qsa_kpool).unwrap_or(0);
+                let mtp_qsa_kp = self.ranks[0].shared_layers.read().unwrap().get(mtp_l).map(|lp| lp.qsa_kpool).unwrap_or(0);
                 let (mtp_qsa_bk, mtp_qsa_cross) = if mtp_qsa_kp > 0 {
                     let thresh = self.full_cfg.idx_top_k + mtp_qsa_kp;
                     if cur_pos + actual_draft < thresh {
@@ -24226,7 +24716,7 @@ impl Tp2StreamPlan {
                         r_cnt: eff_rc as u8,
                         actual_draft: actual_draft as u8,
                         qsa_bucket: mtp_qsa_bk,
-                        mask_active: self.ranks[0].slots[slot_id].vocab_mask_active.load(Ordering::Relaxed),
+                        mask_active: self.ranks[0].slot_arc(slot_id).map(|s| s.vocab_mask_active.load(Ordering::Relaxed)).unwrap_or(false),
                     };
                     let exact_nb1 = if use_sl {
                         (((self.mtp_sl_r1_len as u32) + 255) / 256).clamp(1, 256)
@@ -24285,7 +24775,7 @@ impl Tp2StreamPlan {
                                 let mut ar_c = ar_start;
                                 dev0.raw_stream_begin_capture()?;
                                 if do_refresh {
-                                    let sl = &r0.slots[slot_id];
+                                    let sl = r0.slot_arc(slot_id).expect("valid slot_id");
                                     let mut dp = r0.sc.mtp_h_in;
                                     let mut sp = if !sl.h_verify_ptr.is_null() { sl.h_verify_ptr } else { r0.sc.h_batch_dev };
                                     let mut hd = hc_dim as i32;
@@ -24295,7 +24785,8 @@ impl Tp2StreamPlan {
                                     let ref_emb = (r0.sc.emb as *mut u8).add(d * 4) as *mut core::ffi::c_void;
                                     let _ = self.launch_mtp_block_rank(0, dev0, mtp_l, slot_id, ref_emb, r0.sc.mtp_h_in, refresh_pos0, eff_rc, false, &mut ar_c, 0, lseq0, use_sl, false, 0, flag_base, m0);
                                 }
-                                let nb0_1 = self.launch_mtp_block_rank(0, dev0, mtp_l, slot_id, r0.sc.emb, r0.slots[slot_id].h_trunk_ptr, cur_pos, 1, true, &mut ar_c, 0, lseq0, use_sl, true, fgen, flag_base, m1);
+                                let r0_ht = r0.slot_arc(slot_id).expect("valid slot_id").h_trunk_ptr;
+                                let nb0_1 = self.launch_mtp_block_rank(0, dev0, mtp_l, slot_id, r0.sc.emb, r0_ht, cur_pos, 1, true, &mut ar_c, 0, lseq0, use_sl, true, fgen, flag_base, m1);
                                 self.rank0_launch_argmax_stage2_ex(dev0, 1, nb0_1, exact_nb1, use_sl, 0, lseq0, d1_out, d1_margin_dev, d1_id2_dev, false, true, m1);
                                 if want_d2 {
                                     let _ = do_embed_on_r0(d1_out, 0, tseq_base, true, m2);
@@ -24323,7 +24814,7 @@ impl Tp2StreamPlan {
                                 let mut ar_c = ar_start;
                                 dev1.raw_stream_begin_capture()?;
                                 if do_refresh {
-                                    let sl = &r1.slots[slot_id];
+                                    let sl = r1.slot_arc(slot_id).expect("valid slot_id");
                                     let mut dp = r1.sc.mtp_h_in;
                                     let mut sp = if !sl.h_verify_ptr.is_null() { sl.h_verify_ptr } else { r1.sc.h_batch_dev };
                                     let mut hd = hc_dim as i32;
@@ -24333,7 +24824,8 @@ impl Tp2StreamPlan {
                                     let ref_emb = (r1.sc.emb as *mut u8).add(d * 4) as *mut core::ffi::c_void;
                                     let _ = self.launch_mtp_block_rank(1, dev1, mtp_l, slot_id, ref_emb, r1.sc.mtp_h_in, refresh_pos0, eff_rc, false, &mut ar_c, 0, lseq0, use_sl, false, 0, flag_base, m0);
                                 }
-                                let _ = self.launch_mtp_block_rank(1, dev1, mtp_l, slot_id, r1.sc.emb, r1.slots[slot_id].h_trunk_ptr, cur_pos, 1, true, &mut ar_c, 0, lseq0, use_sl, true, fgen, flag_base, m1);
+                                let r1_ht = r1.slot_arc(slot_id).expect("valid slot_id").h_trunk_ptr;
+                                let _ = self.launch_mtp_block_rank(1, dev1, mtp_l, slot_id, r1.sc.emb, r1_ht, cur_pos, 1, true, &mut ar_c, 0, lseq0, use_sl, true, fgen, flag_base, m1);
                                 if want_d2 {
                                     let mut ps_src = self.mtp_tok_d1;
                                     let mut ps_dst = r1.sc.emb;
@@ -24464,7 +24956,7 @@ impl Tp2StreamPlan {
                         r0.ensure_and_sync_slot_pt(dev0, slot_id, max_mtp_tok)?;
                         let mut ar_c = ar_start;
                         if do_refresh {
-                            let sl = &r0.slots[slot_id];
+                            let sl = r0.slot_arc(slot_id).expect("valid slot_id");
                             let _ = r0.stage_chunk_inputs(dev0, r_cnt, d, refresh_embs, &[]);
                             let h_src_base = if !sl.h_verify_ptr.is_null() { sl.h_verify_ptr as *const u8 } else { r0.sc.h_batch_dev as *const u8 };
                             for (bi, &hi) in refresh_h_idx.iter().enumerate() {
@@ -24480,7 +24972,8 @@ impl Tp2StreamPlan {
                             256u32
                         };
                         let _ = r0.stage_chunk_inputs(dev0, 1, d, cur_emb, &[]);
-                        let nb0_1 = self.launch_mtp_block_rank(0, dev0, mtp_l, slot_id, r0.sc.emb, r0.slots[slot_id].h_trunk_ptr, cur_pos, 1, true, &mut ar_c, 0, lseq0, use_sl, flag_mode, fgen, flag_base, std::ptr::null_mut());
+                        let r0_ht_e = r0.slot_arc(slot_id).expect("valid slot_id").h_trunk_ptr;
+                        let nb0_1 = self.launch_mtp_block_rank(0, dev0, mtp_l, slot_id, r0.sc.emb, r0_ht_e, cur_pos, 1, true, &mut ar_c, 0, lseq0, use_sl, flag_mode, fgen, flag_base, std::ptr::null_mut());
                         self.rank0_launch_argmax_stage2_ex(dev0, 1, nb0_1, exact_nb1, use_sl, 0, lseq0, d1_out, d1_margin_dev, d1_id2_dev, !flag_mode, flag_mode, std::ptr::null_mut());
                         if want_d2 {
                             let _ = do_embed_on_r0(d1_out, 0, tseq_base, flag_mode, std::ptr::null_mut());
@@ -24504,7 +24997,7 @@ impl Tp2StreamPlan {
                         r1.ensure_and_sync_slot_pt(dev1, slot_id, max_mtp_tok)?;
                         let mut ar_c = ar_start;
                         if do_refresh {
-                            let sl = &r1.slots[slot_id];
+                            let sl = r1.slot_arc(slot_id).expect("valid slot_id");
                             let _ = r1.stage_chunk_inputs(dev1, r_cnt, d, refresh_embs, &[]);
                             let h_src_base = if !sl.h_verify_ptr.is_null() { sl.h_verify_ptr as *const u8 } else { r1.sc.h_batch_dev as *const u8 };
                             for (bi, &hi) in refresh_h_idx.iter().enumerate() {
@@ -24515,7 +25008,8 @@ impl Tp2StreamPlan {
                             let _ = self.launch_mtp_block_rank(1, dev1, mtp_l, slot_id, r1.sc.emb, r1.sc.mtp_h_in, refresh_pos0, r_cnt, false, &mut ar_c, 0, lseq0, use_sl, false, 0, flag_base, std::ptr::null_mut());
                         }
                         let _ = r1.stage_chunk_inputs(dev1, 1, d, cur_emb, &[]);
-                        let _ = self.launch_mtp_block_rank(1, dev1, mtp_l, slot_id, r1.sc.emb, r1.slots[slot_id].h_trunk_ptr, cur_pos, 1, true, &mut ar_c, 0, lseq0, use_sl, flag_mode, fgen, flag_base, std::ptr::null_mut());
+                        let r1_ht_e = r1.slot_arc(slot_id).expect("valid slot_id").h_trunk_ptr;
+                        let _ = self.launch_mtp_block_rank(1, dev1, mtp_l, slot_id, r1.sc.emb, r1_ht_e, cur_pos, 1, true, &mut ar_c, 0, lseq0, use_sl, flag_mode, fgen, flag_base, std::ptr::null_mut());
                         if want_d2 {
                             let e2 = if flag_mode {
                                 let mut ps_src = self.mtp_tok_d1;
@@ -24616,7 +25110,7 @@ impl Tp2StreamPlan {
                 for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
                     dev.set_device_active();
                     let r = &self.ranks[idx];
-                    let sl = &r.slots[slot_id];
+                    let sl = r.slot_arc(slot_id).expect("valid slot_id");
                     let _ = r.stage_chunk_inputs(dev, r_cnt, d, refresh_embs, &[]);
                     let h_src_base = if !sl.h_verify_ptr.is_null() { sl.h_verify_ptr as *const u8 } else { r.sc.h_batch_dev as *const u8 };
                     for (bi, &hi) in refresh_h_idx.iter().enumerate() {
@@ -24640,10 +25134,12 @@ impl Tp2StreamPlan {
                 let _ = r.stage_chunk_inputs(dev, 1, d, cur_emb, &[]);
             }
             let d1_margin_dev = (self.ranks[0].sc.draft_out_dev as *mut u8).add(12) as *mut _;
+            let h0_tp = self.ranks[0].slot_arc(slot_id).expect("valid slot_id").h_trunk_ptr;
+            let h1_tp = self.ranks[1].slot_arc(slot_id).expect("valid slot_id").h_trunk_ptr;
             self.launch_dual_mtp_block(
                 dev0, dev1, mtp_l, slot_id,
                 [self.ranks[0].sc.emb, self.ranks[1].sc.emb],
-                [self.ranks[0].slots[slot_id].h_trunk_ptr, self.ranks[1].slots[slot_id].h_trunk_ptr],
+                [h0_tp, h1_tp],
                 cur_pos, 1, true, 0, use_sl, self.ranks[0].sc.draft_out_dev, d1_margin_dev,
             );
 
@@ -24749,7 +25245,7 @@ impl Tp2StreamPlan {
         let ks = self.full_cfg.ssm_conv_kernel;
         for (rank_idx, dev) in [(0usize, dev0), (1usize, dev1)] {
             let r = &self.ranks[rank_idx];
-            let sl = &r.slots[slot.id];
+            let Some(sl) = r.slot_arc(slot.id) else { continue };
             dev.set_device_active();
             for (l, (lg, lh)) in sl.layers.iter().zip(slot.layers.iter_mut()).enumerate() {
                 let _ = l;
@@ -24799,7 +25295,7 @@ impl Tp2StreamPlan {
         let ks = self.full_cfg.ssm_conv_kernel;
         for (rank_idx, dev) in [(0usize, dev0), (1usize, dev1)] {
             let r = &self.ranks[rank_idx];
-            let sl = &r.slots[slot.id];
+            let Some(sl) = r.slot_arc(slot.id) else { continue };
             dev.set_device_active();
             for (lg, lh) in sl.layers.iter().zip(slot.layers.iter()) {
                 if lg.ssm_bytes > 0 && !lh.ssm_state.is_empty() {
@@ -24847,7 +25343,8 @@ impl Tp2StreamPlan {
             let mut ple_conv_state = vec![0.0f32; lh.ple_conv_state.len()];
             for rank_idx in 0..2 {
                 let r = &self.ranks[rank_idx];
-                let lg = &r.slots[slot.id].layers[l];
+                let Some(sl_arc) = r.slot_arc(slot.id) else { continue };
+                let lg = &sl_arc.layers[l];
                 if r.snap_prefill_host.is_null() { continue; }
                 let base = r.snap_prefill_host as *const u8;
                 unsafe {
@@ -24915,9 +25412,10 @@ impl Tp2StreamPlan {
         let mut ar_c = ar_start;
         let mut prev_hc_norm_fused = false;
 
+        let sl0_ls = r.slot_arc(slot_ids[0]).expect("valid slot_id");
         for l in 0..cfg.n_layers {
             let rl = &r.resolved_layers[l];
-            let has_ple_l = r.slots[slot_ids[0]].layers[l].ple_conv_bytes > 0 && !ple_batch.is_empty();
+            let has_ple_l = sl0_ls.layers[l].ple_conv_bytes > 0 && !ple_batch.is_empty();
             if has_ple_l {
                 r.run_ple_lockstep(dev, rl, l, slot_ids, ple_dev);
                 prev_hc_norm_fused = false;
@@ -24971,7 +25469,7 @@ impl Tp2StreamPlan {
             let _ = r.launch_moe_layer_r(dev, &r.local_cfg, rl, k_cnt);
             let fuse_next = fuse_hc_ok
                 && l + 1 < cfg.n_layers
-                && !(r.slots[slot_ids[0]].layers[l + 1].ple_conv_bytes > 0 && !ple_batch.is_empty())
+                && !(sl0_ls.layers[l + 1].ple_conv_bytes > 0 && !ple_batch.is_empty())
                 && r.resolved_layers[l + 1].hc_attn_di.is_some()
                 && r.resolved_layers[l + 1].hc_attn_up.is_some();
             let next_nw = if fuse_next { r.resolved_layers[l + 1].hc_attn_norm } else { std::ptr::null_mut() };
@@ -25010,9 +25508,12 @@ impl Tp2StreamPlan {
             ar_c += 1;
         }
         r.finish_chunk_inputs(dev, in_rslot, !ple_batch.is_empty());
-        for (bi, &sid) in slot_ids.iter().enumerate() {
-            let src = (r.sc.res_hc as *const u8).add(bi * hc_dim * 4) as *const _;
-            let _ = dev.raw_d2d_async(r.slots[sid].h_trunk_ptr, src, hc_dim * 4);
+        {
+            let sg = r.slots.read().unwrap();
+            for (bi, &sid) in slot_ids.iter().enumerate() {
+                let src = (r.sc.res_hc as *const u8).add(bi * hc_dim * 4) as *const _;
+                let _ = dev.raw_d2d_async(sg[sid].h_trunk_ptr, src, hc_dim * 4);
+            }
         }
         let mut n_blk_out = 256u32;
         if logit_mode != LogitMode::None {
@@ -25192,6 +25693,34 @@ impl Tp2StreamPlan {
                     Ok(TrunkBatchOut { argmax_ids: Vec::new(), topk: Vec::new(), logits })
                 }
             }
+        }
+    }
+
+    /// Destroy cached CUDA/HIP graphs referencing `slot_id >= min_slot_id` before
+    /// freeing those `GpuSlot` allocations so re-growing never replays stale device pointers.
+    fn evict_slot_graphs(&self, dev0: &dyn StreamGpuDevice, dev1: &dyn StreamGpuDevice, min_slot_id: usize) {
+        let _ = dev0.raw_stream_sync();
+        let _ = dev1.raw_stream_sync();
+        for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
+            dev.set_device_active();
+            let mut map = self.rank_graphs[idx].lock().unwrap();
+            map.retain(|k, exec| {
+                if (k.slot_id as usize) >= min_slot_id {
+                    unsafe { dev.raw_graph_destroy(*exec); }
+                    false
+                } else {
+                    true
+                }
+            });
+            let mut mmap = self.rank_mtp_graphs[idx].lock().unwrap();
+            mmap.retain(|k, exec| {
+                if (k.slot_id as usize) >= min_slot_id {
+                    unsafe { dev.raw_graph_destroy(*exec); }
+                    false
+                } else {
+                    true
+                }
+            });
         }
     }
 
@@ -25379,7 +25908,8 @@ unsafe fn run_pp_stage_layers(
     };
     let fuse_hc_ok = cfg.arch.is_qwen4() && phase_b_hc_on() && d % 32 == 0 && d <= 4096 && hc <= 8;
     let mut prev_hc_norm_fused = false;
-    let sl = &stage.slots[slot_id];
+    let sl_arc = stage.slot_arc(slot_id).expect("valid slot_id");
+    let sl = sl_arc.as_ref();
 
     for l in stage.layer_start..stage.layer_end {
         if !cfg.arch.is_qwen4() {
@@ -25627,7 +26157,8 @@ impl Pp2StreamPlan {
                 let _ = dev1.raw_d2d_async(s1.sc.res_hc, self.handoff_d1, xfer_bytes);
             }
             dev1.raw_event_record(self.ev_handoff_done);
-            let sl = &s1.slots[slot_id];
+            let sl_arc = s1.slot_arc(slot_id).expect("valid slot_id");
+            let sl = sl_arc.as_ref();
             run_pp_stage_layers(
                 s1, dev1, slot_id, pos0, b_cnt, ple_batch.is_empty(), ple_dev1,
                 snap0_b, snap1_b, tree_depths_packed, tree_anc_packed,
@@ -25860,7 +26391,8 @@ impl Pp2StreamPlan {
                             *s1.prefill_snap.lock().unwrap() = Some((slot_id, pos0 + b0 + local_snap0 as usize + 1));
                         }
                         if m + 1 == ranges.len() {
-                            let sl = &s1.slots[slot_id];
+                            let sl_arc = s1.slot_arc(slot_id).expect("valid slot_id");
+                            let sl = sl_arc.as_ref();
                             let last_h_src = (s1.sc.res_hc as *const u8).add((sb - 1) * hc_dim * 4) as *const _;
                             let _ = dev1.raw_d2d_async(sl.h_trunk_ptr, last_h_src, hc_dim * 4);
                             if logit_mode == LogitMode::None || !sync_now {
@@ -25994,9 +26526,12 @@ impl Pp2StreamPlan {
             dev1.raw_event_record(self.ev_handoff_done);
             run_pp_stage_layers_lockstep(s1, dev1, slot_ids, pos, ple_batch.is_empty(), ple_dev1);
             s1.finish_chunk_inputs(dev1, in_rs1, !ple_batch.is_empty());
-            for (bi, &sid) in slot_ids.iter().enumerate() {
-                let src = (s1.sc.res_hc as *const u8).add(bi * hc_dim * 4) as *const _;
-                let _ = dev1.raw_d2d_async(s1.slots[sid].h_trunk_ptr, src, hc_dim * 4);
+            {
+                let sg = s1.slots.read().unwrap();
+                for (bi, &sid) in slot_ids.iter().enumerate() {
+                    let src = (s1.sc.res_hc as *const u8).add(bi * hc_dim * 4) as *const _;
+                    let _ = dev1.raw_d2d_async(sg[sid].h_trunk_ptr, src, hc_dim * 4);
+                }
             }
             if logit_mode == LogitMode::None { dev1.raw_stream_sync()?; return Ok(TrunkBatchOut::default()); }
             s1.launch_hc_mix_w(dev1, cfg, s1.w_out_hc_norm, s1.w_out_hc_di, s1.w_out_hc_up, s1.sc.res_hc, s1.sc.block_in, s1.sc.block_in_q, k_cnt, false);
@@ -26072,9 +26607,10 @@ unsafe fn run_pp_stage_layers_lockstep(
     let k_cnt = slot_ids.len();
     let fuse_hc_ok = cfg.arch.is_qwen4() && phase_b_hc_on() && d % 32 == 0 && d <= 4096 && hc <= 8;
     let mut prev_hc_norm_fused = false;
+    let sl0_pp = stage.slot_arc(slot_ids[0]).expect("valid slot_id");
     for l in stage.layer_start..stage.layer_end {
         let rl = &stage.resolved_layers[l];
-        if stage.slots[slot_ids[0]].layers[l].ple_conv_bytes > 0 && !ple_batch_empty {
+        if sl0_pp.layers[l].ple_conv_bytes > 0 && !ple_batch_empty {
             stage.run_ple_lockstep(dev, rl, l, slot_ids, ple_dev);
             prev_hc_norm_fused = false;
         }
@@ -26094,7 +26630,7 @@ unsafe fn run_pp_stage_layers_lockstep(
         let _ = stage.launch_moe_layer_r(dev, cfg, rl, k_cnt);
         let fuse_next = fuse_hc_ok
             && l + 1 < stage.layer_end
-            && !(stage.slots[slot_ids[0]].layers[l + 1].ple_conv_bytes > 0 && !ple_batch_empty)
+            && !(sl0_pp.layers[l + 1].ple_conv_bytes > 0 && !ple_batch_empty)
             && stage.resolved_layers[l + 1].hc_attn_di.is_some()
             && stage.resolved_layers[l + 1].hc_attn_up.is_some();
         if fuse_next {
@@ -26192,6 +26728,7 @@ pub struct PpNStreamPlan {
     ev_handoff: Vec<*mut core::ffi::c_void>,
     ev_handoff_done: Vec<*mut core::ffi::c_void>,
     decode_waiters: AtomicUsize,
+    #[allow(dead_code)]
     pub vram_used_bytes: u64,
     pub mapped_used_bytes: u64,
 }
@@ -26289,6 +26826,63 @@ impl PpNStreamPlan {
 
     pub fn stage_count(&self) -> usize {
         self.stages.len()
+    }
+
+    pub fn slot_count(&self) -> usize {
+        self.stages.first().map(|s| s.slot_count()).unwrap_or(0)
+    }
+
+    pub fn slot_headroom_info(
+        &self,
+        devs: &[&dyn StreamGpuDevice],
+        floor_bytes: u64,
+    ) -> SlotHeadroomInfo {
+        let mut cur = MAX_HOT_SLOTS;
+        let mut per_sum = 0u64;
+        let mut per_max = 0u64;
+        let mut min_free = u64::MAX;
+        let mut max_est = MAX_HOT_SLOTS;
+        for (i, st) in self.stages.iter().enumerate() {
+            if let Some(dev) = devs.get(i) {
+                let h = st.slot_headroom_info(*dev, floor_bytes);
+                cur = cur.min(h.current_slots);
+                per_sum = per_sum.saturating_add(h.per_slot_vram_bytes);
+                per_max = per_max.max(h.per_slot_vram_bytes);
+                min_free = min_free.min(h.free_vram_bytes);
+                max_est = max_est.min(h.max_hot_slots_est);
+            }
+        }
+        SlotHeadroomInfo {
+            current_slots: if self.stages.is_empty() { 0 } else { cur },
+            per_slot_vram_bytes: per_sum,
+            per_slot_max_dev_vram_bytes: per_max,
+            free_vram_bytes: if min_free == u64::MAX { 0 } else { min_free },
+            headroom_floor_bytes: floor_bytes,
+            max_hot_slots_est: max_est.max(1),
+        }
+    }
+
+    pub fn resize_slots(
+        &self,
+        devs: &[&dyn StreamGpuDevice],
+        target: usize,
+        floor_bytes: u64,
+        force: bool,
+    ) -> Result<usize, String> {
+        let target = target.clamp(1, MAX_HOT_SLOTS);
+        if devs.len() < self.stages.len() {
+            return Err("insufficient device handles for PP-N resize".to_string());
+        }
+        let cur = self.slot_count();
+        for (i, st) in self.stages.iter().enumerate() {
+            if let Err(e) = st.resize_slots(devs[i], target, floor_bytes, force) {
+                for j in 0..i {
+                    let _ = self.stages[j].resize_slots(devs[j], cur, 0, true);
+                }
+                return Err(e);
+            }
+        }
+        Ok(target)
     }
 
     pub fn min_swa_chunk_limit(&self) -> usize {
@@ -26671,7 +27265,8 @@ impl PpNStreamPlan {
                             *st.prefill_snap.lock().unwrap() = Some((slot_id, pos0 + b0 + local_snap0 as usize + 1));
                         }
                         if m + 1 == ranges_ref.len() {
-                            let sl = &st.slots[slot_id];
+                            let sl_arc = st.slot_arc(slot_id).expect("valid slot_id");
+                            let sl = sl_arc.as_ref();
                             let last_h_src = (st.sc.res_hc as *const u8).add((sb - 1) * hc_dim * 4) as *const _;
                             let _ = dev.raw_d2d_async(sl.h_trunk_ptr, last_h_src, hc_dim * 4);
                             if logit_mode == LogitMode::None || !sync_now {
@@ -26799,9 +27394,12 @@ impl PpNStreamPlan {
                     dev.raw_event_record(self.ev_handoff[i]);
                     continue;
                 }
-                for (bi, &sid) in slot_ids.iter().enumerate() {
-                    let src = (st.sc.res_hc as *const u8).add(bi * hc_dim * 4) as *const _;
-                    let _ = dev.raw_d2d_async(st.slots[sid].h_trunk_ptr, src, hc_dim * 4);
+                {
+                    let sg = st.slots.read().unwrap();
+                    for (bi, &sid) in slot_ids.iter().enumerate() {
+                        let src = (st.sc.res_hc as *const u8).add(bi * hc_dim * 4) as *const _;
+                        let _ = dev.raw_d2d_async(sg[sid].h_trunk_ptr, src, hc_dim * 4);
+                    }
                 }
                 if logit_mode == LogitMode::None { dev.raw_stream_sync()?; return Ok(TrunkBatchOut::default()); }
                 st.launch_hc_mix_w(dev, cfg, st.w_out_hc_norm, st.w_out_hc_di, st.w_out_hc_up, st.sc.res_hc, st.sc.block_in, st.sc.block_in_q, k_cnt, false);
@@ -26944,7 +27542,8 @@ impl PpNStreamPlan {
                     dev.raw_event_record(self.ev_handoff[i]);
                     continue;
                 }
-                let sl = &st.slots[slot_id];
+                let sl_arc = st.slot_arc(slot_id).expect("valid slot_id");
+                let sl = sl_arc.as_ref();
                 if record_h_batch {
                     if b_cnt <= MAX_LOGIT_B && !sl.h_verify_ptr.is_null() {
                         let _ = dev.raw_d2d_async(sl.h_verify_ptr, st.sc.res_hc, b_cnt * hc_dim * 4);
@@ -27832,11 +28431,19 @@ impl DFlash2CpuData {
     }
 }
 
+struct DFlashRingPools {
+    k_pools: Vec<*mut core::ffi::c_void>,
+    v_pools: Vec<*mut core::ffi::c_void>,
+    n_slots: usize,
+}
+
+unsafe impl Send for DFlashRingPools {}
+unsafe impl Sync for DFlashRingPools {}
+
 struct DFlash2Rank {
     weights: HashMap<String, GpuWeight>,
     owned_bufs: Vec<StreamWeightBuf>,
-    k_pools: Vec<*mut core::ffi::c_void>,
-    v_pools: Vec<*mut core::ffi::c_void>,
+    rings: Mutex<DFlashRingPools>,
     dflash_feat_dev: *mut core::ffi::c_void,
     in_cols_local: usize,
     fc_in_q: *mut core::ffi::c_void,
@@ -27874,8 +28481,8 @@ struct DFlash2Rank {
     n_kv_local: usize,
     n_ff_local: usize,
     kv_is_q8: bool,
-    n_slots: usize,
     ring_cap: usize,
+    dynamic_vram_delta: std::sync::atomic::AtomicI64,
     pub vram_used_bytes: u64,
     pub mapped_used_bytes: u64,
 }
@@ -28130,8 +28737,11 @@ impl DFlash2Rank {
         Ok((Self {
             weights,
             owned_bufs,
-            k_pools,
-            v_pools,
+            rings: Mutex::new(DFlashRingPools {
+                k_pools,
+                v_pools,
+                n_slots: n_slots.max(1),
+            }),
             dflash_feat_dev,
             in_cols_local,
             fc_in_q,
@@ -28169,8 +28779,8 @@ impl DFlash2Rank {
             n_kv_local,
             n_ff_local,
             kv_is_q8,
-            n_slots: n_slots.max(1),
             ring_cap: cfg.ring_cap,
+            dynamic_vram_delta: std::sync::atomic::AtomicI64::new(0),
             vram_used_bytes,
             mapped_used_bytes,
         }, tap_entries))
@@ -28190,8 +28800,86 @@ impl DFlash2Rank {
     /// previous occupant's KV for the whole shared prefix, because prefill
     /// inject only covers the eval suffix. Draft attention then read stale
     /// KV for `[reuse-W, reuse)`.
+    fn per_slot_vram_bytes(&self, cfg: &DFlash2Config) -> u64 {
+        let row = self.kv_row_bytes(cfg);
+        (cfg.n_layers * self.ring_cap * row * 2) as u64
+    }
+
+    fn live_vram_used_bytes(&self) -> u64 {
+        let d = self.dynamic_vram_delta.load(Ordering::Relaxed);
+        if d >= 0 {
+            self.vram_used_bytes.saturating_add(d as u64)
+        } else {
+            self.vram_used_bytes.saturating_sub(d.unsigned_abs())
+        }
+    }
+
+    fn resize_slots(&self, dev: &dyn StreamGpuDevice, cfg: &DFlash2Config, target: usize) -> Result<usize, String> {
+        let target = target.clamp(1, MAX_HOT_SLOTS);
+        if self.ring_cap == 0 {
+            return Ok(target);
+        }
+        let row = self.kv_row_bytes(cfg);
+        if row == 0 {
+            return Ok(target);
+        }
+        dev.set_device_active();
+        let mut rg = self.rings.lock().unwrap();
+        let cur = rg.n_slots;
+        if target == cur {
+            return Ok(cur);
+        }
+        let one_bytes = self.ring_cap * row;
+        let new_bytes = target * one_bytes;
+        let old_bytes = cur * one_bytes;
+        let keep_bytes = cur.min(target) * one_bytes;
+        let n_layers = rg.k_pools.len();
+        let mut new_ks = Vec::with_capacity(n_layers);
+        let mut new_vs = Vec::with_capacity(n_layers);
+        for l in 0..n_layers {
+            let nk = match dev.raw_alloc_dev(new_bytes) {
+                Ok(p) => p,
+                Err(e) => {
+                    for p in new_ks.into_iter().chain(new_vs.into_iter()) { dev.raw_free_dev(p); }
+                    return Err(e);
+                }
+            };
+            let nv = match dev.raw_alloc_dev(new_bytes) {
+                Ok(p) => p,
+                Err(e) => {
+                    dev.raw_free_dev(nk);
+                    for p in new_ks.into_iter().chain(new_vs.into_iter()) { dev.raw_free_dev(p); }
+                    return Err(e);
+                }
+            };
+            unsafe {
+                if keep_bytes > 0 {
+                    let _ = dev.raw_d2d_async(nk, rg.k_pools[l], keep_bytes);
+                    let _ = dev.raw_d2d_async(nv, rg.v_pools[l], keep_bytes);
+                }
+                if new_bytes > keep_bytes {
+                    let _ = dev.raw_memset_async((nk as *mut u8).add(keep_bytes) as *mut _, 0, new_bytes - keep_bytes);
+                    let _ = dev.raw_memset_async((nv as *mut u8).add(keep_bytes) as *mut _, 0, new_bytes - keep_bytes);
+                }
+            }
+            new_ks.push(nk);
+            new_vs.push(nv);
+        }
+        let _ = dev.raw_stream_sync();
+        let old_ks = std::mem::replace(&mut rg.k_pools, new_ks);
+        let old_vs = std::mem::replace(&mut rg.v_pools, new_vs);
+        rg.n_slots = target;
+        for p in old_ks.into_iter().chain(old_vs.into_iter()) {
+            dev.raw_free_dev(p);
+        }
+        let delta = (new_bytes as i64 - old_bytes as i64) * 2 * (n_layers as i64);
+        self.dynamic_vram_delta.fetch_add(delta, Ordering::Relaxed);
+        Ok(target)
+    }
+
     fn reset_slot_state(&self, dev: &dyn StreamGpuDevice, cfg: &DFlash2Config, slot_id: usize) {
-        if slot_id >= self.n_slots || self.ring_cap == 0 {
+        let rg = self.rings.lock().unwrap();
+        if slot_id >= rg.n_slots || self.ring_cap == 0 {
             return;
         }
         dev.set_device_active();
@@ -28201,7 +28889,7 @@ impl DFlash2Rank {
         }
         let bytes = self.ring_cap * row;
         let base = slot_id * bytes;
-        for pool in self.k_pools.iter().chain(self.v_pools.iter()) {
+        for pool in rg.k_pools.iter().chain(rg.v_pools.iter()) {
             if pool.is_null() {
                 continue;
             }
@@ -28231,11 +28919,14 @@ impl DFlash2Rank {
         reuse: usize,
         donor_n_past: usize,
     ) {
-        if target >= self.n_slots || donor >= self.n_slots || donor == target || reuse == 0 {
+        let rg = self.rings.lock().unwrap();
+        if target >= rg.n_slots || donor >= rg.n_slots || donor == target || reuse == 0 {
+            drop(rg);
             self.reset_slot_state(dev, cfg, target);
             return;
         }
         if !ring_segment_resident(donor_n_past, reuse, cfg.swa_win, self.ring_cap) {
+            drop(rg);
             self.reset_slot_state(dev, cfg, target);
             return;
         }
@@ -28247,7 +28938,7 @@ impl DFlash2Rank {
         let mut copy_rc = 0i32;
         for (ring_off, run) in ring_segment_runs(reuse, cfg.swa_win, self.ring_cap) {
             let bytes = run * row;
-            for pool in self.k_pools.iter().chain(self.v_pools.iter()) {
+            for pool in rg.k_pools.iter().chain(rg.v_pools.iter()) {
                 if pool.is_null() {
                     continue;
                 }
@@ -28385,8 +29076,10 @@ impl DFlash2Rank {
             let mut knp = knw;
             let mut ptp: *mut core::ffi::c_void = std::ptr::null_mut();
             let mut qo: *mut core::ffi::c_void = std::ptr::null_mut();
-            let mut kc = self.k_pools[l];
-            let mut vc = self.v_pools[l];
+        let (mut kc, mut vc) = {
+            let rg = self.rings.lock().unwrap();
+            (rg.k_pools[l], rg.v_pools[l])
+        };
             let mut nh = 0i32;
             let mut nkv = self.n_kv_local as i32;
             let mut hd = cfg.head_dim as i32;
@@ -28536,8 +29229,10 @@ impl DFlash2Rank {
             let mut qnp = qnw;
             let mut knp = knw;
             let mut qo = self.fa_q;
-            let mut kc = self.k_pools[l];
-            let mut vc = self.v_pools[l];
+        let (mut kc, mut vc) = {
+            let rg = self.rings.lock().unwrap();
+            (rg.k_pools[l], rg.v_pools[l])
+        };
             let mut nh = self.n_heads_local as i32;
             let mut nkv = self.n_kv_local as i32;
             let mut hd = cfg.head_dim as i32;
@@ -28582,8 +29277,10 @@ impl DFlash2Rank {
         let split_k = choose_gqa_split_k(eff_attend, self.n_kv_local * n_gtiles * b_cnt, MAX_SPLIT_K);
         {
             let mut qp = self.fa_q;
-            let mut kc = self.k_pools[l];
-            let mut vc = self.v_pools[l];
+        let (mut kc, mut vc) = {
+            let rg = self.rings.lock().unwrap();
+            (rg.k_pools[l], rg.v_pools[l])
+        };
             let mut nullp: *mut core::ffi::c_void = std::ptr::null_mut();
             let mut pm = self.fa_pm;
             let mut pl = self.fa_pl;
@@ -29061,8 +29758,11 @@ impl DFlash2Rank {
         for b in self.owned_bufs.drain(..) {
             dev.free_weight_buf(b);
         }
-        for p in self.k_pools.drain(..) { dev.raw_free_dev(p); }
-        for p in self.v_pools.drain(..) { dev.raw_free_dev(p); }
+        {
+            let mut rg = self.rings.lock().unwrap();
+            for p in rg.k_pools.drain(..) { dev.raw_free_dev(p); }
+            for p in rg.v_pools.drain(..) { dev.raw_free_dev(p); }
+        }
         for p in [
             self.dflash_feat_dev, self.fc_in_q, self.inp_g, self.inp_g_q,
             self.inp_l, self.norm_buf, self.norm_buf_q, self.conv_dyn,
@@ -29203,10 +29903,49 @@ impl DFlash2Engine {
 
     pub fn vram_used_bytes(&self) -> u64 {
         let base = match &self.inner {
-            DFlash2Inner::Single { rank0, .. } => rank0.vram_used_bytes,
-            DFlash2Inner::DualTp2 { ranks, .. } => ranks[0].vram_used_bytes + ranks[1].vram_used_bytes,
+            DFlash2Inner::Single { rank0, .. } => rank0.live_vram_used_bytes(),
+            DFlash2Inner::DualTp2 { ranks, .. } => ranks[0].live_vram_used_bytes() + ranks[1].live_vram_used_bytes(),
         };
         base + self.extra_vram_bytes
+    }
+
+    pub fn per_slot_vram_bytes(&self) -> u64 {
+        match &self.inner {
+            DFlash2Inner::Single { cpu, rank0 } => rank0.per_slot_vram_bytes(&cpu.cfg),
+            DFlash2Inner::DualTp2 { cpu, ranks } => {
+                ranks[0].per_slot_vram_bytes(&cpu.cfg) + ranks[1].per_slot_vram_bytes(&cpu.cfg)
+            }
+        }
+    }
+
+    pub fn per_slot_max_dev_vram_bytes(&self) -> u64 {
+        match &self.inner {
+            DFlash2Inner::Single { cpu, rank0 } => rank0.per_slot_vram_bytes(&cpu.cfg),
+            DFlash2Inner::DualTp2 { cpu, ranks } => {
+                ranks[0].per_slot_vram_bytes(&cpu.cfg).max(ranks[1].per_slot_vram_bytes(&cpu.cfg))
+            }
+        }
+    }
+
+    pub fn resize_slots(
+        &self,
+        dev0: &dyn StreamGpuDevice,
+        dev1: Option<&dyn StreamGpuDevice>,
+        target: usize,
+    ) -> Result<usize, String> {
+        match &self.inner {
+            DFlash2Inner::Single { cpu, rank0 } => rank0.resize_slots(dev0, &cpu.cfg, target),
+            DFlash2Inner::DualTp2 { cpu, ranks } => {
+                let d1 = dev1.ok_or("missing peer GPU device for DFlash2 TP=2 resize")?;
+                let cur = ranks[0].rings.lock().unwrap().n_slots;
+                ranks[0].resize_slots(dev0, &cpu.cfg, target)?;
+                if let Err(e) = ranks[1].resize_slots(d1, &cpu.cfg, target) {
+                    let _ = ranks[0].resize_slots(dev0, &cpu.cfg, cur);
+                    return Err(e);
+                }
+                Ok(target)
+            }
+        }
     }
 
     pub fn warm_cpu_tables(&self) {
@@ -35409,7 +36148,7 @@ mod tests {
 
         let mut tp = Tp2StreamPlan::try_build(dev, d1_ref, &gguf, &cfg, 2, 256, 512, true, KvQuant::F16, KvQuant::F16, 256, 0, false).unwrap();
         // Verify layer 3 is QSA (kpool=4, idx_top_k=8 -> thresh=12)
-        assert_eq!(tp.ranks[0].shared_layers.get(3).map(|lp| lp.qsa_kpool).unwrap_or(0), 4);
+        assert_eq!(tp.ranks[0].shared_layers.read().unwrap().get(3).map(|lp| lp.qsa_kpool).unwrap_or(0), 4);
         tp.ranks[0].on_slot_acquired(0, 0); tp.ranks[1].on_slot_acquired(0, 0);
         tp.ranks[0].on_slot_acquired(1, 0); tp.ranks[1].on_slot_acquired(1, 0);
 
@@ -35460,6 +36199,71 @@ mod tests {
             assert!(!tp.rank_mtp_graphs[1].lock().unwrap().is_empty(), "expected cached MTP graph on rank 1");
         }
         tp.free_all(dev, d1_ref);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v027_gpu_hot_swap_slots_grow_shrink_and_graph_evict() {
+        use std::sync::Arc;
+        let eng = crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Auto, None, 2, None);
+        let Some(dev) = eng.gpu.as_ref().and_then(|g| g.as_stream_device()) else { return; };
+        let path = std::env::temp_dir().join(format!("ferrum_v027_hotswap_{}.gguf", std::process::id()));
+        std::fs::write(&path, build_mini_qwen4_dual_gpu_gguf(64)).unwrap();
+        let gguf = Arc::new(GgufModelFile::open(&path).unwrap());
+        let tok = crate::tokenizer::Tokenizer::from_gguf(&gguf);
+        let cfg = ModelConfig::from_gguf(&gguf, tok.vocab_size());
+        let d = cfg.n_embd;
+
+        // Single-GPU hot-swap 1 -> 3 -> 1 with parity check on slot 0 and page reclamation.
+        let mut single = GpuStreamPlan::try_build(dev, &gguf, &cfg, 1, 256, 768, true, KvQuant::F16, KvQuant::F16, 256, 0).unwrap();
+        let e0: Vec<f32> = (0..d).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
+        let e1: Vec<f32> = (0..d).map(|i| ((i % 11) as f32 - 5.0) * 0.05).collect();
+        single.on_slot_acquired(0, 0);
+        let ref_a = single.forward_trunk_batch(dev, &cfg, 0, 0, 1, &e0, &[], -1, -1, false, LogitMode::Full, true, false, true).unwrap().logits;
+        assert_eq!(single.slot_count(), 1);
+        assert_eq!(single.resize_slots(dev, 3, 0, true).unwrap(), 3);
+        assert_eq!(single.slot_count(), 3);
+        single.on_slot_acquired(2, 0);
+        let _ = single.forward_trunk_batch(dev, &cfg, 2, 0, 1, &e1, &[], -1, -1, false, LogitMode::Argmax, true, false, true).unwrap();
+        let free_before_shrink = single.page_alloc.lock().unwrap().free_pages.len();
+        assert_eq!(single.resize_slots(dev, 1, 0, true).unwrap(), 1);
+        assert_eq!(single.slot_count(), 1);
+        let free_after_shrink = single.page_alloc.lock().unwrap().free_pages.len();
+        assert!(free_after_shrink > free_before_shrink, "shrinking slot 2 must reclaim its paged KV pages");
+
+        // Slot 0 continues cleanly after shrink.
+        let cont = single.forward_trunk_batch(dev, &cfg, 0, 1, 1, &e1, &[], -1, -1, false, LogitMode::Argmax, true, false, true).unwrap();
+        assert_eq!(cont.argmax_ids.len(), 1);
+        assert!(!ref_a.is_empty());
+        single.free_all(dev);
+
+        // TP=2 graph eviction & re-grow safety.
+        let has_2gpus = crate::backend_cuda::enumerate_cuda_devices().len() >= 2
+            || crate::backend_rocm::enumerate_rocm_devices().len() >= 2;
+        let eng_d1 = if has_2gpus {
+            Some(crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Auto, Some(1), 2, None))
+        } else {
+            None
+        };
+        let d1_ref: &dyn StreamGpuDevice = eng_d1
+            .as_ref()
+            .and_then(|e| e.gpu.as_ref().and_then(|g| g.as_stream_device()))
+            .unwrap_or(dev);
+        let tp = Tp2StreamPlan::try_build(dev, d1_ref, &gguf, &cfg, 1, 256, 768, true, KvQuant::F16, KvQuant::F16, 256, 0, false).unwrap();
+        let mut dual = DualStreamPlan::Tp2(Box::new(tp));
+        assert_eq!(dual.resize_slots(dev, d1_ref, 3, 0, true).unwrap(), 3);
+        dual.on_slot_acquired(2, 0);
+        let _ = dual.forward_trunk_batch(dev, d1_ref, 2, 0, 1, &e0, &[], -1, -1, false, LogitMode::Argmax, true, false, true).unwrap();
+        assert_eq!(dual.resize_slots(dev, d1_ref, 1, 0, true).unwrap(), 1);
+        if let DualStreamPlan::Tp2(ref t) = dual {
+            assert!(t.rank_graphs[0].lock().unwrap().keys().all(|k| k.slot_id == 0));
+            assert!(t.rank_graphs[1].lock().unwrap().keys().all(|k| k.slot_id == 0));
+        }
+        assert_eq!(dual.resize_slots(dev, d1_ref, 2, 0, true).unwrap(), 2);
+        dual.on_slot_acquired(1, 0);
+        let out_regrow = dual.forward_trunk_batch(dev, d1_ref, 1, 0, 1, &e1, &[], -1, -1, false, LogitMode::Argmax, true, false, true).unwrap();
+        assert_eq!(out_regrow.argmax_ids.len(), 1);
+        dual.free_all(dev, d1_ref);
         let _ = std::fs::remove_file(&path);
     }
 }

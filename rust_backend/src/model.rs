@@ -1629,6 +1629,115 @@ impl Model {
         self.dflash.is_some()
     }
 
+    pub fn headroom_floor_bytes(&self) -> u64 {
+        if let Ok(v) = std::env::var("FERRUM_SLOT_MIN_FREE_VRAM_MB") {
+            if let Ok(mb) = v.trim().parse::<u64>() {
+                return mb.saturating_mul(1024 * 1024);
+            }
+        }
+        if matches!(self.dual_stream, Some(crate::gpu_stream::DualStreamPlan::Tp2(_))) {
+            96 * 1024 * 1024
+        } else if self.has_gpu_stream() {
+            48 * 1024 * 1024
+        } else {
+            0
+        }
+    }
+
+    pub fn slot_headroom_info(&self, fallback_slots: usize) -> crate::gpu_stream::SlotHeadroomInfo {
+        let floor = self.headroom_floor_bytes();
+        let mut info = if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
+            ppn.slot_headroom_info(&devs, floor)
+        } else if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
+            dual.slot_headroom_info(dev0, dev1, floor)
+        } else if let (Some(plan), Some(dev)) = (&self.gpu_stream, self.stream_gpu()) {
+            plan.slot_headroom_info(dev, floor)
+        } else {
+            return crate::gpu_stream::SlotHeadroomInfo {
+                current_slots: fallback_slots.max(1),
+                per_slot_vram_bytes: 0,
+                per_slot_max_dev_vram_bytes: 0,
+                free_vram_bytes: 0,
+                headroom_floor_bytes: 0,
+                max_hot_slots_est: crate::gpu_stream::MAX_HOT_SLOTS,
+            };
+        };
+        if let Some(ref df) = self.dflash {
+            info.per_slot_vram_bytes = info.per_slot_vram_bytes.saturating_add(df.per_slot_vram_bytes());
+            info.per_slot_max_dev_vram_bytes = info.per_slot_max_dev_vram_bytes.saturating_add(df.per_slot_max_dev_vram_bytes());
+            if info.per_slot_max_dev_vram_bytes > 0 {
+                let extra = (info.free_vram_bytes.saturating_sub(floor) / info.per_slot_max_dev_vram_bytes) as usize;
+                info.max_hot_slots_est = info.current_slots.saturating_add(extra).clamp(1, crate::gpu_stream::MAX_HOT_SLOTS);
+            }
+        }
+        info
+    }
+
+    pub fn gpu_resize_slots(&self, target: usize, force: bool) -> Result<usize, String> {
+        let target = target.clamp(1, crate::gpu_stream::MAX_HOT_SLOTS);
+        let floor = self.headroom_floor_bytes();
+        let df_per_max = self.dflash.as_ref().map(|d| d.per_slot_max_dev_vram_bytes()).unwrap_or(0);
+        if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
+            let _g = self.dual_step_mu.lock().unwrap();
+            let cur = ppn.slot_count();
+            if target == cur {
+                return Ok(cur);
+            }
+            let trunk_floor = if target > cur {
+                floor.saturating_add((target - cur) as u64 * df_per_max)
+            } else {
+                0
+            };
+            ppn.resize_slots(&devs, target, trunk_floor, force)?;
+            if let Some(ref df) = self.dflash {
+                if let Err(e) = df.resize_slots(devs[0], devs.get(1).copied(), target) {
+                    let _ = ppn.resize_slots(&devs, cur, 0, true);
+                    return Err(e);
+                }
+            }
+            Ok(target)
+        } else if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
+            let _g = self.dual_step_mu.lock().unwrap();
+            let cur = dual.slot_count();
+            if target == cur {
+                return Ok(cur);
+            }
+            let trunk_floor = if target > cur {
+                floor.saturating_add((target - cur) as u64 * df_per_max)
+            } else {
+                0
+            };
+            dual.resize_slots(dev0, dev1, target, trunk_floor, force)?;
+            if let Some(ref df) = self.dflash {
+                if let Err(e) = df.resize_slots(dev0, Some(dev1), target) {
+                    let _ = dual.resize_slots(dev0, dev1, cur, 0, true);
+                    return Err(e);
+                }
+            }
+            Ok(target)
+        } else if let (Some(plan), Some(dev)) = (&self.gpu_stream, self.stream_gpu()) {
+            let cur = plan.slot_count();
+            if target == cur {
+                return Ok(cur);
+            }
+            let trunk_floor = if target > cur {
+                floor.saturating_add((target - cur) as u64 * df_per_max)
+            } else {
+                0
+            };
+            plan.resize_slots(dev, target, trunk_floor, force)?;
+            if let Some(ref df) = self.dflash {
+                if let Err(e) = df.resize_slots(dev, None, target) {
+                    let _ = plan.resize_slots(dev, cur, 0, true);
+                    return Err(e);
+                }
+            }
+            Ok(target)
+        } else {
+            Ok(target)
+        }
+    }
+
     pub fn reset_dflash_slot(&self, slot_id: usize) {
         if let Some(df) = &self.dflash {
             if let Some(dev0) = self.stream_gpu() {

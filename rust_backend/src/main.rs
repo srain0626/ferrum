@@ -60,7 +60,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.26.1";
+pub const FERRUM_VERSION: &str = "0.27.0";
 
 fn print_help() {
     println!(
@@ -263,6 +263,8 @@ fn main() {
     let mut auto = false;
     let mut auto_dry_run = false;
     let mut auto_candidates: Vec<PathBuf> = Vec::new();
+    let mut auto_slots: Option<bool> = None;
+    let mut max_slots_cfg: Option<usize> = None;
     let mut flywheel_dir: Option<PathBuf> = std::env::var("FERRUM_FLYWHEEL_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -334,6 +336,12 @@ fn main() {
                 }
                 if let Some(np) = v.get("parallel").and_then(|x| x.as_usize()) {
                     opts.n_slots = np.max(1);
+                }
+                if let Some(a_s) = v.get("auto_slots").and_then(|x| x.as_bool()) {
+                    auto_slots = Some(a_s);
+                }
+                if let Some(ms) = v.get("max_slots").and_then(|x| x.as_usize()) {
+                    max_slots_cfg = Some(ms.min(gpu_stream::MAX_HOT_SLOTS));
                 }
                 if let Some(kvu) = v.get("kv_unified").and_then(|x| x.as_bool()) {
                     opts.unified_kv = kvu;
@@ -444,6 +452,19 @@ fn main() {
                 }
             }
             "-np" | "--parallel" => opts.n_slots = next(&mut i).parse().unwrap_or(1).max(1),
+            "--auto-slots" => {
+                if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                    let v = next(&mut i).to_ascii_lowercase();
+                    auto_slots = Some(!matches!(v.as_str(), "0" | "false" | "off" | "no"));
+                } else {
+                    auto_slots = Some(true);
+                }
+            }
+            "--max-slots" => {
+                if let Ok(ms) = next(&mut i).parse::<usize>() {
+                    max_slots_cfg = Some(ms.min(gpu_stream::MAX_HOT_SLOTS));
+                }
+            }
             "-kvu" | "--kv-unified" => opts.unified_kv = true,
             "-c" | "--ctx-size" => {
                 let val = next(&mut i);
@@ -970,6 +991,7 @@ fn main() {
                 no_agent,
                 agent_cfg_dir,
             );
+            srv_state.configure_elastic_slots(auto_slots, max_slots_cfg);
             if let Some(ref fdir) = flywheel_dir {
                 std::env::set_var("FERRUM_FLYWHEEL_DIR", fdir);
                 let fw_cfg = flywheel::FlywheelConfig {

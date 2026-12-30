@@ -38,7 +38,7 @@ const MAX_CHAT_ENTRIES: usize = 600;
 const CHARS_PER_TOK_INIT: f64 = 3.0;
 
 pub const SLASH_COMMANDS: &[&str] = &[
-    "/help", "/build", "/plan", "/explore", "/review", "/mode", "/think", "/bestof", "/lang", "/perm",
+    "/help", "/build", "/plan", "/explore", "/review", "/mode", "/think", "/bestof", "/slots", "/lang", "/perm",
     "/compact", "/fork", "/new", "/sessions", "/resume", "/undo", "/diff",
     "/spawn", "/jobs", "/job", "/merge", "/drop", "/cluster", "/council", "/consult",
     "/playbook", "/ctm", "/memory", "/clear",
@@ -1844,7 +1844,25 @@ pub fn spawn_worktree_job(sess: &AgentSession, task: &str) -> Result<String, Str
     let jid = id.clone();
     let t_str = task.to_string();
     let wt_disp = wt_dir.display().to_string();
+    let is_primary_node = peer_name == "primary";
+    let prim_api_root = crate::agent::normalize_api_urls(&prim_base).1;
+    let lease_inproc = sub_inproc.clone();
+    let lease_key = prim_key.clone();
+    let running_primary = {
+        global_worktrees()
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|j| j.state == "RUNNING" && j.peer_name == "primary")
+            .count()
+    };
+    let wt_lease = if is_primary_node {
+        crate::agent::SlotLeaseGuard::acquire(lease_inproc, &prim_api_root, &lease_key, (1 + running_primary).min(8))
+    } else {
+        None
+    };
     std::thread::spawn(move || {
+        let _keep_lease = wt_lease;
         let mut child = AgentSession::new(sub_cfg, cfg_dir);
         child.inprocess_server = sub_inproc;
         child.agent_mode = "build".to_string();
@@ -1994,6 +2012,59 @@ pub fn drop_worktree_job(sess: &AgentSession, id: &str) -> Result<String, String
 // ---------------------------------------------------------------------------
 // Slash Command Handler
 // ---------------------------------------------------------------------------
+pub fn handle_slots_slash(sess: &AgentSession, rest: &str) -> Result<String, String> {
+    let r = rest.trim();
+    if r.is_empty() || r.eq_ignore_ascii_case("status") {
+        let val = sess.slot_status()?;
+        return Ok(crate::agent::format_slot_status_summary(&val));
+    }
+    let parts: Vec<&str> = r.split_whitespace().collect();
+    let first = parts[0].to_ascii_lowercase();
+    let mut body = BTreeMap::new();
+    match first.as_str() {
+        "fixed" | "off" => {
+            body.insert("auto".to_string(), jbool(false));
+        }
+        "auto" => {
+            body.insert("auto".to_string(), jbool(true));
+            if let Some(rng) = parts.get(1) {
+                if let Some((a, b)) = rng.split_once("..") {
+                    if let Ok(mn) = a.trim().parse::<usize>() {
+                        body.insert("min_slots".to_string(), jnum(mn.max(1) as f64));
+                    }
+                    if let Ok(mx) = b.trim().parse::<usize>() {
+                        body.insert("max_slots".to_string(), jnum(mx as f64));
+                    }
+                } else if let Ok(mx) = rng.parse::<usize>() {
+                    body.insert("max_slots".to_string(), jnum(mx as f64));
+                }
+            }
+        }
+        "wait" => {
+            let n_s = parts.get(1).ok_or("usage: /slots wait <N>")?;
+            let n = n_s.parse::<usize>().map_err(|_| "usage: /slots wait <N>")?;
+            body.insert("n_slots".to_string(), jnum(n as f64));
+            body.insert("wait".to_string(), jbool(true));
+        }
+        s if s.starts_with('+') => {
+            let d = s[1..].parse::<isize>().map_err(|_| "usage: /slots +<k>")?;
+            body.insert("delta".to_string(), jnum(d as f64));
+        }
+        s if s.starts_with('-') => {
+            let d = s[1..].parse::<isize>().map_err(|_| "usage: /slots -<k>")?;
+            body.insert("delta".to_string(), jnum(-(d as f64)));
+        }
+        other => {
+            let n = other.parse::<usize>().map_err(|_| {
+                "usage: /slots [status | <N> | +<k> | -<k> | wait <N> | auto [min..max] | fixed]"
+            })?;
+            body.insert("n_slots".to_string(), jnum(n as f64));
+        }
+    }
+    let val = sess.request_slot_resize(&json::Val::Obj(body))?;
+    Ok(crate::agent::format_slot_status_summary(&val))
+}
+
 pub fn handle_slash_command(
     sess: &mut AgentSession,
     data: &mut CodingSessionData,
@@ -2008,7 +2079,7 @@ pub fn handle_slash_command(
     match low.as_str() {
         "/help" => Ok(
             "Commands: /build /plan /explore /review | /think <auto|off|low|med|high|xhigh> | \
-             /bestof <off|auto|2|3|4> | /lang <off|auto|ko|en|ja|zh> | /perm <auto|ask> | \
+             /bestof <off|auto|2|3|4> | /slots [status|N|+k|-k|wait N|auto [min..max]|fixed] | /lang <off|auto|ko|en|ja|zh> | /perm <auto|ask> | \
              /compact (Depth-1) | /fork [title] | /new [title] | /sessions | /resume <id> | /undo | /diff | \
              /spawn <task> | /jobs | /job <id> | /merge <id> | /drop <id> | \
              /cluster | /council <question> | /playbook [query|clear] | \
@@ -2081,6 +2152,7 @@ pub fn handle_slash_command(
             }
             Ok(format!("best_of -> {}", r))
         }
+        "/slots" => handle_slots_slash(sess, rest),
         "/playbook" => {
             if rest.eq_ignore_ascii_case("clear") {
                 crate::agent::clear_playbook(&sess.state_dir)?;
@@ -2994,6 +3066,45 @@ mod tests {
         let pb_empty = handle_slash_command(&mut sess, &mut data, "/playbook").unwrap();
         assert!(pb_empty.contains("empty"), "{}", pb_empty);
         assert!(handle_slash_command(&mut sess, &mut data, "/playbook clear").unwrap().contains("cleared"));
+
+        // 6. /slots slash command (in-process ServerState hot-swap)
+        let gguf_p = std::env::temp_dir().join(format!("ferrum_ca_v027_{}.gguf", std::process::id()));
+        {
+            let mut b = Vec::new();
+            let push_str = |v: &mut Vec<u8>, s: &str| {
+                v.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                v.extend_from_slice(s.as_bytes());
+            };
+            b.extend_from_slice(b"GGUF");
+            b.extend_from_slice(&3u32.to_le_bytes());
+            b.extend_from_slice(&0u64.to_le_bytes());
+            b.extend_from_slice(&6u64.to_le_bytes());
+            push_str(&mut b, "general.architecture"); b.extend_from_slice(&8u32.to_le_bytes()); push_str(&mut b, "llama");
+            push_str(&mut b, "llama.embedding_length"); b.extend_from_slice(&4u32.to_le_bytes()); b.extend_from_slice(&16u32.to_le_bytes());
+            push_str(&mut b, "llama.block_count"); b.extend_from_slice(&4u32.to_le_bytes()); b.extend_from_slice(&1u32.to_le_bytes());
+            push_str(&mut b, "llama.attention.head_count"); b.extend_from_slice(&4u32.to_le_bytes()); b.extend_from_slice(&2u32.to_le_bytes());
+            push_str(&mut b, "llama.attention.head_count_kv"); b.extend_from_slice(&4u32.to_le_bytes()); b.extend_from_slice(&2u32.to_le_bytes());
+            push_str(&mut b, "llama.context_length"); b.extend_from_slice(&4u32.to_le_bytes()); b.extend_from_slice(&64u32.to_le_bytes());
+            fs::write(&gguf_p, b).unwrap();
+        }
+        let eng = crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Cpu, None, 1, None);
+        let mut opts = crate::model::LoadOptions::default();
+        opts.n_slots = 1;
+        opts.n_ctx = 64;
+        if let Ok(m) = crate::model::Model::load(&gguf_p, eng, opts, Some("ca-slots".to_string())) {
+            let st_s = Arc::new(crate::server::ServerState::new_with_options(Arc::new(m), None, true, None));
+            sess.inprocess_server = Some(Arc::clone(&st_s));
+            let s0 = handle_slash_command(&mut sess, &mut data, "/slots").unwrap();
+            assert!(s0.contains("active=1"), "{}", s0);
+            let s1 = handle_slash_command(&mut sess, &mut data, "/slots 3").unwrap();
+            assert!(s1.contains("active=3"), "{}", s1);
+            let s2 = handle_slash_command(&mut sess, &mut data, "/slots -1").unwrap();
+            assert!(s2.contains("active=2"), "{}", s2);
+            let s3 = handle_slash_command(&mut sess, &mut data, "/slots auto 1..4").unwrap();
+            assert!(s3.contains("auto=on") && s3.contains("max_cap=4"), "{}", s3);
+            sess.inprocess_server = None;
+        }
+        let _ = fs::remove_file(&gguf_p);
 
         let _ = srv.join();
         let _ = fs::remove_dir_all(&ws);

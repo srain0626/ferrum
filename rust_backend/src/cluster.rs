@@ -37,6 +37,8 @@ pub struct PeerHealth {
     pub total_slots: usize,
     pub busy_slots: usize,
     pub free_slots: usize,
+    pub max_hot_slots_est: usize,
+    pub auto_slots: bool,
     pub last_tg_tps: f64,
     pub latency_ms: f64,
     pub is_primary: bool,
@@ -303,6 +305,8 @@ pub fn probe_peer(peer: &ClusterPeerConfig, is_primary: bool, timeout_ms: u64) -
         total_slots: 0,
         busy_slots: 0,
         free_slots: 0,
+        max_hot_slots_est: 0,
+        auto_slots: false,
         last_tg_tps: 0.0,
         latency_ms: 0.0,
         is_primary,
@@ -329,6 +333,8 @@ pub fn probe_peer(peer: &ClusterPeerConfig, is_primary: bool, timeout_ms: u64) -
             .and_then(|x| x.as_usize())
             .unwrap_or(0);
         h.total_slots = v.get("total_slots").and_then(|x| x.as_usize()).unwrap_or(1);
+        h.max_hot_slots_est = v.get("max_hot_slots_est").and_then(|x| x.as_usize()).unwrap_or(h.total_slots);
+        h.auto_slots = v.get("auto_slots").and_then(|x| x.as_bool()).unwrap_or(false);
     }
     if let Ok((sc, sbody)) = http_json_request("GET", &format!("{}/slots", origin), &peer.api_key, None, timeout_ms) {
         if sc == 200 {
@@ -352,6 +358,9 @@ pub fn probe_peer(peer: &ClusterPeerConfig, is_primary: bool, timeout_ms: u64) -
                 }
                 h.busy_slots = busy;
                 h.free_slots = h.total_slots.saturating_sub(busy);
+                if h.max_hot_slots_est < h.total_slots {
+                    h.max_hot_slots_est = h.total_slots;
+                }
                 h.last_tg_tps = best_tg;
             }
         }
@@ -420,7 +429,9 @@ pub fn select_peer_from_probed(
             .max_by_key(|(c, h)| {
                 let non_prim = !h.is_primary;
                 let has_role = c.roles.iter().any(|r| r == "explore" || r == "parallel" || r == "subagent");
-                (h.free_slots > 0, non_prim, has_role, h.free_slots, c.priority)
+                let elastic_extra = if h.auto_slots { h.max_hot_slots_est.saturating_sub(h.total_slots) } else { 0 };
+                let elastic_free = h.free_slots.saturating_add(elastic_extra);
+                (elastic_free > 0, non_prim, has_role, elastic_free, c.priority)
             })
             .map(|(c, h)| (c.clone(), h.clone())),
         ClusterRole::IndependentCritic => healthy
@@ -460,6 +471,8 @@ pub fn cluster_status_json(cfg: &json::Val, primary_base: &str, primary_key: &st
                 ("total_slots", jnum(h.total_slots as f64)),
                 ("busy_slots", jnum(h.busy_slots as f64)),
                 ("free_slots", jnum(h.free_slots as f64)),
+                ("max_hot_slots_est", jnum(h.max_hot_slots_est as f64)),
+                ("auto_slots", jbool(h.auto_slots)),
                 ("last_tg_tps", jnum((h.last_tg_tps * 100.0).round() / 100.0)),
                 ("latency_ms", jnum((h.latency_ms * 10.0).round() / 10.0)),
                 ("roles", json::Val::Arr(c.roles.iter().cloned().map(jstr).collect())),

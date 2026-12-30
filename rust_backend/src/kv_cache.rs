@@ -32,6 +32,7 @@ impl SlotRole {
 #[derive(Default)]
 pub struct SlotLive {
     pub busy: AtomicBool,
+    pub draining: AtomicBool,
     pub id_task: AtomicU64,
     pub n_ctx: AtomicU64,
     pub n_prompt_tokens: AtomicU64,
@@ -451,6 +452,7 @@ pub struct SlotCheckpoint {
 pub struct Slot {
     pub id: usize,
     pub busy: bool,
+    pub draining: bool,
     pub last_used_seq: u64,
     pub mtp_accept_ema: f32,
     /// Per-depth conditional acceptance tracker for adaptive draft budget.
@@ -546,6 +548,7 @@ impl Slot {
         Self {
             id,
             busy: false,
+            draining: false,
             last_used_seq: 0,
             mtp_accept_ema: 0.60,
             spec_adapt: crate::spec_adapt::SpecAdapt::default(),
@@ -742,6 +745,13 @@ pub struct KvPool {
     pub slots: Vec<Slot>,
     pub unified: bool,
     pub total_ctx: usize,
+    pub per_slot_n_ctx: usize,
+    pub kv_dim: usize,
+    pub ctk: KvQuant,
+    pub ctv: KvQuant,
+    pub layer_specs: Vec<LayerSpec>,
+    pub has_recurrent: bool,
+    pub target_slots: usize,
     pub clock: u64,
     pub last_fork: Option<ForkInfo>,
 }
@@ -792,7 +802,87 @@ impl KvPool {
         for i in 0..ns {
             slots.push(Slot::new_with_specs(i, slot_ctx, kv_dim, ctk, ctv, specs, has_recurrent));
         }
-        Self { slots, unified, total_ctx, clock: 0, last_fork: None }
+        Self {
+            slots,
+            unified,
+            total_ctx,
+            per_slot_n_ctx: slot_ctx,
+            kv_dim,
+            ctk,
+            ctv,
+            layer_specs: specs.to_vec(),
+            has_recurrent,
+            target_slots: ns,
+            clock: 0,
+            last_fork: None,
+        }
+    }
+
+    pub fn alloc_extra_slot(&self, id: usize) -> Slot {
+        Slot::new_with_specs(
+            id,
+            self.per_slot_n_ctx,
+            self.kv_dim,
+            self.ctk,
+            self.ctv,
+            &self.layer_specs,
+            self.has_recurrent,
+        )
+    }
+
+    pub fn active_slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn busy_slot_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.busy).count()
+    }
+
+    pub fn draining_slot_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.draining).count()
+    }
+
+    /// Grow the CPU slot pool up to `target`, clearing any stale `draining` flags
+    /// on slots `< target`. Returns the new physical slot count.
+    pub fn grow_to(&mut self, target: usize) -> usize {
+        let target = target.max(1);
+        self.target_slots = target;
+        for s in &mut self.slots {
+            if s.id < target {
+                s.draining = false;
+                if let Some(ref lv) = s.live {
+                    lv.draining.store(false, Ordering::Relaxed);
+                }
+            }
+        }
+        while self.slots.len() < target {
+            let sid = self.slots.len();
+            self.slots.push(self.alloc_extra_slot(sid));
+        }
+        self.slots.len()
+    }
+
+    /// Mark slots `>= target` as `draining` and immediately pop all contiguous idle
+    /// tail slots down to `max(target, highest_busy + 1)`. Returns the remaining
+    /// physical slot count (`new_phys_len`).
+    pub fn begin_shrink_to(&mut self, target: usize) -> usize {
+        let target = target.max(1);
+        self.target_slots = target;
+        for s in &mut self.slots {
+            let d = s.id >= target;
+            s.draining = d;
+            if let Some(ref lv) = s.live {
+                lv.draining.store(d, Ordering::Relaxed);
+            }
+        }
+        while self.slots.len() > target {
+            if self.slots.last().map(|s| !s.busy).unwrap_or(false) {
+                self.slots.pop();
+            } else {
+                break;
+            }
+        }
+        self.slots.len()
     }
 
     /// Explicit scheduling affinity for multi-slot pools.
@@ -804,10 +894,14 @@ impl KvPool {
 
     /// Estimate idle vs busy prefix reuse without acquiring (sticky routing).
     pub fn peek_reuse(&self, prompt: &[u32], role: SlotRole) -> ReusePeek {
-        let multi = self.slots.len() >= 2;
-        let has_idle_aux = multi && self.slots.iter().any(|s| s.id >= 1 && !s.busy);
+        let live_slots = self.slots.iter().filter(|s| !s.draining).count();
+        let multi = live_slots >= 2;
+        let has_idle_aux = multi && self.slots.iter().any(|s| s.id >= 1 && !s.busy && !s.draining);
         let mut peek = ReusePeek::default();
         for s in &self.slots {
+            if s.draining {
+                continue;
+            }
             if role == SlotRole::Aux && has_idle_aux && s.id == 0 && !s.busy {
                 continue;
             }
@@ -862,12 +956,13 @@ impl KvPool {
     /// longest-common-prefix (LCP) similarity.
     /// Returns `(slot_id, reuse_len, lcp_similarity)`.
     pub fn acquire_slot_with_role(&mut self, prompt: &[u32], role: SlotRole) -> Option<(usize, usize, f32)> {
-        let multi = self.slots.len() >= 2;
-        let has_idle_aux = multi && self.slots.iter().any(|s| s.id >= 1 && !s.busy);
+        let live_slots = self.slots.iter().filter(|s| !s.draining).count();
+        let multi = live_slots >= 2;
+        let has_idle_aux = multi && self.slots.iter().any(|s| s.id >= 1 && !s.busy && !s.draining);
         // (slot_id, effective, sig_effective, slot_n_past, last_used_seq, sim, ckpt_idx)
         let mut best: Option<(usize, usize, usize, usize, u64, f32, Option<usize>)> = None;
         for s in &self.slots {
-            if s.busy {
+            if s.busy || s.draining {
                 continue;
             }
             if role == SlotRole::Aux && has_idle_aux && s.id == 0 {
@@ -968,7 +1063,7 @@ impl KvPool {
             // (donor, target, reuse, target_n_past)
             let mut fork: Option<(usize, usize, usize, usize)> = None;
             for d in &self.slots {
-                if d.busy || d.n_past < FORK_MIN_TOKENS {
+                if d.busy || d.draining || d.n_past < FORK_MIN_TOKENS {
                     continue;
                 }
                 let max_cmp = d.tokens.len().min(prompt.len());
@@ -1005,7 +1100,7 @@ impl KvPool {
                     continue;
                 }
                 for t in &self.slots {
-                    if t.busy || t.id == d.id {
+                    if t.busy || t.draining || t.id == d.id {
                         continue;
                     }
                     if role == SlotRole::Aux && has_idle_aux && t.id == 0 {
@@ -1463,5 +1558,50 @@ mod tests {
         assert_eq!(kv_gpu_mode(KvQuant::Q5Rot, KvQuant::Q5Rot, 96), 0);
         assert_eq!(kv_row_bytes(2, 2, 128), 2 * 4 * 22);
         assert_eq!(kv_row_bytes(3, 2, 128), 2 * 4 * 18);
+    }
+
+    #[test]
+    fn hot_swap_grow_shrink_and_graceful_drain() {
+        let mut pool = KvPool::new(1, 8192, true, 1, 16, KvQuant::F16, KvQuant::F16, 0, 0, 0, false);
+        assert_eq!(pool.active_slot_count(), 1);
+        assert_eq!(pool.target_slots, 1);
+
+        // Anchor hot prefix on slot 0.
+        pool.slots[0].tokens = (0..1024).collect();
+        pool.slots[0].n_past = 1024;
+
+        // Grow 1 -> 4 without disturbing slot 0.
+        assert_eq!(pool.grow_to(4), 4);
+        assert_eq!(pool.slots[0].n_past, 1024);
+        assert_eq!(pool.slots[3].id, 3);
+        assert!(!pool.slots[3].draining);
+
+        // Hold slot 2 busy, leave slot 3 idle, then shrink 4 -> 1.
+        pool.slots[2].busy = true;
+        let phys = pool.begin_shrink_to(1);
+        assert_eq!(phys, 3, "idle slot 3 must pop immediately while busy slot 2 stays");
+        assert_eq!(pool.target_slots, 1);
+        assert!(!pool.slots[0].draining);
+        assert!(pool.slots[1].draining);
+        assert!(pool.slots[2].draining);
+        assert_eq!(pool.draining_slot_count(), 2);
+
+        // Draining slot 1 must not be acquirable and must not be counted in peek.
+        let p_aux = vec![999u32; 16];
+        let (sid, _, _) = pool.acquire_slot_with_role(&p_aux, SlotRole::Auto).unwrap();
+        assert_eq!(sid, 0, "only non-draining slot 0 may be acquired");
+        pool.release_slot(0);
+
+        // Grow back up to 2 while slot 2 is still draining: slot 1 un-drains cleanly, slot 2 stays draining.
+        assert_eq!(pool.grow_to(2), 3);
+        assert!(!pool.slots[1].draining);
+        assert!(pool.slots[2].draining);
+
+        // Shrink again to 1, then release slot 2 -> pops down to 1.
+        assert_eq!(pool.begin_shrink_to(1), 3);
+        pool.release_slot(2);
+        assert_eq!(pool.begin_shrink_to(1), 1);
+        assert_eq!(pool.draining_slot_count(), 0);
+        assert_eq!(pool.active_slot_count(), 1);
     }
 }

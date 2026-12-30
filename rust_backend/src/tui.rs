@@ -1133,6 +1133,9 @@ pub struct TuiState {
     pub n_ctx: u64,
     pub total_slots: usize,
     pub busy_slots: usize,
+    pub draining_slots: usize,
+    pub max_hot_slots_est: usize,
+    pub auto_slots: bool,
     pub n_params: Option<u64>,
     pub model_size: Option<u64>,
     pub ferrum_gpu_mb: u64,
@@ -1229,6 +1232,9 @@ impl Default for TuiState {
             n_ctx: 65536,
             total_slots: 1,
             busy_slots: 0,
+            draining_slots: 0,
+            max_hot_slots_est: 1,
+            auto_slots: false,
             n_params: None,
             model_size: None,
             ferrum_gpu_mb: 0,
@@ -1680,6 +1686,15 @@ pub fn poll_once(
                     if let Some(ts) = v.get("total_slots").and_then(|x| x.as_usize()).filter(|&n| n > 0) {
                         st.total_slots = ts;
                     }
+                    if let Some(ds) = v.get("draining_slots").and_then(|x| x.as_usize()) {
+                        st.draining_slots = ds;
+                    }
+                    if let Some(ms) = v.get("max_hot_slots_est").and_then(|x| x.as_usize()).filter(|&n| n > 0) {
+                        st.max_hot_slots_est = ms;
+                    }
+                    if let Some(as_b) = v.get("auto_slots").and_then(|x| x.as_bool()) {
+                        st.auto_slots = as_b;
+                    }
                     if let Some(nc) = v.get("default_generation_settings").and_then(|g| g.get("n_ctx")).and_then(|x| x.as_usize()).filter(|&n| n >= 64) {
                         st.n_ctx = nc as u64;
                     }
@@ -1826,7 +1841,11 @@ pub fn poll_once(
         views.push(sv);
     }
     if !views.is_empty() {
-        st.total_slots = st.total_slots.max(views.len());
+        st.total_slots = views.len();
+        st.draining_slots = raw_slots
+            .iter()
+            .filter(|s| s.get("draining").and_then(|x| x.as_bool()).unwrap_or(false))
+            .count();
     }
     st.busy_slots = busy_n;
     let cur = views.iter().find(|s| s.processing).or_else(|| views.first()).cloned();
@@ -2580,7 +2599,13 @@ pub fn render_tui_frame(st: &TuiState, width: usize, height: usize, plain: bool)
     let mut meta = vec!["[ferrum]".to_string()];
     if !st.ftype.is_empty() { meta.push(st.ftype.clone()); }
     if st.n_ctx > 0 { meta.push(format!("ctx {}", fmt_int(Some(st.n_ctx)))); }
-    meta.push(format!("slots {}", st.total_slots.max(1)));
+    if st.draining_slots > 0 {
+        meta.push(format!("slots {}(-{})", st.total_slots.max(1), st.draining_slots));
+    } else if st.auto_slots && st.max_hot_slots_est > st.total_slots {
+        meta.push(format!("slots {}/~{}", st.total_slots.max(1), st.max_hot_slots_est));
+    } else {
+        meta.push(format!("slots {}", st.total_slots.max(1)));
+    }
     let tg_txt = if let Some(v) = st.tg_show {
         format!("{:.1} t/s", v)
     } else if st.busy_slots > 0 && st.pp_show.is_some() {
@@ -3156,6 +3181,11 @@ pub fn handle_tui_key(st: &mut TuiState, key: ConsoleKey) -> bool {
                     st.shared.lock().unwrap().memory_result = out;
                     st.tab = 1;
                     st.notice = format!("memory: {}", clip_width(&val, 24));
+                } else if mode == "slots" {
+                    let sess = AgentSession::new(st.cfg_val.clone(), st.cfg_dir.clone());
+                    let msg = crate::coding_agent::handle_slots_slash(&sess, &val)
+                        .unwrap_or_else(|e| format!("slots error: {}", e));
+                    st.notice = msg.lines().next().unwrap_or("slots updated").to_string();
                 } else if mode == "setting" && !target.is_empty() {
                     st.pending_edits.insert(target.clone(), val.clone());
                     st.notice = format!("staged {}={} (press 's' to save)", target, val);
@@ -3209,6 +3239,7 @@ pub fn handle_tui_key(st: &mut TuiState, key: ConsoleKey) -> bool {
         0 => match key {
             ConsoleKey::Char('n') | ConsoleKey::Enter => { st.input_mode = Some("prompt"); st.input_buf.clear(); }
             ConsoleKey::Char('/') => { st.input_mode = Some("memory"); st.input_buf.clear(); }
+            ConsoleKey::Char(':') => { st.input_mode = Some("slots"); st.input_buf.clear(); }
             ConsoleKey::Char('c') => {
                 let mut g = st.shared.lock().unwrap();
                 g.last_answer.clear();

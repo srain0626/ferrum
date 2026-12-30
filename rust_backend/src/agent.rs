@@ -32,7 +32,7 @@ use crate::chat::{extract_reasoning_and_tools_with_known, is_muse_glimmer_id, js
 use crate::llm_shell::{query_json_path, LlmShell, DEFAULT_SHELL_MAX_CHARS};
 use crate::FERRUM_VERSION;
 
-pub const HARNESS_RS_VERSION: &str = "0.26.1";
+pub const HARNESS_RS_VERSION: &str = "0.27.0";
 const DEFAULT_API_BASE: &str = "http://127.0.0.1:8080/v1";
 const DEFAULT_N_CTX: usize = 65536;
 const CHARS_PER_TOK_INIT: f64 = 3.0;
@@ -376,11 +376,96 @@ pub struct BackendProbe {
     pub model: String,
     pub n_ctx: usize,
     pub total_slots: usize,
+    pub max_hot_slots_est: usize,
+    pub supports_hot_slots: bool,
     pub provider: String,
     pub supports_reasoning_effort: bool,
     pub reasoning_effort_levels: Vec<String>,
     pub supports_thinking_budget: bool,
     pub kv_prefix_mutates_on_effort: bool,
+}
+
+/// RAII lease asking a Ferrum backend (in-process or remote HTTP) to keep at least
+/// `needed_total_slots` hot-swapped slots alive during parallel/aux work, and release
+/// the lease back toward baseline when dropped.
+pub struct SlotLeaseGuard {
+    inprocess: Option<Arc<crate::server::ServerState>>,
+    api_root: String,
+    api_key: String,
+    released: bool,
+}
+
+impl SlotLeaseGuard {
+    pub fn acquire(
+        inprocess: Option<Arc<crate::server::ServerState>>,
+        api_root: &str,
+        api_key: &str,
+        needed_total_slots: usize,
+    ) -> Option<Self> {
+        let want = needed_total_slots.clamp(1, crate::gpu_stream::MAX_HOT_SLOTS);
+        if let Some(ref srv) = inprocess {
+            let _ = srv.resize_slots(crate::server::SlotResizeReq {
+                ensure_at_least: Some(want),
+                is_lease: true,
+                ..Default::default()
+            });
+            return Some(Self {
+                inprocess: Some(Arc::clone(srv)),
+                api_root: api_root.to_string(),
+                api_key: api_key.to_string(),
+                released: false,
+            });
+        }
+        let root = api_root.trim_end_matches('/');
+        if root.is_empty() || root.starts_with("inprocess://") {
+            return None;
+        }
+        let mut hdrs = vec![("Content-Type".to_string(), "application/json".to_string())];
+        if !api_key.is_empty() {
+            hdrs.push(("Authorization".to_string(), format!("Bearer {}", api_key)));
+        }
+        let body = format!(r#"{{"ensure_at_least":{},"lease":true}}"#, want);
+        match http_request("POST", &format!("{}/v1/slots/resize", root), &hdrs, Some(body.as_bytes()), 3) {
+            Ok(r) if r.status == 200 => Some(Self {
+                inprocess: None,
+                api_root: root.to_string(),
+                api_key: api_key.to_string(),
+                released: false,
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn release_now(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if let Some(ref srv) = self.inprocess {
+            let _ = srv.resize_slots(crate::server::SlotResizeReq {
+                release_lease: true,
+                ..Default::default()
+            });
+            return;
+        }
+        let mut hdrs = vec![("Content-Type".to_string(), "application/json".to_string())];
+        if !self.api_key.is_empty() {
+            hdrs.push(("Authorization".to_string(), format!("Bearer {}", self.api_key)));
+        }
+        let _ = http_request(
+            "POST",
+            &format!("{}/v1/slots/resize", self.api_root),
+            &hdrs,
+            Some(br#"{"release_lease":true}"#),
+            3,
+        );
+    }
+}
+
+impl Drop for SlotLeaseGuard {
+    fn drop(&mut self) {
+        self.release_now();
+    }
 }
 
 pub fn normalize_api_urls(raw: &str) -> (String, String) {
@@ -412,13 +497,16 @@ pub fn probe_inprocess(state: &crate::server::ServerState) -> BackendProbe {
     .into_iter()
     .map(|s| s.to_string())
     .collect();
+    let srep = state.slot_status_report();
     BackendProbe {
         api_v1: "inprocess://ferrum/v1".to_string(),
         api_root: "inprocess://ferrum".to_string(),
         healthy: true,
         model,
         n_ctx: state.model.opts.n_ctx.max(512),
-        total_slots: state.model.opts.n_slots.max(1),
+        total_slots: srep.active_slots.max(1),
+        max_hot_slots_est: srep.max_hot_slots_est.max(1),
+        supports_hot_slots: true,
         provider: "ferrum".to_string(),
         supports_reasoning_effort: true,
         reasoning_effort_levels: levels,
@@ -437,6 +525,8 @@ pub fn probe_backend(api_url: &str, api_key: &str, configured_provider: &str) ->
     let mut model = String::new();
     let mut n_ctx = 0usize;
     let mut total_slots = 1usize;
+    let mut max_hot_slots_est = 1usize;
+    let mut supports_hot_slots = false;
     let mut provider = if configured_provider.is_empty() {
         "ferrum".to_string()
     } else {
@@ -483,6 +573,12 @@ pub fn probe_backend(api_url: &str, api_key: &str, configured_provider: &str) ->
                 }
                 if let Some(ts) = v.get("total_slots").and_then(|x| x.as_usize()) {
                     total_slots = ts.max(1);
+                }
+                if let Some(ms) = v.get("max_hot_slots_est").and_then(|x| x.as_usize()) {
+                    max_hot_slots_est = ms.max(1);
+                }
+                if let Some(hs) = v.get("supports_hot_slots").and_then(|x| x.as_bool()) {
+                    supports_hot_slots = hs;
                 }
                 if v.get("ferrum_backend").is_some() {
                     provider = "ferrum".to_string();
@@ -556,6 +652,8 @@ pub fn probe_backend(api_url: &str, api_key: &str, configured_provider: &str) ->
         model: if model.is_empty() { "qwen".to_string() } else { model },
         n_ctx: if n_ctx == 0 { DEFAULT_N_CTX } else { n_ctx },
         total_slots,
+        max_hot_slots_est: max_hot_slots_est.max(total_slots),
+        supports_hot_slots,
         provider,
         supports_reasoning_effort,
         reasoning_effort_levels,
@@ -1648,6 +1746,20 @@ impl AgentSession {
                     &[("tasks", "array_str"), ("focus", "string")],
                     &["tasks"],
                 ));
+                s.push(make_tool_schema(
+                    "slot_control",
+                    "Inspect or hot-swap Ferrum inference slots at runtime without reloading the model (status | resize | auto).",
+                    &[
+                        ("action", "string"),
+                        ("n_slots", "integer"),
+                        ("delta", "integer"),
+                        ("auto", "boolean"),
+                        ("min_slots", "integer"),
+                        ("max_slots", "integer"),
+                        ("wait", "boolean"),
+                    ],
+                    &[],
+                ));
             }
             if !is_readonly_mode {
                 s.push(make_tool_schema(
@@ -2312,6 +2424,7 @@ impl AgentSession {
             "system_info" => self.tool_system_info(args).map(|o| (o, false, false)),
             "ask_user" => self.tool_ask_user(args).map(|o| (o, false, false)),
             "delegate_subtasks" => self.tool_delegate_subtasks(args).map(|o| (o, false, false)),
+            "slot_control" => self.tool_slot_control(args).map(|o| (o, false, false)),
             "git" if route_remote => {
                 let mut argv = vec![jstr("git"), jstr("--no-pager")];
                 if let Some(json::Val::Arr(ga)) = args.get("args") {
@@ -5130,6 +5243,12 @@ impl AgentSession {
         } else {
             None
         };
+        let _lease = if routed_peer.is_none() {
+            let (_v1, api_root) = normalize_api_urls(&prim_base);
+            SlotLeaseGuard::acquire(inproc.clone(), &api_root, &prim_key, (1 + tasks.len()).min(5))
+        } else {
+            None
+        };
         let results: Vec<(usize, String, String)> = std::thread::scope(|scope| {
             let handles: Vec<_> = tasks
                 .iter()
@@ -5192,6 +5311,142 @@ impl AgentSession {
         }
         Ok(truncate_chars(&out, RESULT_CAP))
     }
+
+    pub fn slot_status(&self) -> Result<json::Val, String> {
+        if let Some(ref srv) = self.inprocess_server {
+            return Ok(srv.slot_status_report().to_json());
+        }
+        let raw_base = self
+            .cfg
+            .get("backend")
+            .and_then(|b| b.get("api_base"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(DEFAULT_API_BASE);
+        let (_, api_root) = normalize_api_urls(raw_base);
+        let api_key = resolve_api_key(&self.cfg, &self.cfg_dir);
+        let mut hdrs = Vec::new();
+        if !api_key.is_empty() {
+            hdrs.push(("Authorization".to_string(), format!("Bearer {}", api_key)));
+        }
+        let r = http_request("GET", &format!("{}/v1/slots/status", api_root), &hdrs, None, 5)?;
+        let txt = String::from_utf8_lossy(&r.body);
+        if r.status != 200 {
+            return Err(format!("HTTP {}: {}", r.status, txt));
+        }
+        json::parse(&txt).map_err(|e| format!("invalid slot status JSON: {}", e))
+    }
+
+    pub fn request_slot_resize(&self, body: &json::Val) -> Result<json::Val, String> {
+        if let Some(ref srv) = self.inprocess_server {
+            let req = crate::server::SlotResizeReq {
+                n_slots: body.get("n_slots").and_then(|x| x.as_f64()).filter(|n| *n >= 0.0).map(|n| n.round() as usize),
+                delta: body.get("delta").and_then(|x| x.as_f64()).map(|n| n.round() as isize),
+                ensure_at_least: body.get("ensure_at_least").and_then(|x| x.as_f64()).filter(|n| *n >= 1.0).map(|n| n.round() as usize),
+                is_lease: body.get("lease").and_then(|x| x.as_bool()).unwrap_or(false),
+                release_lease: body.get("release_lease").and_then(|x| x.as_bool()).unwrap_or(false),
+                auto: body.get("auto").and_then(|x| x.as_bool()),
+                min_slots: body.get("min_slots").and_then(|x| x.as_f64()).filter(|n| *n >= 1.0).map(|n| n.round() as usize),
+                max_slots: body.get("max_slots").and_then(|x| x.as_f64()).filter(|n| *n >= 0.0).map(|n| n.round() as usize),
+                idle_shrink_secs: body.get("idle_shrink_secs").and_then(|x| x.as_f64()).filter(|n| *n >= 1.0).map(|n| n.round() as u64),
+                wait: body.get("wait").and_then(|x| x.as_bool()).unwrap_or(false),
+                timeout_ms: body.get("timeout_ms").and_then(|x| x.as_f64()).filter(|n| *n >= 0.0).map(|n| n.round() as u64).unwrap_or(15_000),
+                force: body.get("force").and_then(|x| x.as_bool()).unwrap_or(false),
+            };
+            return srv.resize_slots(req).map(|r| r.to_json());
+        }
+        let raw_base = self
+            .cfg
+            .get("backend")
+            .and_then(|b| b.get("api_base"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(DEFAULT_API_BASE);
+        let (_, api_root) = normalize_api_urls(raw_base);
+        let api_key = resolve_api_key(&self.cfg, &self.cfg_dir);
+        let mut hdrs = vec![("Content-Type".to_string(), "application/json".to_string())];
+        if !api_key.is_empty() {
+            hdrs.push(("Authorization".to_string(), format!("Bearer {}", api_key)));
+        }
+        let payload = body.to_json();
+        let r = http_request(
+            "POST",
+            &format!("{}/v1/slots/resize", api_root),
+            &hdrs,
+            Some(payload.as_bytes()),
+            15,
+        )?;
+        let txt = String::from_utf8_lossy(&r.body);
+        if r.status != 200 {
+            return Err(format!("HTTP {}: {}", r.status, txt));
+        }
+        json::parse(&txt).map_err(|e| format!("invalid slot resize JSON: {}", e))
+    }
+
+    fn tool_slot_control(&self, args: &BTreeMap<String, json::Val>) -> Result<String, String> {
+        let action = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("status")
+            .trim()
+            .to_ascii_lowercase();
+        let val = if action == "status" {
+            self.slot_status()?
+        } else {
+            let mut body = BTreeMap::new();
+            for k in ["n_slots", "delta", "auto", "min_slots", "max_slots", "idle_shrink_secs", "wait"] {
+                if let Some(v) = args.get(k) {
+                    body.insert(k.to_string(), v.clone());
+                }
+            }
+            self.request_slot_resize(&json::Val::Obj(body))?
+        };
+        Ok(format_slot_status_summary(&val))
+    }
+}
+
+pub fn format_slot_status_summary(v: &json::Val) -> String {
+    let active = v.get("active_slots").and_then(|x| x.as_usize()).unwrap_or(0);
+    let target = v.get("target_slots").and_then(|x| x.as_usize()).unwrap_or(active);
+    let busy = v.get("busy_slots").and_then(|x| x.as_usize()).unwrap_or(0);
+    let draining = v.get("draining_slots").and_then(|x| x.as_usize()).unwrap_or(0);
+    let base = v.get("baseline_slots").and_then(|x| x.as_usize()).unwrap_or(active);
+    let est = v.get("max_hot_slots_est").and_then(|x| x.as_usize()).unwrap_or(active);
+    let cap = v.get("max_slots_cap").and_then(|x| x.as_usize()).unwrap_or(0);
+    let auto = v.get("auto_enabled").and_then(|x| x.as_bool()).unwrap_or(false);
+    let min_s = v.get("min_slots").and_then(|x| x.as_usize()).unwrap_or(1);
+    let per_mb = v.get("per_slot_vram_mb").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let free_mb = v.get("free_vram_mb").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let mut out = format!(
+        "slots: active={} target={} busy={} draining={} baseline={} | auto={} (min={} max_cap={} est_max={}) | vram={:.1} MiB/slot free={:.1} MiB",
+        active,
+        target,
+        busy,
+        draining,
+        base,
+        if auto { "on" } else { "off" },
+        min_s,
+        if cap == 0 { "auto".to_string() } else { cap.to_string() },
+        est,
+        per_mb,
+        free_mb,
+    );
+    if let Some(arr) = v.get("slots").and_then(|x| x.as_arr()) {
+        for s in arr {
+            let id = s.get("id").and_then(|x| x.as_usize()).unwrap_or(0);
+            let proc_b = s.get("is_processing").and_then(|x| x.as_bool()).unwrap_or(false);
+            let drain_b = s.get("draining").and_then(|x| x.as_bool()).unwrap_or(false);
+            let np = s.get("n_past").and_then(|x| x.as_usize()).unwrap_or(0);
+            let nc = s.get("n_ctx").and_then(|x| x.as_usize()).unwrap_or(0);
+            let st = if drain_b {
+                "DRAINING"
+            } else if proc_b {
+                "BUSY"
+            } else {
+                "IDLE"
+            };
+            out.push_str(&format!("\n  slot {}: {} ({}/{})", id, st, np, nc));
+        }
+    }
+    out
 }
 
 impl Drop for AgentSession {
@@ -7838,6 +8093,12 @@ fn run_adversarial_probe(
     draft: &str,
 ) -> (bool, String) {
     h.inc_stat("adversarial_probes", 1);
+    let _aux_lease = SlotLeaseGuard::acquire(
+        h.inprocess_server.clone(),
+        &probe.api_root,
+        api_key,
+        2,
+    );
     let mut child = AgentSession::new(h.cfg.clone(), h.cfg_dir.clone());
     child.inprocess_server = h.inprocess_server.clone();
     child.is_subagent = true;
@@ -8013,6 +8274,11 @@ fn run_critic_review(
     let use_key = eff_key.as_deref().unwrap_or(api_key);
     let use_model = eff_model.as_deref().unwrap_or(model);
     let use_inproc = if eff_inproc { h.inprocess_server.as_ref() } else { None };
+    let _critic_lease = if eff_inproc {
+        SlotLeaseGuard::acquire(h.inprocess_server.clone(), &use_probe.api_root, use_key, 2)
+    } else {
+        None
+    };
     match call_chat_completion(
         &h.cfg,
         use_probe,
@@ -9141,6 +9407,8 @@ mod tests {
                     r#"{"data":[{"id":"mock-qwen4"}]}"#.to_string()
                 } else if first_line.contains("GET /props") {
                     r#"{"total_slots":2,"ferrum_backend":"cpu","default_generation_settings":{"n_ctx":32768},"supports_reasoning_effort":true,"reasoning_effort_levels":["low","high","xhigh"],"supports_per_request_thinking_budget":true,"kv_prefix_mutates_on_effort_change":false}"#.to_string()
+                } else if first_line.contains("/v1/slots/resize") {
+                    r#"{"active_slots":2,"target_slots":2,"draining_slots":0}"#.to_string()
                 } else {
                     turn += 1;
                     match turn {
