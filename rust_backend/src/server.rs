@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -98,6 +98,12 @@ pub struct SlotStatusReport {
     pub idle_shrink_secs: u64,
     pub total_scale_ups: u64,
     pub total_scale_downs: u64,
+    pub queued_waiters: usize,
+    pub total_queue_waits: u64,
+    pub total_queue_timeouts: u64,
+    pub total_demand_bursts: u64,
+    pub total_dyn_batched_steps: u64,
+    pub total_dyn_batched_tokens: u64,
     pub slots: Vec<json::Val>,
 }
 
@@ -122,8 +128,67 @@ impl SlotStatusReport {
         m.insert("idle_shrink_secs".to_string(), json::Val::Num(self.idle_shrink_secs as f64));
         m.insert("total_scale_ups".to_string(), json::Val::Num(self.total_scale_ups as f64));
         m.insert("total_scale_downs".to_string(), json::Val::Num(self.total_scale_downs as f64));
+        m.insert("queued_waiters".to_string(), json::Val::Num(self.queued_waiters as f64));
+        m.insert("total_queue_waits".to_string(), json::Val::Num(self.total_queue_waits as f64));
+        m.insert("total_queue_timeouts".to_string(), json::Val::Num(self.total_queue_timeouts as f64));
+        m.insert("total_demand_bursts".to_string(), json::Val::Num(self.total_demand_bursts as f64));
+        m.insert("total_dyn_batched_steps".to_string(), json::Val::Num(self.total_dyn_batched_steps as f64));
+        m.insert("total_dyn_batched_tokens".to_string(), json::Val::Num(self.total_dyn_batched_tokens as f64));
         m.insert("slots".to_string(), json::Val::Arr(self.slots.clone()));
         json::Val::Obj(m)
+    }
+}
+
+pub struct SingleSlotBatchOut {
+    pub argmax_id: Option<u32>,
+    pub topk: Vec<(u32, f32)>,
+    pub logits: Vec<f32>,
+}
+
+struct PendingBatchTicket {
+    ticket_id: u64,
+    slot: crate::kv_cache::Slot,
+    cur_tok: u32,
+    refresh_mtp: bool,
+    req_lm: crate::gpu_stream::LogitMode,
+}
+
+#[derive(Default)]
+struct DynamicBatchState {
+    next_ticket_id: u64,
+    leader_running: bool,
+    pending: VecDeque<PendingBatchTicket>,
+    completed: std::collections::HashMap<u64, (crate::kv_cache::Slot, Result<SingleSlotBatchOut, String>)>,
+}
+
+struct ActiveGpuDecoderGuard<'a>(&'a ServerState);
+impl<'a> ActiveGpuDecoderGuard<'a> {
+    fn new(st: &'a ServerState) -> Self {
+        st.active_gpu_decoders.fetch_add(1, Ordering::Relaxed);
+        Self(st)
+    }
+}
+impl Drop for ActiveGpuDecoderGuard<'_> {
+    fn drop(&mut self) {
+        self.0.active_gpu_decoders.fetch_sub(1, Ordering::Relaxed);
+        self.0.dyn_batch_cv.notify_all();
+    }
+}
+
+struct QueueWaiterGuard<'a>(&'a ServerState);
+impl Drop for QueueWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.queued_waiters.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct LeaderRunningGuard<'a>(&'a ServerState);
+impl Drop for LeaderRunningGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.0.dyn_batch_mu.lock() {
+            g.leader_running = false;
+        }
+        self.0.dyn_batch_cv.notify_all();
     }
 }
 
@@ -135,6 +200,17 @@ pub struct ServerState {
     pub slot_release_wait_mu: Mutex<()>,
     pub slot_release_cv: std::sync::Condvar,
     pub elastic_policy: Mutex<ElasticSlotPolicy>,
+    pub queue_timeout_ms: AtomicU64,
+    pub max_queue_waiters: AtomicUsize,
+    pub queued_waiters: AtomicUsize,
+    pub total_queue_waits: AtomicU64,
+    pub total_queue_timeouts: AtomicU64,
+    pub total_demand_bursts: AtomicU64,
+    dyn_batch_mu: Mutex<DynamicBatchState>,
+    dyn_batch_cv: std::sync::Condvar,
+    pub active_gpu_decoders: AtomicUsize,
+    pub total_dyn_batched_steps: AtomicU64,
+    pub total_dyn_batched_tokens: AtomicU64,
     pub api_key: Option<String>,
     pub no_agent: bool,
     pub agent_cfg_dir: Option<std::path::PathBuf>,
@@ -183,6 +259,17 @@ impl ServerState {
             slot_release_wait_mu: Mutex::new(()),
             slot_release_cv: std::sync::Condvar::new(),
             elastic_policy: Mutex::new(ElasticSlotPolicy::new(init_slots)),
+            queue_timeout_ms: AtomicU64::new(30_000),
+            max_queue_waiters: AtomicUsize::new(16),
+            queued_waiters: AtomicUsize::new(0),
+            total_queue_waits: AtomicU64::new(0),
+            total_queue_timeouts: AtomicU64::new(0),
+            total_demand_bursts: AtomicU64::new(0),
+            dyn_batch_mu: Mutex::new(DynamicBatchState::default()),
+            dyn_batch_cv: std::sync::Condvar::new(),
+            active_gpu_decoders: AtomicUsize::new(0),
+            total_dyn_batched_steps: AtomicU64::new(0),
+            total_dyn_batched_tokens: AtomicU64::new(0),
             api_key,
             no_agent,
             agent_cfg_dir,
@@ -223,6 +310,175 @@ impl ServerState {
         }
         if let Some(ms) = max_slots {
             pol.max_slots = ms.min(crate::gpu_stream::MAX_HOT_SLOTS);
+        }
+    }
+
+    pub fn configure_request_queue(&self, timeout_ms: Option<u64>, max_waiters: Option<usize>) {
+        if let Some(ms) = timeout_ms {
+            self.queue_timeout_ms.store(ms, Ordering::Relaxed);
+        }
+        if let Some(mw) = max_waiters {
+            self.max_queue_waiters.store(mw, Ordering::Relaxed);
+        }
+    }
+
+    pub fn should_use_dyn_batch(&self, slot: &crate::kv_cache::Slot, want_mtp: bool, want_dflash: bool) -> bool {
+        if !self.model.cfg.arch.is_qwen4() || want_dflash {
+            return false;
+        }
+        match std::env::var("FERRUM_DYN_BATCH").ok().as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("0" | "off" | "false" | "no") => false,
+            Some("force2") => self.active_gpu_decoders.load(Ordering::Relaxed) >= 2,
+            _ => {
+                let ad = self.active_gpu_decoders.load(Ordering::Relaxed);
+                ad >= 3 || (ad >= 2 && (!want_mtp || slot.mtp_accept_ema < 0.55))
+            }
+        }
+    }
+
+    pub fn step_dynamic_batch(
+        &self,
+        slot: &mut crate::kv_cache::Slot,
+        cur_tok: u32,
+        refresh_mtp: bool,
+        req_lm: crate::gpu_stream::LogitMode,
+    ) -> Result<SingleSlotBatchOut, String> {
+        let dummy = crate::kv_cache::Slot::new(
+            slot.id, slot.n_ctx, 0, 1,
+            crate::kv_cache::KvQuant::F32, crate::kv_cache::KvQuant::F32,
+            0, 0, 0, false,
+        );
+        let owned = std::mem::replace(slot, dummy);
+        let (ret_slot, res) = self.step_dynamic_batch_owned(owned, cur_tok, refresh_mtp, req_lm);
+        *slot = ret_slot;
+        res
+    }
+
+    fn step_dynamic_batch_owned(
+        &self,
+        slot: crate::kv_cache::Slot,
+        cur_tok: u32,
+        refresh_mtp: bool,
+        req_lm: crate::gpu_stream::LogitMode,
+    ) -> (crate::kv_cache::Slot, Result<SingleSlotBatchOut, String>) {
+        use crate::gpu_stream::LogitMode;
+        let my_id = {
+            let mut g = self.dyn_batch_mu.lock().unwrap();
+            let id = g.next_ticket_id;
+            g.next_ticket_id = g.next_ticket_id.wrapping_add(1);
+            g.pending.push_back(PendingBatchTicket {
+                ticket_id: id,
+                slot,
+                cur_tok,
+                refresh_mtp,
+                req_lm,
+            });
+            self.dyn_batch_cv.notify_all();
+            id
+        };
+        let deadline = Instant::now() + std::time::Duration::from_micros(1500);
+        let batch = loop {
+            let mut g = self.dyn_batch_mu.lock().unwrap();
+            if let Some(done) = g.completed.remove(&my_id) {
+                return done;
+            }
+            if !g.leader_running {
+                let want = self.active_gpu_decoders.load(Ordering::Relaxed).clamp(1, 4);
+                let now = Instant::now();
+                if g.pending.len() >= want || now >= deadline {
+                    g.leader_running = true;
+                    let mut picked = Vec::with_capacity(g.pending.len().min(4));
+                    while picked.len() < 4 {
+                        if let Some(t) = g.pending.pop_front() {
+                            picked.push(t);
+                        } else {
+                            break;
+                        }
+                    }
+                    break picked;
+                }
+                let rem = deadline.saturating_duration_since(now);
+                let (_g2, _) = self.dyn_batch_cv.wait_timeout(g, rem).unwrap();
+            } else {
+                let (_g2, _) = self.dyn_batch_cv.wait_timeout(g, std::time::Duration::from_millis(2)).unwrap();
+            }
+        };
+
+        let _lg = LeaderRunningGuard(self);
+        let mut slots_vec: Vec<crate::kv_cache::Slot> = Vec::with_capacity(batch.len());
+        let mut ids_vec: Vec<u64> = Vec::with_capacity(batch.len());
+        let mut toks_vec: Vec<u32> = Vec::with_capacity(batch.len());
+        let mut ref_vec: Vec<bool> = Vec::with_capacity(batch.len());
+        let mut req_lms: Vec<LogitMode> = Vec::with_capacity(batch.len());
+        for t in batch {
+            ids_vec.push(t.ticket_id);
+            slots_vec.push(t.slot);
+            toks_vec.push(t.cur_tok);
+            ref_vec.push(t.refresh_mtp);
+            req_lms.push(t.req_lm);
+        }
+        let merged_lm = if req_lms.iter().any(|m| matches!(m, LogitMode::Full)) {
+            LogitMode::Full
+        } else if let Some(mk) = req_lms.iter().filter_map(|m| match m { LogitMode::TopK(k) => Some(*k), _ => None }).max() {
+            LogitMode::TopK(mk)
+        } else if req_lms.iter().all(|m| matches!(m, LogitMode::Argmax)) {
+            LogitMode::Argmax
+        } else {
+            LogitMode::None
+        };
+        let mut slot_refs: Vec<&mut crate::kv_cache::Slot> = slots_vec.iter_mut().collect();
+        let b_res = self.model.forward_multi_slot_batch(&mut slot_refs, &toks_vec, &ref_vec, merged_lm);
+        let b_len = ids_vec.len();
+        if b_res.is_ok() && b_len >= 2 {
+            self.total_dyn_batched_steps.fetch_add(1, Ordering::Relaxed);
+            self.total_dyn_batched_tokens.fetch_add(b_len as u64, Ordering::Relaxed);
+        }
+        let vocab = self.model.cfg.vocab_size;
+        let mut my_out: Option<(crate::kv_cache::Slot, Result<SingleSlotBatchOut, String>)> = None;
+        let mut g = self.dyn_batch_mu.lock().unwrap();
+        match b_res {
+            Ok(out) => {
+                for (i, sl) in slots_vec.into_iter().enumerate() {
+                    let tid = ids_vec[i];
+                    let s_out = if !out.logits.is_empty() {
+                        let row = out.logits[i * vocab..(i + 1) * vocab].to_vec();
+                        SingleSlotBatchOut { argmax_id: None, topk: Vec::new(), logits: row }
+                    } else if !out.topk.is_empty() {
+                        SingleSlotBatchOut { argmax_id: None, topk: out.topk[i].clone(), logits: Vec::new() }
+                    } else if !out.argmax_ids.is_empty() {
+                        SingleSlotBatchOut { argmax_id: Some(out.argmax_ids[i]), topk: Vec::new(), logits: Vec::new() }
+                    } else {
+                        SingleSlotBatchOut { argmax_id: None, topk: Vec::new(), logits: Vec::new() }
+                    };
+                    if tid == my_id {
+                        my_out = Some((sl, Ok(s_out)));
+                    } else {
+                        g.completed.insert(tid, (sl, Ok(s_out)));
+                    }
+                }
+            }
+            Err(e) => {
+                for (i, sl) in slots_vec.into_iter().enumerate() {
+                    let tid = ids_vec[i];
+                    if tid == my_id {
+                        my_out = Some((sl, Err(e.clone())));
+                    } else {
+                        g.completed.insert(tid, (sl, Err(e.clone())));
+                    }
+                }
+            }
+        }
+        g.leader_running = false;
+        self.dyn_batch_cv.notify_all();
+        if let Some(res) = my_out {
+            res
+        } else {
+            loop {
+                if let Some(done) = g.completed.remove(&my_id) {
+                    return done;
+                }
+                g = self.dyn_batch_cv.wait(g).unwrap();
+            }
         }
     }
 
@@ -323,6 +579,12 @@ impl ServerState {
             idle_shrink_secs: pol.idle_shrink_secs,
             total_scale_ups: pol.total_scale_ups,
             total_scale_downs: pol.total_scale_downs,
+            queued_waiters: self.queued_waiters.load(Ordering::Relaxed),
+            total_queue_waits: self.total_queue_waits.load(Ordering::Relaxed),
+            total_queue_timeouts: self.total_queue_timeouts.load(Ordering::Relaxed),
+            total_demand_bursts: self.total_demand_bursts.load(Ordering::Relaxed),
+            total_dyn_batched_steps: self.total_dyn_batched_steps.load(Ordering::Relaxed),
+            total_dyn_batched_tokens: self.total_dyn_batched_tokens.load(Ordering::Relaxed),
             slots: self.slot_items_json(),
         }
     }
@@ -517,6 +779,7 @@ impl ServerState {
                 pol.baseline_slots = target;
             }
             eprintln!("ferrum-slots: hot-grew {} -> {} slots (zero-downtime)", cur_len, target);
+            self.slot_release_cv.notify_all();
         } else if target < cur_len || target != cur_target {
             // Shrink or un-drain path: update target/draining flags under `kv_pool`,
             // pop contiguous idle tail slots, drop `kv_pool`, then free GPU slots.
@@ -1111,6 +1374,7 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                 root.insert("total_slots".to_string(), json::Val::Num(srep.active_slots as f64));
                 root.insert("target_slots".to_string(), json::Val::Num(srep.target_slots as f64));
                 root.insert("draining_slots".to_string(), json::Val::Num(srep.draining_slots as f64));
+                root.insert("queued_waiters".to_string(), json::Val::Num(srep.queued_waiters as f64));
                 root.insert("max_hot_slots_est".to_string(), json::Val::Num(srep.max_hot_slots_est as f64));
                 root.insert("per_slot_vram_mb".to_string(), json::Val::Num(((srep.per_slot_vram_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0));
                 root.insert("free_vram_mb".to_string(), json::Val::Num(((srep.free_vram_bytes as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0));
@@ -1236,7 +1500,19 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                      # TYPE ferrum_slot_scale_ups_total counter\n\
                      ferrum_slot_scale_ups_total {}\n\
                      # TYPE ferrum_slot_scale_downs_total counter\n\
-                     ferrum_slot_scale_downs_total {}\n",
+                     ferrum_slot_scale_downs_total {}\n\
+                     # TYPE ferrum_slot_queue_waiters gauge\n\
+                     ferrum_slot_queue_waiters {}\n\
+                     # TYPE ferrum_slot_queue_waits_total counter\n\
+                     ferrum_slot_queue_waits_total {}\n\
+                     # TYPE ferrum_slot_queue_timeouts_total counter\n\
+                     ferrum_slot_queue_timeouts_total {}\n\
+                     # TYPE ferrum_slot_demand_bursts_total counter\n\
+                     ferrum_slot_demand_bursts_total {}\n\
+                     # TYPE ferrum_dyn_batch_steps_total counter\n\
+                     ferrum_dyn_batch_steps_total {}\n\
+                     # TYPE ferrum_dyn_batch_tokens_total counter\n\
+                     ferrum_dyn_batch_tokens_total {}\n",
                     state.total_prompt_tokens.load(Ordering::Relaxed),
                     state.total_gen_tokens.load(Ordering::Relaxed),
                     busy,
@@ -1251,6 +1527,12 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                     srep.max_hot_slots_est,
                     srep.total_scale_ups,
                     srep.total_scale_downs,
+                    srep.queued_waiters,
+                    srep.total_queue_waits,
+                    srep.total_queue_timeouts,
+                    srep.total_demand_bursts,
+                    srep.total_dyn_batched_steps,
+                    srep.total_dyn_batched_tokens,
                 );
                 write_http_conn(&mut writer, 200, "OK", "text/plain; version=0.0.4", body.as_bytes(), keep_alive);
             }
@@ -2333,9 +2615,29 @@ fn generate_for_prompt(
     let prompt_ids = if prompt_ids.is_empty() { vec![0] } else { prompt_ids };
 
     let sticky_wait_start = Instant::now();
+    let queue_wait_start = Instant::now();
+    let mut aux_shield_tried = false;
+    let mut _queue_guard: Option<QueueWaiterGuard<'_>> = None;
     let (slot_id, reuse_n, sim, fork) = loop {
         let mut pool = state.kv_pool.lock().unwrap();
         state.model.sync_kv_pool_before_acquire(&mut pool);
+        // Track 1 (`v0.28.0`): protect idle `slot 0`'s hot prefix when an `Aux` request
+        // arrives and no auxiliary slot (`id >= 1`) is free yet.
+        if !aux_shield_tried && slot_role == SlotRole::Aux {
+            let slot0_warm = pool.slots.first().map(|s| !s.busy && !s.tokens.is_empty()).unwrap_or(false);
+            let has_idle_aux = pool.slots.iter().any(|s| s.id >= 1 && !s.busy && !s.draining);
+            if slot0_warm && !has_idle_aux {
+                aux_shield_tried = true;
+                let cur_len = pool.slots.len();
+                drop(pool);
+                if let Ok(nl) = state.ensure_burst_slots_for_demand(cur_len + 1) {
+                    if nl > cur_len {
+                        state.total_demand_bursts.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                continue;
+            }
+        }
         // Prefix-hash sticky routing (Gemini v0.12 review): if a busy slot
         // holds a much longer shared prefix than any idle slot / RAM entry,
         // waiting for it can beat re-prefilling on a cold slot. Budget is
@@ -2357,7 +2659,50 @@ fn generate_for_prompt(
         }
         let acq = match pool.acquire_slot_with_role(&prompt_ids, slot_role) {
             Some(a) => a,
-            None => return Err("all inference slots busy".to_string()),
+            None => {
+                // Track 1 (`v0.28.0`): try on-demand auto-burst first, then bounded condvar wait queue.
+                let cur_len = pool.slots.len();
+                drop(pool);
+                if let Ok(nl) = state.ensure_burst_slots_for_demand(cur_len + 1) {
+                    if nl > cur_len {
+                        state.total_demand_bursts.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                }
+                let q_to = state.queue_timeout_ms.load(Ordering::Relaxed);
+                if q_to == 0 {
+                    return Err("all inference slots busy".to_string());
+                }
+                if _queue_guard.is_none() {
+                    let max_w = state.max_queue_waiters.load(Ordering::Relaxed);
+                    let mut cur_w = state.queued_waiters.load(Ordering::Relaxed);
+                    loop {
+                        if cur_w >= max_w {
+                            return Err("all inference slots busy (queue full)".to_string());
+                        }
+                        match state.queued_waiters.compare_exchange_weak(
+                            cur_w, cur_w + 1, Ordering::AcqRel, Ordering::Relaxed,
+                        ) {
+                            Ok(_) => {
+                                state.total_queue_waits.fetch_add(1, Ordering::Relaxed);
+                                _queue_guard = Some(QueueWaiterGuard(state));
+                                break;
+                            }
+                            Err(actual) => cur_w = actual,
+                        }
+                    }
+                }
+                let elapsed = queue_wait_start.elapsed();
+                let limit = std::time::Duration::from_millis(q_to);
+                if elapsed >= limit {
+                    state.total_queue_timeouts.fetch_add(1, Ordering::Relaxed);
+                    return Err("all inference slots busy (queue timeout)".to_string());
+                }
+                let rem = limit.saturating_sub(elapsed).min(std::time::Duration::from_millis(50));
+                let wg = state.slot_release_wait_mu.lock().unwrap();
+                let _ = state.slot_release_cv.wait_timeout(wg, rem);
+                continue;
+            }
         };
         let fork = pool.take_last_fork();
         let mut reuse_n = acq.1;
@@ -2660,6 +3005,7 @@ fn generate_for_prompt(
                 gen_ids.len() >= max_gen
             };
             if max_gen > 0 {
+                let _dec_guard = ActiveGpuDecoderGuard::new(state);
                 let stop0 = emit_tok(cur_tok, &mut utf8_dec, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason);
                 record_live_gen(slot.n_decoded, slot.n_past, draft_proposed, draft_accepted, true);
                 if !stop0 {
@@ -2700,6 +3046,30 @@ fn generate_for_prompt(
                                 &mut lg,
                             );
                             Ok((0, 0, vec![sampler.sample(&mut lg, &history, &step_params)]))
+                        } else if state.should_use_dyn_batch(&slot, want_mtp, want_dflash) {
+                            let req_lm = if step_params.temperature <= 1e-5 && step_params.repeat_penalty <= 1.0001 {
+                                crate::gpu_stream::LogitMode::Argmax
+                            } else if step_params.can_use_gpu_topk(crate::gpu_stream::MAX_GPU_TOPK) {
+                                crate::gpu_stream::LogitMode::TopK(step_params.top_k.max(1).min(crate::gpu_stream::MAX_GPU_TOPK))
+                            } else {
+                                crate::gpu_stream::LogitMode::Full
+                            };
+                            let b_res = state.step_dynamic_batch(&mut slot, cur_tok, want_mtp, req_lm);
+                            b_res.map(|bo| {
+                                let tok = if let Some(id) = bo.argmax_id {
+                                    id
+                                } else if !bo.topk.is_empty() {
+                                    if step_params.temperature <= 1e-5 {
+                                        bo.topk[0].0
+                                    } else {
+                                        sampler.sample_from_topk(&bo.topk, &step_params)
+                                    }
+                                } else {
+                                    let mut lg = bo.logits;
+                                    sampler.sample(&mut lg, &history, &step_params)
+                                };
+                                (0, 0, vec![tok])
+                            })
                         } else if want_dflash {
                             state.model.gpu_dflash_step_with_sampler(
                                 &mut slot,
@@ -4325,6 +4695,74 @@ mod tests {
             assert_eq!(st.active_slot_count(), 2);
         }
         assert_eq!(st.active_slot_count(), 1);
+
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn v028_http_ondemand_autoburst_aux_shield_and_backpressure_queue() {
+        let p = std::env::temp_dir().join(format!("ferrum_srv_v028_{}.gguf", std::process::id()));
+        std::fs::write(&p, build_mini_llama_gguf(16, 64, 64)).unwrap();
+        let eng = HybridEngine::init(BackendChoice::Cpu, None, 2, None);
+        let mut opts = LoadOptions::default();
+        opts.n_slots = 1;
+        opts.n_ctx = 128;
+        let model = Arc::new(Model::load(&p, eng, opts, Some("ferrum-v028".to_string())).unwrap());
+        let st = Arc::new(ServerState::new_with_options(model, None, true, None));
+        st.configure_elastic_slots(Some(true), Some(2));
+        st.configure_request_queue(Some(200), Some(4));
+
+        // 1) Warm slot 0, send Aux request -> Aux cache shield auto-bursts 1 -> 2 and preserves slot 0.
+        let r0 = complete_chat_value(
+            &st,
+            &json::parse(r#"{"messages":[{"role":"user","content":"warm prefix"}],"max_tokens":2,"temperature":0.0}"#).unwrap(),
+            true,
+        ).unwrap();
+        assert!(r0.get("choices").is_some());
+        let r_aux = complete_chat_value(
+            &st,
+            &json::parse(r#"{"messages":[{"role":"user","content":"aux check"}],"slot_role":"aux","max_tokens":2,"temperature":0.0}"#).unwrap(),
+            true,
+        ).unwrap();
+        assert_eq!(r_aux.get("ferrum_telemetry").and_then(|t| t.get("slot_id")).and_then(|x| x.as_usize()), Some(1));
+        assert_eq!(st.active_slot_count(), 2);
+        assert!(st.total_demand_bursts.load(Ordering::Relaxed) >= 1);
+
+        // 2) Shrink back to 1, disable auto, occupy slot 0, release after 60ms -> queued waiter succeeds!
+        let _ = st.resize_slots(SlotResizeReq { n_slots: Some(1), auto: Some(false), ..Default::default() }).unwrap();
+        {
+            st.kv_pool.lock().unwrap().slots[0].busy = true;
+        }
+        let st_rel = Arc::clone(&st);
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            st_rel.kv_pool.lock().unwrap().release_slot(0);
+            st_rel.slot_release_cv.notify_all();
+        });
+        let r_q = complete_chat_value(
+            &st,
+            &json::parse(r#"{"messages":[{"role":"user","content":"queued"}],"max_tokens":2,"temperature":0.0}"#).unwrap(),
+            true,
+        ).unwrap();
+        h.join().unwrap();
+        assert!(r_q.get("choices").is_some());
+        assert_eq!(st.queued_waiters.load(Ordering::Relaxed), 0);
+        assert!(st.total_queue_waits.load(Ordering::Relaxed) >= 1);
+
+        // 3) Timeout when slot stays busy past queue_timeout_ms -> HTTP 503-class error & waiter released.
+        st.configure_request_queue(Some(80), Some(4));
+        {
+            st.kv_pool.lock().unwrap().slots[0].busy = true;
+        }
+        let err = complete_chat_value(
+            &st,
+            &json::parse(r#"{"messages":[{"role":"user","content":"timeout"}],"max_tokens":2,"temperature":0.0}"#).unwrap(),
+            true,
+        ).unwrap_err();
+        st.kv_pool.lock().unwrap().release_slot(0);
+        assert!(err.1.contains("queue timeout"), "unexpected err: {:?}", err);
+        assert_eq!(st.queued_waiters.load(Ordering::Relaxed), 0);
+        assert!(st.total_queue_timeouts.load(Ordering::Relaxed) >= 1);
 
         let _ = std::fs::remove_file(&p);
     }

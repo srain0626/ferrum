@@ -3773,6 +3773,7 @@ fn print_ota_help() {
            ferrum ota status   [-c ota.json]\n\
            ferrum ota autotune [-c ota.json]\n\
            ferrum ota reload   [-c ota.json]\n\
+           ferrum ota distill-mtp [-c ota.json] [--max-records N] [--steps N] [--threads N] [--out PATH] [--dry-run] [--json]\n\
            ferrum ota gateway  --listen HOST:PORT --backend HOST:PORT\n\
          \n\
          Daemon control (loopback only): POST /ota/check | /ota/reinstall | /ota/handoff | /ota/autotune | /ota/reload, GET /ota/status"
@@ -3866,6 +3867,230 @@ fn cli_gateway(listen: &str, backend: &str) -> i32 {
     0
 }
 
+fn extract_backend_arg_value(args: &[String], flags: &[&str]) -> Option<String> {
+    let mut i = 0usize;
+    while i + 1 < args.len() {
+        if flags.contains(&args[i].as_str()) {
+            let v = args[i + 1].trim();
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn wait_ota_running(gw_base: &str, timeout: Duration) -> Result<bool, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok((200, body)) = http_plain("GET", &format!("{}/ota/status", gw_base), &[], None, Duration::from_secs(5)) {
+            if let Ok(v) = json::parse(&String::from_utf8_lossy(&body)) {
+                let ph = v.get("phase").and_then(|x| x.as_str()).unwrap_or("");
+                let er = v.get("last_error");
+                if ph == "running" {
+                    return Ok(matches!(er, None | Some(json::Val::Null)));
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for OTA daemon phase=running".to_string());
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+fn bench_mtp_pair(gw_base: &str, api_key: &str) -> Result<(f64, f64), String> {
+    let prompts = [
+        "Write a production-ready Rust struct `RingQueue<T>` with push, pop, peek, len, and unit tests.",
+        "Explain in clear Korean prose how speculative decoding with Multi-Token Prediction preserves greedy output distribution.",
+    ];
+    let mut hdrs = vec![("Content-Type".to_string(), "application/json".to_string())];
+    if !api_key.is_empty() {
+        hdrs.push(("Authorization".to_string(), format!("Bearer {}", api_key)));
+    }
+    let mut tg_sum = 0.0f64;
+    let mut da_sum = 0.0f64;
+    let mut dp_sum = 0.0f64;
+    for p in prompts {
+        let mut msg = BTreeMap::new();
+        msg.insert("role".to_string(), jsv("user"));
+        msg.insert("content".to_string(), jsv(p));
+        let mut req = BTreeMap::new();
+        req.insert("messages".to_string(), json::Val::Arr(vec![json::Val::Obj(msg)]));
+        req.insert("max_tokens".to_string(), json::Val::Num(256.0));
+        req.insert("temperature".to_string(), json::Val::Num(0.0));
+        req.insert("stream".to_string(), json::Val::Bool(false));
+        let body = json::Val::Obj(req).to_json();
+        let (code, resp) = http_plain("POST", &format!("{}/v1/chat/completions", gw_base), &hdrs, Some(body.as_bytes()), Duration::from_secs(120))?;
+        if code != 200 {
+            return Err(format!("probe HTTP {}", code));
+        }
+        let v = json::parse(&String::from_utf8_lossy(&resp))?;
+        let tim = v.get("timings");
+        tg_sum += tim.and_then(|t| t.get("predicted_per_second")).and_then(|x| x.as_f64()).unwrap_or(0.0);
+        da_sum += tim.and_then(|t| t.get("draft_n_accepted")).and_then(|x| x.as_f64()).unwrap_or(0.0);
+        dp_sum += tim.and_then(|t| t.get("draft_n")).and_then(|x| x.as_f64()).unwrap_or(0.0);
+    }
+    let mean_tg = tg_sum / prompts.len() as f64;
+    let acc_rate = if dp_sum > 0.0 { da_sum / dp_sum } else { 0.0 };
+    Ok((mean_tg, acc_rate))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cli_distill_mtp(
+    cfg: &OtaConfig,
+    cfg_path: Option<&Path>,
+    max_records: usize,
+    steps: usize,
+    threads: usize,
+    out_override: Option<PathBuf>,
+    dry_run: bool,
+    as_json: bool,
+) -> i32 {
+    let ota_dir = cfg_path
+        .and_then(|p| p.parent())
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| cfg.binary.as_deref().and_then(Path::parent).map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let Some(model_str) = extract_backend_arg_value(&cfg.backend_args, &["-m", "--model"]) else {
+        eprintln!("ferrum ota distill-mtp: could not find -m/--model in backend_args");
+        return 2;
+    };
+    let flywheel_dir = extract_backend_arg_value(&cfg.backend_args, &["--flywheel-dir"])
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ota_dir.join("flywheel"));
+    let out_path = out_override.unwrap_or_else(|| ota_dir.join("mtp_patch_auto.gguf"));
+    let api_key = extract_backend_arg_value(&cfg.backend_args, &["--api-key"])
+        .or_else(|| {
+            extract_backend_arg_value(&cfg.backend_args, &["--api-key-file"])
+                .and_then(|p| fs::read_to_string(p).ok())
+                .and_then(|t| t.lines().map(|l| l.trim()).find(|l| !l.is_empty()).map(str::to_string))
+        })
+        .unwrap_or_default();
+
+    let rep = match crate::mtp_distill::run_distill(&crate::mtp_distill::DistillConfig {
+        model_path: PathBuf::from(model_str),
+        flywheel_dir,
+        out_path: out_path.clone(),
+        steps,
+        max_records,
+        cpu_only: true,
+        n_threads: threads.max(1),
+        ..Default::default()
+    }) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("ferrum ota distill-mtp: {}", e);
+            return 1;
+        }
+    };
+
+    let mut out = State::new();
+    sset(&mut out, "records_loaded", json::Val::Num(rep.records_loaded as f64));
+    sset(&mut out, "samples_used", json::Val::Num(rep.samples_used as f64));
+    sset(&mut out, "train_count", json::Val::Num(rep.train_count as f64));
+    sset(&mut out, "val_count", json::Val::Num(rep.val_count as f64));
+    sset(&mut out, "train_loss_before", json::Val::Num(rep.train_loss_before));
+    sset(&mut out, "train_loss_after", json::Val::Num(rep.train_loss_after));
+    sset(&mut out, "val_loss_before", json::Val::Num(rep.val_loss_before));
+    sset(&mut out, "val_loss_after", json::Val::Num(rep.val_loss_after));
+    sset(&mut out, "val_win_before", json::Val::Num(rep.val_win_before));
+    sset(&mut out, "val_win_after", json::Val::Num(rep.val_win_after));
+    sset(&mut out, "val_gate_promoted", json::Val::Bool(rep.promoted));
+    sset(&mut out, "out_path", jsv(&out_path.display().to_string()));
+
+    if dry_run {
+        sset(&mut out, "status", jsv("dry_run_ok"));
+        println!("{}", json::Val::Obj(out).to_json());
+        return 0;
+    }
+    if !rep.promoted || !rep.wrote_patch {
+        sset(&mut out, "status", jsv("rejected_val_gate"));
+        println!("{}", json::Val::Obj(out).to_json());
+        return 0;
+    }
+
+    let gw_port = cfg
+        .listen
+        .as_deref()
+        .and_then(|l| parse_listen_addrs(l).into_iter().next())
+        .and_then(|a| a.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()))
+        .unwrap_or(8080);
+    let gw_base = format!("http://127.0.0.1:{}", gw_port);
+    let daemon_live = http_plain("GET", &format!("{}/ota/status", gw_base), &[], None, Duration::from_secs(5))
+        .ok()
+        .and_then(|(c, b)| if c == 200 { json::parse(&String::from_utf8_lossy(&b)).ok() } else { None })
+        .and_then(|v| v.get("phase").and_then(|x| x.as_str()).map(|s| s == "running"))
+        .unwrap_or(false);
+
+    if !daemon_live || cfg_path.is_none() {
+        sset(&mut out, "status", jsv("promoted_val_gate_no_daemon"));
+        println!("{}", json::Val::Obj(out).to_json());
+        return 0;
+    }
+    let cfg_file = cfg_path.unwrap();
+    let orig_txt = match fs::read_to_string(cfg_file) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("ferrum ota distill-mtp: read config failed: {}", e);
+            return 1;
+        }
+    };
+    let (base_tg, base_acc) = match bench_mtp_pair(&gw_base, &api_key) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("ferrum ota distill-mtp: baseline probe failed: {}", e);
+            return 1;
+        }
+    };
+    sset(&mut out, "base_mean_tg", json::Val::Num((base_tg * 100.0).round() / 100.0));
+    sset(&mut out, "base_accept_rate", json::Val::Num((base_acc * 10000.0).round() / 10000.0));
+
+    let Ok(json::Val::Obj(mut cfg_obj)) = json::parse(&orig_txt) else {
+        eprintln!("ferrum ota distill-mtp: config JSON invalid");
+        return 1;
+    };
+    cfg_obj.insert("mtp_patch".to_string(), jsv(&out_path.display().to_string()));
+    if let Err(e) = atomic_write_str(cfg_file, &json::Val::Obj(cfg_obj).to_json()) {
+        eprintln!("ferrum ota distill-mtp: write config failed: {}", e);
+        return 1;
+    }
+    let _ = http_plain("POST", &format!("{}/ota/reload", gw_base), &[], Some(b"{}"), Duration::from_secs(10));
+    let reload_ok = wait_ota_running(&gw_base, Duration::from_secs(180)).unwrap_or(false);
+    let (cand_tg, cand_acc) = if reload_ok {
+        bench_mtp_pair(&gw_base, &api_key).unwrap_or((0.0, 0.0))
+    } else {
+        (0.0, 0.0)
+    };
+    sset(&mut out, "reload_ok", json::Val::Bool(reload_ok));
+    sset(&mut out, "cand_mean_tg", json::Val::Num((cand_tg * 100.0).round() / 100.0));
+    sset(&mut out, "cand_accept_rate", json::Val::Num((cand_acc * 10000.0).round() / 10000.0));
+
+    let keep = reload_ok
+        && (cand_tg >= base_tg * 1.005
+            || (cand_acc > base_acc + 0.01 && cand_tg >= base_tg * 0.99));
+    if keep {
+        sset(&mut out, "status", jsv("promoted_ab_gate"));
+    } else {
+        let _ = atomic_write_str(cfg_file, &orig_txt);
+        let _ = http_plain("POST", &format!("{}/ota/reload", gw_base), &[], Some(b"{}"), Duration::from_secs(10));
+        let _ = wait_ota_running(&gw_base, Duration::from_secs(180));
+        sset(&mut out, "status", jsv("rolled_back_ab_gate"));
+    }
+    if as_json {
+        println!("{}", json::Val::Obj(out).to_json());
+    } else {
+        println!("distill-mtp status={} val_loss={:.4}->{:.4} val_win={:.3}->{:.3} tg={:.2}->{:.2} acc={:.3}->{:.3}",
+            out.get("status").and_then(|v| v.as_str()).unwrap_or(""),
+            rep.val_loss_before, rep.val_loss_after,
+            rep.val_win_before, rep.val_win_after,
+            base_tg, cand_tg, base_acc, cand_acc);
+    }
+    0
+}
+
 pub fn run_cli(args: &[String]) -> i32 {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("help");
     let mut cfg_path: Option<PathBuf> = None;
@@ -3874,6 +4099,10 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut port: Option<u16> = None;
     let mut listen: Option<String> = None;
     let mut backend: Option<String> = None;
+    let mut max_records: usize = 160;
+    let mut distill_steps: usize = 80;
+    let mut distill_threads: usize = 8;
+    let mut distill_out: Option<PathBuf> = None;
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -3899,6 +4128,28 @@ pub fn run_cli(args: &[String]) -> i32 {
             "--backend" => {
                 i += 1;
                 backend = args.get(i).cloned();
+            }
+            "--max-records" => {
+                i += 1;
+                if let Some(n) = args.get(i).and_then(|v| v.parse().ok()) {
+                    max_records = n;
+                }
+            }
+            "--steps" => {
+                i += 1;
+                if let Some(n) = args.get(i).and_then(|v| v.parse().ok()) {
+                    distill_steps = n;
+                }
+            }
+            "--threads" => {
+                i += 1;
+                if let Some(n) = args.get(i).and_then(|v| v.parse().ok()) {
+                    distill_threads = n;
+                }
+            }
+            "--out" => {
+                i += 1;
+                distill_out = args.get(i).map(PathBuf::from);
             }
             _ => {}
         }
@@ -3987,6 +4238,16 @@ pub fn run_cli(args: &[String]) -> i32 {
                 }
             }
         }
+        "distill-mtp" => cli_distill_mtp(
+            &cfg,
+            cfg_path.as_deref(),
+            max_records,
+            distill_steps,
+            distill_threads,
+            distill_out,
+            dry,
+            as_json,
+        ),
         "status" => cli_status(&cfg),
         _ => {
             print_ota_help();
@@ -4606,5 +4867,19 @@ mod tests {
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(args.windows(2).any(|w| w[0] == "--mtp-patch" && w[1] == "patch.gguf"), "args={:?}", args);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn v028_ota_distill_mtp_arg_extraction() {
+        let args: Vec<String> = [
+            "serve", "-m", "/models/base.gguf", "--flywheel-dir", "/var/fw", "--api-key-file", "/etc/keys",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(extract_backend_arg_value(&args, &["-m", "--model"]).as_deref(), Some("/models/base.gguf"));
+        assert_eq!(extract_backend_arg_value(&args, &["--flywheel-dir"]).as_deref(), Some("/var/fw"));
+        assert_eq!(extract_backend_arg_value(&args, &["--api-key-file"]).as_deref(), Some("/etc/keys"));
+        assert_eq!(extract_backend_arg_value(&args, &["--missing"]), None);
     }
 }

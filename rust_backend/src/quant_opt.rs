@@ -13,6 +13,8 @@
 //!   *per-channel* (channel outliers are persistent across tokens), values
 //!   *per-token*. Asymmetric group quantization at 2/4 bits with packed codes.
 //! * **SmoothQuant scales** (Xiao et al. 2023): per-channel migration of
+
+#![allow(dead_code)]
 //!   quantization difficulty from activations to weights.
 //! * **Importance-weighted error + mixed-precision allocation** (imatrix idea
 //!   from llama.cpp; sensitivity-driven allocation cf. HAWQ, OWQ, SpQR):

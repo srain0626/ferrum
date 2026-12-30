@@ -60,7 +60,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.27.1";
+pub const FERRUM_VERSION: &str = "0.28.0";
 
 fn print_help() {
     println!(
@@ -78,7 +78,7 @@ fn print_help() {
            ferrum continuum|ctm init|status|compile|record|scope|recall|checkpoint|mcp-serve|run
            ferrum tui [-c ferrum-harness.json] [--once]\n\
            ferrum sh [-c \"<command>\"] [--cwd <dir>] [--timeout <sec>]\n\
-           ferrum ota check|apply|daemon|status [-c ota.json]   (release-based zero-downtime OTA)\n\
+           ferrum ota check|apply|daemon|status|distill-mtp [-c ota.json]   (OTA & 2-gate MTP distill)\n\
            ferrum flywheel status|export|flush|mix [--dir DIR] [--out OUT]  (token-recycling flywheel)\n\
            ferrum mtp-distill -m <base.gguf> --flywheel-dir <dir> -o <patch.gguf> [--steps N]\n\
            ferrum lora-train -m <base.gguf> --train <sft.jsonl> [--val val.jsonl] -o <lora.gguf>\n\
@@ -265,6 +265,12 @@ fn main() {
     let mut auto_candidates: Vec<PathBuf> = Vec::new();
     let mut auto_slots: Option<bool> = None;
     let mut max_slots_cfg: Option<usize> = None;
+    let mut queue_timeout_ms: Option<u64> = std::env::var("FERRUM_QUEUE_TIMEOUT_MS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok());
+    let mut max_queue_waiters: Option<usize> = std::env::var("FERRUM_MAX_QUEUE_WAITERS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok());
     let mut flywheel_dir: Option<PathBuf> = std::env::var("FERRUM_FLYWHEEL_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -342,6 +348,12 @@ fn main() {
                 }
                 if let Some(ms) = v.get("max_slots").and_then(|x| x.as_usize()) {
                     max_slots_cfg = Some(ms.min(gpu_stream::MAX_HOT_SLOTS));
+                }
+                if let Some(qt) = v.get("queue_timeout_ms").and_then(|x| x.as_f64()).filter(|n| *n >= 0.0).map(|n| n.round() as u64) {
+                    queue_timeout_ms = Some(qt);
+                }
+                if let Some(mq) = v.get("max_queue_waiters").and_then(|x| x.as_usize()) {
+                    max_queue_waiters = Some(mq);
                 }
                 if let Some(kvu) = v.get("kv_unified").and_then(|x| x.as_bool()) {
                     opts.unified_kv = kvu;
@@ -463,6 +475,16 @@ fn main() {
             "--max-slots" => {
                 if let Ok(ms) = next(&mut i).parse::<usize>() {
                     max_slots_cfg = Some(ms.min(gpu_stream::MAX_HOT_SLOTS));
+                }
+            }
+            "--queue-timeout-ms" => {
+                if let Ok(qt) = next(&mut i).parse::<u64>() {
+                    queue_timeout_ms = Some(qt);
+                }
+            }
+            "--max-queue-waiters" => {
+                if let Ok(mq) = next(&mut i).parse::<usize>() {
+                    max_queue_waiters = Some(mq);
                 }
             }
             "-kvu" | "--kv-unified" => opts.unified_kv = true,
@@ -992,6 +1014,7 @@ fn main() {
                 agent_cfg_dir,
             );
             srv_state.configure_elastic_slots(auto_slots, max_slots_cfg);
+            srv_state.configure_request_queue(queue_timeout_ms, max_queue_waiters);
             if let Some(ref fdir) = flywheel_dir {
                 std::env::set_var("FERRUM_FLYWHEEL_DIR", fdir);
                 let fw_cfg = flywheel::FlywheelConfig {

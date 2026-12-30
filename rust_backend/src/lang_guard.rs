@@ -771,6 +771,7 @@ impl VocabLangTable {
             .unwrap_or(false)
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub fn is_token_allowed(bits: &[u32], id: u32) -> bool {
         let idx = id as usize;

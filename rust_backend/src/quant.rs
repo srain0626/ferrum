@@ -137,6 +137,7 @@ impl GgmlType {
     /// Every GGUF weight type ferrum can load. Mixed presets such as
     /// IQ2_M / IQ3_M / Q3_K_M are not ggml types: their tensors are a mix
     /// of the types below, so they are covered by this list.
+    #[allow(dead_code)]
     pub const ALL: &'static [GgmlType] = &[
         Self::F32, Self::F16, Self::BF16,
         Self::Q4_0, Self::Q4_1, Self::Q5_0, Self::Q5_1, Self::Q8_0,

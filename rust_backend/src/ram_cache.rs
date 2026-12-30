@@ -25,7 +25,9 @@
 /// page allocation + copy setup).
 pub const RAM_CACHE_MIN_PREFIX: usize = 256;
 
+#[allow(dead_code)]
 const MAGIC: &[u8; 8] = b"FERRAMKC";
+#[allow(dead_code)]
 const VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,6 +125,7 @@ impl RamEntry {
         lcp
     }
 
+    #[allow(dead_code)]
     pub fn serialize(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.byte_len() + 64);
         out.extend_from_slice(MAGIC);
@@ -150,6 +153,7 @@ impl RamEntry {
         out
     }
 
+    #[allow(dead_code)]
     pub fn deserialize(buf: &[u8]) -> Result<Self, String> {
         if buf.len() < MAGIC.len() + 8 {
             return Err("ram entry too short".into());
@@ -207,11 +211,13 @@ impl RamEntry {
     }
 }
 
+#[allow(dead_code)]
 struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
+#[allow(dead_code)]
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
         let end = self.pos.checked_add(n).ok_or("ram entry overflow")?;
@@ -284,6 +290,7 @@ pub fn mem_available_bytes() -> Option<u64> {
 /// Estimated restore time vs prefill recompute for `tokens`/`bytes`.
 /// Returns (restore_secs, recompute_secs) at the given copy bandwidth and
 /// measured prefill rate.
+#[allow(dead_code)]
 pub fn restore_vs_recompute(
     tokens: usize,
     bytes: usize,
@@ -414,6 +421,7 @@ impl RamKvCache {
     }
 
     /// Drop everything (model/config change).
+    #[allow(dead_code)]
     pub fn invalidate_all(&mut self, new_fingerprint: u64) {
         self.entries.clear();
         self.total_bytes = 0;

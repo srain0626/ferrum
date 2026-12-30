@@ -682,6 +682,7 @@ pub fn crosses_checkpoint_stride(prev_pos: usize, next_pos: usize) -> bool {
 }
 
 /// FNV-1a hash of the first `n` prompt tokens; sticky-routing affinity key.
+#[allow(dead_code)]
 pub fn prefix_hash(tokens: &[u32], n: usize) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &t in tokens.iter().take(n) {

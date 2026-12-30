@@ -42,6 +42,7 @@ pub const PROBE_EVERY: u64 = 48;
 
 /// Default marginal step cost of one extra draft position, relative to a
 /// plain (n=0) decode step. See module docs.
+#[allow(dead_code)]
 pub const DEFAULT_COST_ALPHA: f32 = 0.45;
 
 #[derive(Clone, Debug)]
@@ -93,6 +94,7 @@ impl SpecAdapt {
 
     /// Expected committed tokens (anchor/bonus + accepted drafts) for a
     /// draft depth of `n`: `1 + a1 + a1*a2 + ... + prod(a1..an)`.
+    #[allow(dead_code)]
     pub fn expected_tokens(&self, n: usize) -> f32 {
         let mut total = 1.0f32;
         let mut prod = 1.0f32;

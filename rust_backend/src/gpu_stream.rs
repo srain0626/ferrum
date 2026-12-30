@@ -18546,7 +18546,7 @@ impl GpuStreamPlan {
         cfg: &ModelConfig,
         layer_idx: usize,
         slot_ids: &[usize],
-        pos: usize,
+        positions: &[usize],
     ) {
         let sps_r = self.shared_layers.read().unwrap();
         let slp = &sps_r[layer_idx];
@@ -18574,19 +18574,20 @@ impl GpuStreamPlan {
         self.launch_lora_opt(dev, rl.lora_attn_v, self.sc.block_in, self.sc.fa_v, k_cnt, kv_dim);
 
         let kpool = slp.qsa_kpool;
-        let mut use_qsa_sel = false;
+        let mut any_qsa = false;
         if kpool > 0 {
             if let Some(wk_idx) = rl.idx_k_proj {
                 let idx_dim = cfg.idx_key_length;
                 self.launch_gemm(dev, wk_idx, self.sc.block_in, self.sc.block_in_q, self.sc.qsa_k_raw, k_cnt, idx_dim);
                 let sg = self.slots.read().unwrap();
                 for (bi, &sid) in slot_ids.iter().enumerate() {
+                    let pos_b = positions[bi];
                     let pt_dev = sg[sid].pt_dev;
                     let mut kr = (self.sc.qsa_k_raw as *mut u8).add(bi * idx_dim * 4) as *mut _;
                     let mut ptp = pt_dev;
                     let mut irp = slp.idx_raw_dev;
                     let mut idi = idx_dim as i32;
-                    let mut p0 = pos as i32;
+                    let mut p0 = pos_b as i32;
                     let mut bc = 1i32;
                     let mut mp_null: *mut core::ffi::c_void = std::ptr::null_mut();
                     let mut ps: [*mut core::ffi::c_void; 7] = [
@@ -18595,8 +18596,8 @@ impl GpuStreamPlan {
                         &mut mp_null as *mut _ as *mut _,
                     ];
                     let _ = dev.raw_launch(self.k.qsa_write_raw, ((idx_dim as u32) + 127) / 128, 1, 1, 128, 1, 1, 0, &mut ps);
-                    let blk_start = pos / kpool;
-                    let blk_end = (pos + 1) / kpool;
+                    let blk_start = pos_b / kpool;
+                    let blk_end = (pos_b + 1) / kpool;
                     if blk_end > blk_start {
                         let mut knp = rl.idx_k_norm;
                         let mut ipp = slp.idx_pool_ptr;
@@ -18619,14 +18620,18 @@ impl GpuStreamPlan {
                     }
                 }
             }
-            if pos + 1 >= cfg.idx_top_k + kpool {
+            if positions.iter().any(|&p| p + 1 >= cfg.idx_top_k + kpool) {
                 if let Some(wq_idx) = rl.idx_q_proj {
                     let idx_heads = cfg.idx_head_count;
                     let idx_dim = cfg.idx_key_length;
                     self.launch_gemm(dev, wq_idx, self.sc.block_in, self.sc.block_in_q, self.sc.qsa_q, k_cnt, idx_heads * idx_dim);
-                    let max_vis_pools = (pos + 1) / kpool;
                     let sg = self.slots.read().unwrap();
                     for (bi, &sid) in slot_ids.iter().enumerate() {
+                        let pos_b = positions[bi];
+                        if pos_b + 1 < cfg.idx_top_k + kpool {
+                            continue;
+                        }
+                        let max_vis_pools = (pos_b + 1) / kpool;
                         let pt_dev = sg[sid].pt_dev;
                         let mut qp = (self.sc.qsa_q as *mut u8).add(bi * idx_heads * idx_dim * 4) as *mut _;
                         let mut qnp = rl.idx_q_norm;
@@ -18635,7 +18640,7 @@ impl GpuStreamPlan {
                         let mut rd = cfg.rope_dim as i32;
                         let mut fb = cfg.rope_freq_base;
                         let mut ep = cfg.rms_eps;
-                        let mut p0 = pos as i32;
+                        let mut p0 = pos_b as i32;
                         let mut bc = 1i32;
                         let mut mp_null: *mut core::ffi::c_void = std::ptr::null_mut();
                         let mut qps: [*mut core::ffi::c_void; 10] = [
@@ -18674,25 +18679,30 @@ impl GpuStreamPlan {
                         ];
                         let _ = dev.raw_launch(self.k.qsa_select_topk, 1, 1, 1, 256, 1, 1, 0, &mut tps);
                     }
-                    use_qsa_sel = true;
+                    any_qsa = true;
                 }
             }
         }
 
-        let eff_attend = if use_qsa_sel { cfg.idx_top_k + kpool } else { pos + 1 };
         let group = (cfg.n_heads / cfg.n_kv_heads).max(1);
         let g_tile = group.min(16);
         let n_gtiles = (group + g_tile - 1) / g_tile;
         let max_sk_b = if cfg.n_kv_heads == 1 { 64 } else { MAX_SPLIT_K };
-        let split_k = choose_gqa_split_k(eff_attend, cfg.n_kv_heads * n_gtiles, max_sk_b);
-        let fuse_oq_direct = split_k == 1 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 256 && (self.kv_mode < 2 || cfg.head_dim == 256 || cfg.head_dim == 128);
-        let fuse_oq = split_k > 1 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 256;
         let gx_prep = (cfg.n_heads + 2 * cfg.n_kv_heads) as u32;
         let fb = cfg.layer_rope_freq_base(layer_idx);
         let nullp: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut all_fused = k_cnt > 0;
 
         let sg_fa = self.slots.read().unwrap();
         for (bi, &sid) in slot_ids.iter().enumerate() {
+            let pos_b = positions[bi];
+            let use_qsa_b = any_qsa && (pos_b + 1 >= cfg.idx_top_k + kpool);
+            let eff_attend_b = if use_qsa_b { cfg.idx_top_k + kpool } else { pos_b + 1 };
+            let split_k_b = choose_gqa_split_k(eff_attend_b, cfg.n_kv_heads * n_gtiles, max_sk_b);
+            let fuse_oq_direct_b = split_k_b == 1 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 256 && (self.kv_mode < 2 || cfg.head_dim == 256 || cfg.head_dim == 128);
+            let fuse_oq_b = split_k_b > 1 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 256;
+            all_fused &= fuse_oq_direct_b || fuse_oq_b;
+
             let pt_dev = sg_fa[sid].pt_dev;
             let mut qg = (self.sc.fa_qg as *mut u8).add(bi * qg_stride * 4) as *mut _;
             let mut ki = (self.sc.fa_k as *mut u8).add(bi * kv_dim * 4) as *mut _;
@@ -18710,7 +18720,7 @@ impl GpuStreamPlan {
             let mut rd = cfg.rope_dim as i32;
             let mut fb_l = fb;
             let mut ep = cfg.rms_eps;
-            let mut p0 = pos as i32;
+            let mut p0 = pos_b as i32;
             let mut bc = 1i32;
             let mut q8f = self.kv_mode;
             let mut qhg = q_has_gate;
@@ -18732,14 +18742,14 @@ impl GpuStreamPlan {
             ];
             let _ = dev.raw_launch(self.k.qkv_prep_imrope_kv, gx_prep, 1, 1, 32, 1, 1, 0, &mut pps);
 
-            let mut spp = if use_qsa_sel { (self.sc.qsa_sel_pos as *mut u8).add(bi * self.sc.qsa_sel_stride * 4) as *mut _ } else { nullp };
-            let mut slen = if use_qsa_sel { (self.sc.qsa_sel_len as *mut u8).add(bi * 4) as *mut _ } else { nullp };
+            let mut spp = if use_qsa_b { (self.sc.qsa_sel_pos as *mut u8).add(bi * self.sc.qsa_sel_stride * 4) as *mut _ } else { nullp };
+            let mut slen = if use_qsa_b { (self.sc.qsa_sel_len as *mut u8).add(bi * 4) as *mut _ } else { nullp };
             let mut pm = self.sc.fa_pm;
             let mut pl = self.sc.fa_pl;
             let mut pa = self.sc.fa_pa;
             let mut od = (self.sc.fa_out as *mut u8).add(bi * q_dim * 4) as *mut _;
-            let mut oqd = if fuse_oq_direct { (self.sc.fa_out_q as *mut u8).add(bi * oq_stride_bytes) as *mut _ } else { nullp };
-            let mut ski = split_k as i32;
+            let mut oqd = if fuse_oq_direct_b { (self.sc.fa_out_q as *mut u8).add(bi * oq_stride_bytes) as *mut _ } else { nullp };
+            let mut ski = split_k_b as i32;
             let mut sel_st = self.sc.qsa_sel_stride as i32;
             let mut swa0 = 0i32;
             let mut rcap0 = 0i32;
@@ -18765,13 +18775,13 @@ impl GpuStreamPlan {
             let _ = dev.raw_launch(
                 self.k.gqa_paged_shared_decode,
                 (cfg.n_kv_heads * n_gtiles) as u32,
-                split_k as u32,
+                split_k_b as u32,
                 1,
                 (g_tile.max(8) * 32) as u32,
                 1, 1, 0, &mut gps,
             );
-            if split_k > 1 {
-                let mut oqp = if fuse_oq { (self.sc.fa_out_q as *mut u8).add(bi * oq_stride_bytes) as *mut _ } else { nullp };
+            if split_k_b > 1 {
+                let mut oqp = if fuse_oq_b { (self.sc.fa_out_q as *mut u8).add(bi * oq_stride_bytes) as *mut _ } else { nullp };
                 let mut kvm = self.kv_mode;
                 let mut rps: [*mut core::ffi::c_void; 10] = [
                     &mut pm as *mut _ as *mut _, &mut pl as *mut _ as *mut _, &mut pa as *mut _ as *mut _,
@@ -18782,7 +18792,7 @@ impl GpuStreamPlan {
                 let _ = dev.raw_launch(self.k.gqa_splitk_reduce, cfg.n_heads as u32, 1, 1, 32, 1, 1, 0, &mut rps);
             }
         }
-        if !fuse_oq && !fuse_oq_direct {
+        if !all_fused {
             self.launch_quant(dev, self.sc.fa_out, self.sc.fa_out_q, k_cnt * q_dim);
         }
         self.launch_gemm(dev, wo, self.sc.fa_out, self.sc.fa_out_q, self.sc.block_out, k_cnt, cfg.n_embd);
@@ -18971,7 +18981,7 @@ impl GpuStreamPlan {
         self.launch_lora_opt(dev, rl.lora_dn_out, self.sc.dn_norm, self.sc.block_out, k_cnt, cfg.n_embd);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn forward_multi_slot_lockstep(
         &self,
         dev: &dyn StreamGpuDevice,
@@ -18982,9 +18992,27 @@ impl GpuStreamPlan {
         ple_batch: &[f32],
         logit_mode: LogitMode,
     ) -> Result<TrunkBatchOut, String> {
+        let positions = vec![pos; slot_ids.len()];
+        self.forward_multi_slot_batch(dev, cfg, slot_ids, &positions, emb_batch, ple_batch, logit_mode)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_multi_slot_batch(
+        &self,
+        dev: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        slot_ids: &[usize],
+        positions: &[usize],
+        emb_batch: &[f32],
+        ple_batch: &[f32],
+        logit_mode: LogitMode,
+    ) -> Result<TrunkBatchOut, String> {
         let k_cnt = slot_ids.len();
         if k_cnt == 0 {
             return Ok(TrunkBatchOut::default());
+        }
+        if positions.len() != k_cnt {
+            return Err("positions length mismatch".to_string());
         }
         if k_cnt == 1 || !cfg.arch.is_qwen4() {
             let d = cfg.n_embd;
@@ -18993,7 +19021,7 @@ impl GpuStreamPlan {
             for (bi, &sid) in slot_ids.iter().enumerate() {
                 let pb = if ple_d > 0 { &ple_batch[bi * ple_d..(bi + 1) * ple_d] } else { &[] };
                 let out = self.forward_trunk_batch(
-                    dev, cfg, sid, pos, 1,
+                    dev, cfg, sid, positions[bi], 1,
                     &emb_batch[bi * d..(bi + 1) * d], pb,
                     -1, -1, false, logit_mode, true, false, true,
                 )?;
@@ -19003,8 +19031,8 @@ impl GpuStreamPlan {
             }
             return Ok(merged);
         }
-        if k_cnt > MAX_LOGIT_B || pos + 1 > self.slot_ctx {
-            return Err(format!("invalid lockstep batch k={} pos={}", k_cnt, pos));
+        if k_cnt > MAX_LOGIT_B || positions.iter().any(|&p| p + 1 > self.slot_ctx) {
+            return Err(format!("invalid batch k={} positions={:?}", k_cnt, positions));
         }
         let _g = self.mu.lock().unwrap();
         dev.set_device_active();
@@ -19012,8 +19040,8 @@ impl GpuStreamPlan {
         let hc = cfg.hc_count;
         let hc_dim = d * hc;
         unsafe {
-            for &sid in slot_ids {
-                self.ensure_and_sync_slot_pt(dev, sid, pos + 1)?;
+            for (bi, &sid) in slot_ids.iter().enumerate() {
+                self.ensure_and_sync_slot_pt(dev, sid, positions[bi] + 1)?;
             }
             let (in_rslot, ple_dev) = self.stage_chunk_inputs(dev, k_cnt, d, emb_batch, ple_batch);
             {
@@ -19047,7 +19075,7 @@ impl GpuStreamPlan {
                     self.sc.res_hc, self.sc.block_in, self.sc.block_in_q, k_cnt, prev_hc_norm_fused,
                 );
                 if !cfg.is_recurrent_layer(l) {
-                    self.launch_full_attn_layer_lockstep(dev, cfg, l, slot_ids, pos);
+                    self.launch_full_attn_layer_lockstep(dev, cfg, l, slot_ids, positions);
                 } else {
                     self.launch_deltanet_layer_lockstep(dev, cfg, rl, l, slot_ids);
                 }
@@ -19744,7 +19772,7 @@ impl<'a> DecodeStepGuard<'a> {
         self.plan.set_last_h_from_batch_unlocked(rocm, sid, batch_idx);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn forward_multi_slot_lockstep(
         &self,
         dev: &dyn StreamGpuDevice,
@@ -19757,6 +19785,21 @@ impl<'a> DecodeStepGuard<'a> {
     ) -> Result<TrunkBatchOut, String> {
         let _ = self;
         self.plan.forward_multi_slot_lockstep(dev, cfg, slot_ids, pos, emb_batch, ple_batch, logit_mode)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_multi_slot_batch(
+        &self,
+        dev: &dyn StreamGpuDevice,
+        cfg: &ModelConfig,
+        slot_ids: &[usize],
+        positions: &[usize],
+        emb_batch: &[f32],
+        ple_batch: &[f32],
+        logit_mode: LogitMode,
+    ) -> Result<TrunkBatchOut, String> {
+        let _ = self;
+        self.plan.forward_multi_slot_batch(dev, cfg, slot_ids, positions, emb_batch, ple_batch, logit_mode)
     }
 }
 
@@ -21371,7 +21414,7 @@ impl DualStreamPlan {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn forward_multi_slot_lockstep(
         &self,
         dev0: &dyn StreamGpuDevice,
@@ -21382,9 +21425,24 @@ impl DualStreamPlan {
         ple_batch: &[f32],
         logit_mode: LogitMode,
     ) -> Result<TrunkBatchOut, String> {
+        let positions = vec![pos; slot_ids.len()];
+        self.forward_multi_slot_batch(dev0, dev1, slot_ids, &positions, emb_batch, ple_batch, logit_mode)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_multi_slot_batch(
+        &self,
+        dev0: &dyn StreamGpuDevice,
+        dev1: &dyn StreamGpuDevice,
+        slot_ids: &[usize],
+        positions: &[usize],
+        emb_batch: &[f32],
+        ple_batch: &[f32],
+        logit_mode: LogitMode,
+    ) -> Result<TrunkBatchOut, String> {
         match self {
-            Self::Tp2(t) => t.forward_multi_slot_lockstep(dev0, dev1, slot_ids, pos, emb_batch, ple_batch, logit_mode),
-            Self::Pp2(p) => p.forward_multi_slot_lockstep(dev0, dev1, slot_ids, pos, emb_batch, ple_batch, logit_mode),
+            Self::Tp2(t) => t.forward_multi_slot_batch(dev0, dev1, slot_ids, positions, emb_batch, ple_batch, logit_mode),
+            Self::Pp2(p) => p.forward_multi_slot_batch(dev0, dev1, slot_ids, positions, emb_batch, ple_batch, logit_mode),
         }
     }
 
@@ -25372,7 +25430,7 @@ impl Tp2StreamPlan {
         idx: usize,
         dev: &dyn StreamGpuDevice,
         slot_ids: &[usize],
-        pos: usize,
+        positions: &[usize],
         emb_batch: &[f32],
         ple_batch: &[f32],
         logit_mode: LogitMode,
@@ -25388,8 +25446,8 @@ impl Tp2StreamPlan {
         let hc = cfg.hc_count;
         let hc_dim = d * hc;
         let k_cnt = slot_ids.len();
-        for &sid in slot_ids {
-            r.ensure_and_sync_slot_pt(dev, sid, pos + 1)?;
+        for (bi, &sid) in slot_ids.iter().enumerate() {
+            r.ensure_and_sync_slot_pt(dev, sid, positions[bi] + 1)?;
         }
         let (in_rslot, ple_dev) = r.stage_chunk_inputs(dev, k_cnt, d, emb_batch, ple_batch);
         {
@@ -25426,7 +25484,7 @@ impl Tp2StreamPlan {
                 r.sc.res_hc, r.sc.block_in, r.sc.block_in_q, k_cnt, prev_hc_norm_fused,
             );
             if !cfg.is_recurrent_layer(l) {
-                r.launch_full_attn_layer_lockstep(dev, &r.local_cfg, l, slot_ids, pos);
+                r.launch_full_attn_layer_lockstep(dev, &r.local_cfg, l, slot_ids, positions);
             } else {
                 r.launch_deltanet_layer_lockstep(dev, &r.local_cfg, rl, l, slot_ids);
             }
@@ -25563,12 +25621,12 @@ impl Tp2StreamPlan {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn forward_multi_slot_lockstep(
+    fn forward_multi_slot_batch(
         &self,
         dev0: &dyn StreamGpuDevice,
         dev1: &dyn StreamGpuDevice,
         slot_ids: &[usize],
-        pos: usize,
+        positions: &[usize],
         emb_batch: &[f32],
         ple_batch: &[f32],
         logit_mode: LogitMode,
@@ -25577,6 +25635,9 @@ impl Tp2StreamPlan {
         if k_cnt == 0 {
             return Ok(TrunkBatchOut::default());
         }
+        if positions.len() != k_cnt {
+            return Err("positions length mismatch".to_string());
+        }
         if k_cnt == 1 || !self.full_cfg.arch.is_qwen4() || !self.mt_enabled || self.worker.is_none() {
             let d = self.full_cfg.n_embd;
             let ple_d = if ple_batch.is_empty() { 0 } else { ple_batch.len() / k_cnt };
@@ -25584,7 +25645,7 @@ impl Tp2StreamPlan {
             for (bi, &sid) in slot_ids.iter().enumerate() {
                 let pb = if ple_d > 0 { &ple_batch[bi * ple_d..(bi + 1) * ple_d] } else { &[] };
                 let out = self.forward_trunk_batch_tree(
-                    dev0, dev1, sid, pos, 1,
+                    dev0, dev1, sid, positions[bi], 1,
                     &emb_batch[bi * d..(bi + 1) * d], pb,
                     -1, -1, false, logit_mode, true, false, true, 0, 0,
                 )?;
@@ -25594,8 +25655,8 @@ impl Tp2StreamPlan {
             }
             return Ok(merged);
         }
-        if k_cnt > MAX_LOGIT_B || pos + 1 > self.ranks[0].slot_ctx {
-            return Err(format!("invalid TP2 lockstep batch k={} pos={}", k_cnt, pos));
+        if k_cnt > MAX_LOGIT_B || positions.iter().any(|&p| p + 1 > self.ranks[0].slot_ctx) {
+            return Err(format!("invalid TP2 batch k={} positions={:?}", k_cnt, positions));
         }
         let _g = self.mu.lock().unwrap();
         let worker = self.worker.as_ref().unwrap();
@@ -25624,10 +25685,10 @@ impl Tp2StreamPlan {
         }
         let (r0, r1) = worker.run_dual(
             || unsafe {
-                self.qwen4_run_lockstep_rank(0, dev0, slot_ids, pos, emb_batch, ple_batch, logit_mode, ar_start, flag_lseq, use_flag_ar, fgen)
+                self.qwen4_run_lockstep_rank(0, dev0, slot_ids, positions, emb_batch, ple_batch, logit_mode, ar_start, flag_lseq, use_flag_ar, fgen)
             },
             || unsafe {
-                self.qwen4_run_lockstep_rank(1, dev1, slot_ids, pos, emb_batch, ple_batch, logit_mode, ar_start, flag_lseq, use_flag_ar, fgen)
+                self.qwen4_run_lockstep_rank(1, dev1, slot_ids, positions, emb_batch, ple_batch, logit_mode, ar_start, flag_lseq, use_flag_ar, fgen)
             },
         );
         let (ar_end, meta0) = r0?;
@@ -26459,18 +26520,19 @@ impl Pp2StreamPlan {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn forward_multi_slot_lockstep(
+    fn forward_multi_slot_batch(
         &self,
         dev0: &dyn StreamGpuDevice,
         dev1: &dyn StreamGpuDevice,
         slot_ids: &[usize],
-        pos: usize,
+        positions: &[usize],
         emb_batch: &[f32],
         ple_batch: &[f32],
         logit_mode: LogitMode,
     ) -> Result<TrunkBatchOut, String> {
         let k_cnt = slot_ids.len();
         if k_cnt == 0 { return Ok(TrunkBatchOut::default()); }
+        if positions.len() != k_cnt { return Err("positions length mismatch".to_string()); }
         if k_cnt == 1 || !self.stage1.local_cfg.arch.is_qwen4() {
             let d = self.stage1.local_cfg.n_embd;
             let ple_d = if ple_batch.is_empty() { 0 } else { ple_batch.len() / k_cnt };
@@ -26478,7 +26540,7 @@ impl Pp2StreamPlan {
             for (bi, &sid) in slot_ids.iter().enumerate() {
                 let pb = if ple_d > 0 { &ple_batch[bi * ple_d..(bi + 1) * ple_d] } else { &[] };
                 let out = self.forward_trunk_batch_tree(
-                    dev0, dev1, sid, pos, 1, &emb_batch[bi * d..(bi + 1) * d], pb,
+                    dev0, dev1, sid, positions[bi], 1, &emb_batch[bi * d..(bi + 1) * d], pb,
                     -1, -1, false, logit_mode, true, false, true, 0, 0,
                 )?;
                 merged.argmax_ids.extend(out.argmax_ids);
@@ -26498,14 +26560,14 @@ impl Pp2StreamPlan {
             let _g0 = s0.mu.lock().unwrap();
             dev0.set_device_active();
             unsafe {
-                for &sid in slot_ids { s0.ensure_and_sync_slot_pt(dev0, sid, pos + 1)?; }
+                for (bi, &sid) in slot_ids.iter().enumerate() { s0.ensure_and_sync_slot_pt(dev0, sid, positions[bi] + 1)?; }
                 let (in_rs0, ple_dev0) = s0.stage_chunk_inputs(dev0, k_cnt, d, emb_batch, ple_batch);
                 let mut ep = s0.sc.emb; let mut rp = s0.sc.res_hc;
                 let mut di = d as i32; let mut hci = hc as i32; let mut bc = k_cnt as i32;
                 let mut ps: [*mut core::ffi::c_void; 5] = [&mut ep as *mut _ as *mut _, &mut rp as *mut _ as *mut _, &mut di as *mut _ as *mut _, &mut hci as *mut _ as *mut _, &mut bc as *mut _ as *mut _];
                 let _ = dev0.raw_launch(s0.k.hc_broadcast_emb, ((d as u32) + 255) / 256, k_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
                 if cfg.embd_norm { s0.launch_grouped_norm(dev0, s0.sc.res_hc, std::ptr::null_mut(), s0.sc.res_hc, d, 1, cfg.rms_eps, k_cnt); }
-                run_pp_stage_layers_lockstep(s0, dev0, slot_ids, pos, ple_batch.is_empty(), ple_dev0);
+                run_pp_stage_layers_lockstep(s0, dev0, slot_ids, positions, ple_batch.is_empty(), ple_dev0);
                 s0.finish_chunk_inputs(dev0, in_rs0, !ple_batch.is_empty());
                 let _ = dev0.raw_stream_wait_event(self.ev_handoff_done);
                 let _ = dev0.raw_d2d_async(self.handoff_d0, s0.sc.res_hc, xfer_bytes);
@@ -26515,7 +26577,7 @@ impl Pp2StreamPlan {
         let _g1 = s1.mu.lock().unwrap();
         dev1.set_device_active();
         unsafe {
-            for &sid in slot_ids { s1.ensure_and_sync_slot_pt(dev1, sid, pos + 1)?; }
+            for (bi, &sid) in slot_ids.iter().enumerate() { s1.ensure_and_sync_slot_pt(dev1, sid, positions[bi] + 1)?; }
             let (in_rs1, ple_dev1) = if !ple_batch.is_empty() { s1.stage_chunk_inputs(dev1, k_cnt, d, &[], ple_batch) } else { (0usize, s1.sc.ple_emb_mapped_dev) };
             let _ = dev1.raw_stream_wait_event(self.ev_handoff);
             if self.p2p_ok && dev0.device_index() != dev1.device_index() {
@@ -26524,7 +26586,7 @@ impl Pp2StreamPlan {
                 let _ = dev1.raw_d2d_async(s1.sc.res_hc, self.handoff_d1, xfer_bytes);
             }
             dev1.raw_event_record(self.ev_handoff_done);
-            run_pp_stage_layers_lockstep(s1, dev1, slot_ids, pos, ple_batch.is_empty(), ple_dev1);
+            run_pp_stage_layers_lockstep(s1, dev1, slot_ids, positions, ple_batch.is_empty(), ple_dev1);
             s1.finish_chunk_inputs(dev1, in_rs1, !ple_batch.is_empty());
             {
                 let sg = s1.slots.read().unwrap();
@@ -26597,7 +26659,7 @@ unsafe fn run_pp_stage_layers_lockstep(
     stage: &GpuStreamPlan,
     dev: &dyn StreamGpuDevice,
     slot_ids: &[usize],
-    pos: usize,
+    positions: &[usize],
     ple_batch_empty: bool,
     ple_dev: *mut core::ffi::c_void,
 ) {
@@ -26616,7 +26678,7 @@ unsafe fn run_pp_stage_layers_lockstep(
         }
         stage.launch_hc_mix_w(dev, cfg, rl.hc_attn_norm, rl.hc_attn_di, rl.hc_attn_up, stage.sc.res_hc, stage.sc.block_in, stage.sc.block_in_q, k_cnt, prev_hc_norm_fused);
         if !cfg.is_recurrent_layer(l) {
-            stage.launch_full_attn_layer_lockstep(dev, cfg, l, slot_ids, pos);
+            stage.launch_full_attn_layer_lockstep(dev, cfg, l, slot_ids, positions);
         } else {
             stage.launch_deltanet_layer_lockstep(dev, cfg, rl, l, slot_ids);
         }
@@ -27327,6 +27389,7 @@ impl PpNStreamPlan {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn forward_multi_slot_lockstep(
         &self,
         devs: &[&dyn StreamGpuDevice],
@@ -27336,8 +27399,23 @@ impl PpNStreamPlan {
         ple_batch: &[f32],
         logit_mode: LogitMode,
     ) -> Result<TrunkBatchOut, String> {
+        let positions = vec![pos; slot_ids.len()];
+        self.forward_multi_slot_batch(devs, slot_ids, &positions, emb_batch, ple_batch, logit_mode)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_multi_slot_batch(
+        &self,
+        devs: &[&dyn StreamGpuDevice],
+        slot_ids: &[usize],
+        positions: &[usize],
+        emb_batch: &[f32],
+        ple_batch: &[f32],
+        logit_mode: LogitMode,
+    ) -> Result<TrunkBatchOut, String> {
         let k_cnt = slot_ids.len();
         if k_cnt == 0 { return Ok(TrunkBatchOut::default()); }
+        if positions.len() != k_cnt { return Err("positions length mismatch".to_string()); }
         let n = self.stages.len();
         let cfg = &self.stages[n - 1].local_cfg;
         if k_cnt == 1 || !cfg.arch.is_qwen4() {
@@ -27347,7 +27425,7 @@ impl PpNStreamPlan {
             for (bi, &sid) in slot_ids.iter().enumerate() {
                 let pb = if ple_d > 0 { &ple_batch[bi * ple_d..(bi + 1) * ple_d] } else { &[] };
                 let out = self.forward_trunk_batch_tree(
-                    devs, sid, pos, 1, &emb_batch[bi * d..(bi + 1) * d], pb,
+                    devs, sid, positions[bi], 1, &emb_batch[bi * d..(bi + 1) * d], pb,
                     -1, -1, false, logit_mode, true, false, true, 0, 0,
                 )?;
                 merged.argmax_ids.extend(out.argmax_ids);
@@ -27366,7 +27444,7 @@ impl PpNStreamPlan {
             let _g = st.mu.lock().unwrap();
             dev.set_device_active();
             unsafe {
-                for &sid in slot_ids { st.ensure_and_sync_slot_pt(dev, sid, pos + 1)?; }
+                for (bi, &sid) in slot_ids.iter().enumerate() { st.ensure_and_sync_slot_pt(dev, sid, positions[bi] + 1)?; }
                 let (in_rs, ple_dev) = if i == 0 {
                     let (rs, pd) = st.stage_chunk_inputs(dev, k_cnt, d, emb_batch, ple_batch);
                     let mut ep = st.sc.emb; let mut rp = st.sc.res_hc;
@@ -27386,7 +27464,7 @@ impl PpNStreamPlan {
                     dev.raw_event_record(self.ev_handoff_done[i - 1]);
                     (rs, pd)
                 };
-                run_pp_stage_layers_lockstep(st, dev, slot_ids, pos, ple_batch.is_empty(), ple_dev);
+                run_pp_stage_layers_lockstep(st, dev, slot_ids, positions, ple_batch.is_empty(), ple_dev);
                 st.finish_chunk_inputs(dev, in_rs, !ple_batch.is_empty());
                 if i + 1 < n {
                     let _ = dev.raw_stream_wait_event(self.ev_handoff_done[i]);
@@ -36264,6 +36342,103 @@ mod tests {
         let out_regrow = dual.forward_trunk_batch(dev, d1_ref, 1, 0, 1, &e1, &[], -1, -1, false, LogitMode::Argmax, true, false, true).unwrap();
         assert_eq!(out_regrow.argmax_ids.len(), 1);
         dual.free_all(dev, d1_ref);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v028_hetero_pos_multi_slot_batch_greedy_parity() {
+        let eng = crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Auto, None, 2, None);
+        let Some(dev) = eng.gpu.as_ref().and_then(|g| g.as_stream_device()) else { return; };
+        let path = std::env::temp_dir().join(format!("ferrum_v028_hetero_{}.gguf", std::process::id()));
+        std::fs::write(&path, build_mini_qwen4_dual_gpu_gguf(64)).unwrap();
+        let gguf = GgufModelFile::open(&path).unwrap();
+        let tok = crate::tokenizer::Tokenizer::from_gguf(&gguf);
+        let cfg = ModelConfig::from_gguf(&gguf, tok.vocab_size());
+        let d = cfg.n_embd;
+        let v = cfg.vocab_size;
+
+        let make_emb = |seed: usize, len: usize| -> Vec<f32> {
+            (0..len * d).map(|i| (((i + seed * 17) % 19) as f32 - 9.0) * 0.04).collect()
+        };
+        let lens = [4usize, 9usize, 15usize];
+        let mut cur_embs = Vec::with_capacity(3 * d);
+        let mut ref_logits = Vec::new();
+        let mut ref_argmax = Vec::new();
+
+        // Single-GPU reference vs heterogeneous-position batched forward (free ref before bat to fit tight VRAM)
+        let mut sg_ref = GpuStreamPlan::try_build(dev, &gguf, &cfg, 3, 128, 768, true, KvQuant::F16, KvQuant::F16, 128, 0).unwrap();
+        for (sid, &len) in lens.iter().enumerate() {
+            let pe = make_emb(sid + 1, len);
+            let ce = make_emb(sid + 101, 1);
+            cur_embs.extend_from_slice(&ce);
+            sg_ref.on_slot_acquired(sid, 0);
+            let _ = sg_ref.forward_trunk_batch(dev, &cfg, sid, 0, len, &pe, &[], -1, -1, false, LogitMode::None, true, false, true).unwrap();
+            let r_full = sg_ref.forward_trunk_batch(dev, &cfg, sid, len, 1, &ce, &[], -1, -1, false, LogitMode::Full, true, false, true).unwrap().logits;
+            let best = r_full.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|(i, _)| i as u32).unwrap();
+            ref_logits.extend(r_full);
+            ref_argmax.push(best);
+        }
+        sg_ref.free_all(dev);
+
+        let mut sg_bat = GpuStreamPlan::try_build(dev, &gguf, &cfg, 3, 128, 768, true, KvQuant::F16, KvQuant::F16, 128, 0).unwrap();
+        for (sid, &len) in lens.iter().enumerate() {
+            let pe = make_emb(sid + 1, len);
+            sg_bat.on_slot_acquired(sid, 0);
+            let _ = sg_bat.forward_trunk_batch(dev, &cfg, sid, 0, len, &pe, &[], -1, -1, false, LogitMode::None, true, false, true).unwrap();
+        }
+        let b_full = sg_bat.forward_multi_slot_batch(dev, &cfg, &[0, 1, 2], &lens, &cur_embs, &[], LogitMode::Full).unwrap().logits;
+        assert_eq!(b_full.len(), ref_logits.len());
+        let max_diff = b_full.iter().zip(ref_logits.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-3, "single-GPU hetero-pos logit max_diff={}", max_diff);
+        for sid in 0..3 {
+            let row = &b_full[sid * v..(sid + 1) * v];
+            let am = row.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|(i, _)| i as u32).unwrap();
+            assert_eq!(am, ref_argmax[sid], "single-GPU argmax mismatch slot {}", sid);
+        }
+        sg_bat.free_all(dev);
+
+        // TP=2 heterogeneous-position batch parity (free ref before bat to fit tight VRAM)
+        let has_2gpus = crate::backend_cuda::enumerate_cuda_devices().len() >= 2
+            || crate::backend_rocm::enumerate_rocm_devices().len() >= 2;
+        let eng_d1 = if has_2gpus {
+            Some(crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Auto, Some(1), 2, None))
+        } else {
+            None
+        };
+        let d1_ref: &dyn StreamGpuDevice = eng_d1
+            .as_ref()
+            .and_then(|e| e.gpu.as_ref().and_then(|g| g.as_stream_device()))
+            .unwrap_or(dev);
+        let mut tp_ref = DualStreamPlan::Tp2(Box::new(Tp2StreamPlan::try_build(dev, d1_ref, &gguf, &cfg, 3, 128, 768, true, KvQuant::F16, KvQuant::F16, 128, 0, false).unwrap()));
+        let mut tp_ref_logits = Vec::new();
+        let mut tp_ref_am = Vec::new();
+        for (sid, &len) in lens.iter().enumerate() {
+            let pe = make_emb(sid + 1, len);
+            let ce = &cur_embs[sid * d..(sid + 1) * d];
+            tp_ref.on_slot_acquired(sid, 0);
+            let _ = tp_ref.forward_trunk_batch(dev, d1_ref, sid, 0, len, &pe, &[], -1, -1, false, LogitMode::None, true, false, true).unwrap();
+            let rf = tp_ref.forward_trunk_batch(dev, d1_ref, sid, len, 1, ce, &[], -1, -1, false, LogitMode::Full, true, false, true).unwrap().logits;
+            let best = rf.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|(i, _)| i as u32).unwrap();
+            tp_ref_logits.extend(rf);
+            tp_ref_am.push(best);
+        }
+        tp_ref.free_all(dev, d1_ref);
+
+        let mut tp_bat = DualStreamPlan::Tp2(Box::new(Tp2StreamPlan::try_build(dev, d1_ref, &gguf, &cfg, 3, 128, 768, true, KvQuant::F16, KvQuant::F16, 128, 0, false).unwrap()));
+        for (sid, &len) in lens.iter().enumerate() {
+            let pe = make_emb(sid + 1, len);
+            tp_bat.on_slot_acquired(sid, 0);
+            let _ = tp_bat.forward_trunk_batch(dev, d1_ref, sid, 0, len, &pe, &[], -1, -1, false, LogitMode::None, true, false, true).unwrap();
+        }
+        let tp_bf = tp_bat.forward_multi_slot_batch(dev, d1_ref, &[0, 1, 2], &lens, &cur_embs, &[], LogitMode::Full).unwrap().logits;
+        let tp_diff = tp_bf.iter().zip(tp_ref_logits.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(tp_diff < 1e-3, "TP2 hetero-pos logit max_diff={}", tp_diff);
+        for sid in 0..3 {
+            let row = &tp_bf[sid * v..(sid + 1) * v];
+            let am = row.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).map(|(i, _)| i as u32).unwrap();
+            assert_eq!(am, tp_ref_am[sid], "TP2 argmax mismatch slot {}", sid);
+        }
+        tp_bat.free_all(dev, d1_ref);
         let _ = std::fs::remove_file(&path);
     }
 }

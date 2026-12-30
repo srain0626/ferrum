@@ -2136,13 +2136,27 @@ impl Model {
         cur_toks: &[u32],
         logit_mode: LogitMode,
     ) -> Result<crate::gpu_stream::TrunkBatchOut, String> {
+        let refresh = vec![false; slots.len()];
+        self.forward_multi_slot_batch(slots, cur_toks, &refresh, logit_mode)
+    }
+
+    /// Step `K` slots at heterogeneous `n_past` positions in a single batched GPU trunk pass
+    /// so independent concurrent HTTP requests share one weight read per token.
+    /// Optionally refreshes per-slot MTP KV state before the trunk pass overwrites `h_trunk_ptr`.
+    pub fn forward_multi_slot_batch(
+        &self,
+        slots: &mut [&mut Slot],
+        cur_toks: &[u32],
+        refresh_mtp: &[bool],
+        logit_mode: LogitMode,
+    ) -> Result<crate::gpu_stream::TrunkBatchOut, String> {
         let k_cnt = slots.len();
-        if k_cnt == 0 || k_cnt != cur_toks.len() {
-            return Err("invalid lockstep slot/token length".to_string());
+        if k_cnt == 0 || k_cnt != cur_toks.len() || k_cnt != refresh_mtp.len() {
+            return Err("invalid batched slot/token/refresh length".to_string());
         }
-        let pos = slots[0].n_past;
-        if slots.iter().any(|s| s.n_past != pos || pos >= s.n_ctx) {
-            return Err("lockstep slots must share identical valid n_past".to_string());
+        let positions: Vec<usize> = slots.iter().map(|s| s.n_past).collect();
+        if slots.iter().any(|s| s.n_past >= s.n_ctx) {
+            return Err("batched slot position exceeds n_ctx".to_string());
         }
         let d = self.cfg.n_embd;
         let ple_in_dim = self.cfg.ple_n_heads * self.cfg.ple_head_dim;
@@ -2174,12 +2188,40 @@ impl Model {
         } else {
             None
         };
+        // MTP KV Continuity Guard: refresh any pending draft KV rows before the trunk pass
+        // overwrites per-slot `h_trunk_ptr`.
+        for (i, sl) in slots.iter_mut().enumerate() {
+            if refresh_mtp[i] && positions[i] > 0 && self.cfg.n_nextn_layers > 0 {
+                let mut r_embs = Vec::new();
+                let mut r_h_idx = Vec::new();
+                let r_pos0 = sl.pending_mtp_refresh.first().map(|x| x.2).unwrap_or(0);
+                for &(rtok, rh_idx, _rpos) in &sl.pending_mtp_refresh {
+                    let mut re = vec![0.0f32; d];
+                    self.embed_row(rtok, &mut re);
+                    r_embs.extend_from_slice(&re);
+                    r_h_idx.push(rh_idx);
+                }
+                sl.pending_mtp_refresh.clear();
+                let cur_emb_slice = &emb_batch[i * d..(i + 1) * d];
+                let _ = if let Some((ppn, devs)) = ppn_ctx.as_ref() {
+                    ppn.mtp_refresh_and_draft(devs, sl.id, &r_embs, &r_h_idx, r_pos0, cur_emb_slice, positions[i] - 1, 1, || {})
+                } else if let Some((dual, (dev0, dev1))) = dual_ctx.as_ref() {
+                    dual.mtp_refresh_and_draft(*dev0, *dev1, sl.id, &r_embs, &r_h_idx, r_pos0, cur_emb_slice, positions[i] - 1, 1, || {})
+                } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx.as_ref()) {
+                    sg.mtp_refresh_and_draft(*rocm, &self.cfg, sl.id, &r_embs, &r_h_idx, r_pos0, cur_emb_slice, positions[i] - 1, 1, || {})
+                } else {
+                    Ok((Vec::new(), 0.0, 0.0))
+                };
+            } else {
+                sl.pending_mtp_refresh.clear();
+            }
+        }
         let res = if let Some((ppn, devs)) = ppn_ctx {
-            ppn.forward_multi_slot_lockstep(&devs, &slot_ids, pos, &emb_batch, &ple_batch, logit_mode)
+            ppn.forward_multi_slot_batch(&devs, &slot_ids, &positions, &emb_batch, &ple_batch, logit_mode)
         } else if let Some((dual, (dev0, dev1))) = dual_ctx {
-            dual.forward_multi_slot_lockstep(dev0, dev1, &slot_ids, pos, &emb_batch, &ple_batch, logit_mode)
+            dual.forward_multi_slot_batch(dev0, dev1, &slot_ids, &positions, &emb_batch, &ple_batch, logit_mode)
         } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
-            sg.forward_multi_slot_lockstep(rocm, &self.cfg, &slot_ids, pos, &emb_batch, &ple_batch, logit_mode)
+            sg.forward_multi_slot_batch(rocm, &self.cfg, &slot_ids, &positions, &emb_batch, &ple_batch, logit_mode)
         } else {
             Err("gpu_stream unavailable".to_string())
         };
@@ -2189,7 +2231,7 @@ impl Model {
             Ok(out) => {
                 for (i, sl) in slots.iter_mut().enumerate() {
                     sl.tokens.push(cur_toks[i]);
-                    sl.n_past = pos + 1;
+                    sl.n_past = positions[i] + 1;
                 }
                 Ok(out)
             }
@@ -2818,6 +2860,7 @@ impl Model {
     /// - For greedy (`need_logits == false`): 20-byte on-GPU argmax fast path (zero logit D2H!).
     /// - Returns `Ok((draft_proposed, draft_accepted, emitted_ids))` where the caller should emit
     ///   all `emitted_ids` except keeping the last one as next cycle's `cur_tok` (or stop at EOS).
+    #[allow(dead_code)]
     pub fn gpu_mtp_step(
         &self,
         slot: &mut Slot,
