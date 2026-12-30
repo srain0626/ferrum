@@ -348,6 +348,11 @@ impl ServerState {
             {
                 let mut lv = self.slot_live.write().unwrap();
                 lv.truncate(new_len);
+                for (i, l) in lv.iter().enumerate() {
+                    if let Some(s) = pool.slots.get(i) {
+                        l.draining.store(s.draining, Ordering::Relaxed);
+                    }
+                }
             }
             (old_len, new_len)
         };
@@ -530,7 +535,15 @@ impl ServerState {
                     }
                     pool.slots.len()
                 };
-                self.slot_live.write().unwrap().truncate(np);
+                {
+                    let mut lv = self.slot_live.write().unwrap();
+                    lv.truncate(np);
+                    for (i, l) in lv.iter().enumerate() {
+                        if let Some(s) = pool.slots.get(i) {
+                            l.draining.store(s.draining, Ordering::Relaxed);
+                        }
+                    }
+                }
                 np
             };
             if new_phys < cur_len {
@@ -570,7 +583,15 @@ impl ServerState {
                 let now_phys = {
                     let mut pool = self.kv_pool.lock().unwrap();
                     let np = pool.begin_shrink_to(target);
-                    self.slot_live.write().unwrap().truncate(np);
+                    {
+                        let mut lv = self.slot_live.write().unwrap();
+                        lv.truncate(np);
+                        for (i, l) in lv.iter().enumerate() {
+                            if let Some(s) = pool.slots.get(i) {
+                                l.draining.store(s.draining, Ordering::Relaxed);
+                            }
+                        }
+                    }
                     np
                 };
                 let cur_gpu = self.model.slot_headroom_info(now_phys).current_slots;
@@ -1935,6 +1956,8 @@ fn generate_best_of_n_batched(
                 sid, slot_n_ctx, 0, 1, state.model.opts.ctk, state.model.opts.ctv, 0, 0, 0, false,
             );
             placeholder.busy = true;
+            placeholder.draining = pool.slots[sid].draining;
+            placeholder.live = pool.slots[sid].live.clone();
             let tid = if idx == 0 { task_id0 } else { state.next_task_id.fetch_add(1, Ordering::Relaxed) };
             let mut t = std::mem::replace(&mut pool.slots[sid], placeholder);
             if idx == 0 && t.n_past > reuse_n {
@@ -1962,6 +1985,7 @@ fn generate_best_of_n_batched(
             live.n_past.store(reuse_n as u64, Ordering::Relaxed);
             live.n_decoded.store(0, Ordering::Relaxed);
             live.n_remain.store(params_list[idx].max_tokens as u64, Ordering::Relaxed);
+            live.draining.store(pool.slots[sid].draining, Ordering::Relaxed);
             live.busy.store(true, Ordering::Relaxed);
             taken.push(t);
         }
@@ -2397,6 +2421,8 @@ fn generate_for_prompt(
         let mut pool = state.kv_pool.lock().unwrap();
         let slot_n_ctx = pool.slots[slot_id].n_ctx;
         let mut placeholder = crate::kv_cache::Slot::new(slot_id, slot_n_ctx, 0, 1, state.model.opts.ctk, state.model.opts.ctv, 0, 0, 0, false);
+        placeholder.draining = pool.slots[slot_id].draining;
+        placeholder.live = pool.slots[slot_id].live.clone();
         // Retain the busy slot's prefix (tokens + checkpoint positions only,
         // no recurrent payloads) so sticky routing can price waiting for it.
         placeholder.tokens = pool.slots[slot_id].tokens.clone();
@@ -2445,6 +2471,7 @@ fn generate_for_prompt(
         SlotLive::set_f64(&live.eval_ms_bits, 0.0);
         live.draft_accepted.store(0, Ordering::Relaxed);
         live.draft_proposed.store(0, Ordering::Relaxed);
+        live.draining.store(pool.slots[slot_id].draining, Ordering::Relaxed);
         live.busy.store(true, Ordering::Relaxed);
         taken
     };
@@ -4242,11 +4269,23 @@ mod tests {
         assert_eq!(vp.get("total_slots").and_then(|x| x.as_usize()), Some(4));
         assert_eq!(vp.get("supports_hot_slots").and_then(|x| x.as_bool()), Some(true));
 
-        // Mark slot 2 busy, leave slot 3 idle, shrink 4 -> 1.
-        {
+        // Simulate real placeholder swaps while busy:
+        // - slot 1: placeholder with `live = None` (verifies `slot_live` belt-and-suspenders sync)
+        // - slot 2: placeholder forwarding `live` (verifies `placeholder.live` preservation)
+        // - slot 3: idle tail (must be immediately popped)
+        let (taken1, taken2) = {
             let mut pool = st.kv_pool.lock().unwrap();
-            pool.slots[2].busy = true;
-        }
+            let mut ph1 = crate::kv_cache::Slot::new(1, 128, 0, 1, crate::kv_cache::KvQuant::F32, crate::kv_cache::KvQuant::F32, 0, 0, 0, false);
+            ph1.busy = true;
+            ph1.live = None;
+            let t1 = std::mem::replace(&mut pool.slots[1], ph1);
+            let mut ph2 = crate::kv_cache::Slot::new(2, 128, 0, 1, crate::kv_cache::KvQuant::F32, crate::kv_cache::KvQuant::F32, 0, 0, 0, false);
+            ph2.busy = true;
+            ph2.draining = pool.slots[2].draining;
+            ph2.live = pool.slots[2].live.clone();
+            let t2 = std::mem::replace(&mut pool.slots[2], ph2);
+            (t1, t2)
+        };
         let r_sh = crate::agent_tools::http_request(
             "POST",
             &format!("{}/v1/slots/resize", base),
@@ -4259,16 +4298,26 @@ mod tests {
         assert_eq!(vs.get("active_slots").and_then(|x| x.as_usize()), Some(3));
         assert_eq!(vs.get("target_slots").and_then(|x| x.as_usize()), Some(1));
         assert_eq!(vs.get("draining_slots").and_then(|x| x.as_usize()), Some(2));
+        let slots_arr = vs.get("slots").and_then(|x| x.as_arr()).unwrap();
+        assert_eq!(slots_arr[0].get("draining").and_then(|x| x.as_bool()), Some(false));
+        assert_eq!(slots_arr[1].get("draining").and_then(|x| x.as_bool()), Some(true));
+        assert_eq!(slots_arr[2].get("draining").and_then(|x| x.as_bool()), Some(true));
 
-        // Release slot 2 and finalize drain -> immediately drops to 1.
+        // Restore taken slots preserving `was_draining`, then finalize drain -> immediately drops to 1.
         {
             let mut pool = st.kv_pool.lock().unwrap();
-            pool.release_slot(2);
+            for (sid, mut orig) in [(1usize, taken1), (2usize, taken2)] {
+                let was_d = pool.slots.get(sid).map(|p| p.draining).unwrap_or(false) || sid >= pool.target_slots;
+                orig.busy = false;
+                orig.draining = was_d;
+                pool.slots[sid] = orig;
+            }
         }
         st.try_finalize_draining_slots();
         let rep = st.slot_status_report();
         assert_eq!(rep.active_slots, 1);
         assert_eq!(rep.draining_slots, 0);
+        assert_eq!(rep.slots[0].get("draining").and_then(|x| x.as_bool()), Some(false));
 
         // Verify RAII SlotLeaseGuard grows 1 -> 2 and shrinks 2 -> 1 on Drop.
         {
