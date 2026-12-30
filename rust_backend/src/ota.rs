@@ -3881,22 +3881,33 @@ fn extract_backend_arg_value(args: &[String], flags: &[&str]) -> Option<String> 
     None
 }
 
-fn wait_ota_running(gw_base: &str, timeout: Duration) -> Result<bool, String> {
+fn read_ota_backend_pid(gw_base: &str) -> Option<u64> {
+    let (200, body) = http_plain("GET", &format!("{}/ota/status", gw_base), &[], None, Duration::from_secs(5)).ok()? else {
+        return None;
+    };
+    let v = json::parse(&String::from_utf8_lossy(&body)).ok()?;
+    v.get("backend_pid").and_then(|x| x.as_f64()).map(|n| n.round() as u64)
+}
+
+fn wait_ota_reloaded(gw_base: &str, prev_pid: Option<u64>, timeout: Duration) -> Result<bool, String> {
+    std::thread::sleep(Duration::from_millis(1200));
     let deadline = Instant::now() + timeout;
     loop {
         if let Ok((200, body)) = http_plain("GET", &format!("{}/ota/status", gw_base), &[], None, Duration::from_secs(5)) {
             if let Ok(v) = json::parse(&String::from_utf8_lossy(&body)) {
                 let ph = v.get("phase").and_then(|x| x.as_str()).unwrap_or("");
                 let er = v.get("last_error");
-                if ph == "running" {
+                let cur_pid = v.get("backend_pid").and_then(|x| x.as_f64()).map(|n| n.round() as u64);
+                let pid_changed = prev_pid.map(|old| cur_pid.is_some() && cur_pid != Some(old)).unwrap_or(true);
+                if ph == "running" && pid_changed {
                     return Ok(matches!(er, None | Some(json::Val::Null)));
                 }
             }
         }
         if Instant::now() >= deadline {
-            return Err("timed out waiting for OTA daemon phase=running".to_string());
+            return Err("timed out waiting for OTA reload (phase=running with new backend_pid)".to_string());
         }
-        std::thread::sleep(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 
@@ -4057,8 +4068,9 @@ fn cli_distill_mtp(
         eprintln!("ferrum ota distill-mtp: write config failed: {}", e);
         return 1;
     }
+    let prev_pid = read_ota_backend_pid(&gw_base);
     let _ = http_plain("POST", &format!("{}/ota/reload", gw_base), &[], Some(b"{}"), Duration::from_secs(10));
-    let reload_ok = wait_ota_running(&gw_base, Duration::from_secs(180)).unwrap_or(false);
+    let reload_ok = wait_ota_reloaded(&gw_base, prev_pid, Duration::from_secs(180)).unwrap_or(false);
     let (cand_tg, cand_acc) = if reload_ok {
         bench_mtp_pair(&gw_base, &api_key).unwrap_or((0.0, 0.0))
     } else {
@@ -4074,9 +4086,10 @@ fn cli_distill_mtp(
     if keep {
         sset(&mut out, "status", jsv("promoted_ab_gate"));
     } else {
+        let cand_pid = read_ota_backend_pid(&gw_base);
         let _ = atomic_write_str(cfg_file, &orig_txt);
         let _ = http_plain("POST", &format!("{}/ota/reload", gw_base), &[], Some(b"{}"), Duration::from_secs(10));
-        let _ = wait_ota_running(&gw_base, Duration::from_secs(180));
+        let _ = wait_ota_reloaded(&gw_base, cand_pid, Duration::from_secs(180));
         sset(&mut out, "status", jsv("rolled_back_ab_gate"));
     }
     if as_json {

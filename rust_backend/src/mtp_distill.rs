@@ -597,12 +597,12 @@ pub fn run_cli(args: &[String]) -> i32 {
             "--margin" => cfg.margin = next(&mut i).parse().unwrap_or(cfg.margin),
             "--max-records" => cfg.max_records = next(&mut i).parse().unwrap_or(cfg.max_records),
             "-t" | "--threads" => cfg.n_threads = next(&mut i).parse().unwrap_or(cfg.n_threads).max(1),
-            "--cpu" => cfg.cpu_only = true,
+            "--cpu" | "--cpu-only" => cfg.cpu_only = true,
             "--force" | "--force-write" => cfg.force_write = true,
             "-h" | "--help" => {
                 println!(
                     "Usage: ferrum mtp-distill -m <base.gguf> --flywheel-dir <dir> -o <patch.gguf> \
-                     [--steps N] [--lr F] [--max-records M] [--l2-anchor F] [--margin F] [--cpu] [--force]"
+                     [--steps N] [--lr F] [--max-records M] [--l2-anchor F] [--margin F] [--cpu|--cpu-only] [--force]"
                 );
                 return 0;
             }

@@ -18,7 +18,7 @@ struct Shared {
     wake_cv: Condvar,
     wake_mu: Mutex<usize>,
     done_cv: Condvar,
-    done_mu: Mutex<bool>,
+    done_mu: Mutex<()>,
 }
 
 pub struct CpuPool {
@@ -38,7 +38,7 @@ impl CpuPool {
             wake_cv: Condvar::new(),
             wake_mu: Mutex::new(0),
             done_cv: Condvar::new(),
-            done_mu: Mutex::new(true),
+            done_mu: Mutex::new(()),
         });
         let mut workers = Vec::with_capacity(n.saturating_sub(1));
         for tid in 1..n {
@@ -73,10 +73,6 @@ impl CpuPool {
             let mut g = self.shared.task.lock().unwrap();
             *g = Some(Arc::new(Box::new(f)));
         }
-        {
-            let mut dm = self.shared.done_mu.lock().unwrap();
-            *dm = false;
-        }
         let next_gen = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
         {
             let mut wm = self.shared.wake_mu.lock().unwrap();
@@ -98,7 +94,7 @@ impl CpuPool {
                     spins += 1;
                 } else {
                     let mut dm = self.shared.done_mu.lock().unwrap();
-                    while !*dm && self.shared.done_count.load(Ordering::Acquire) < n {
+                    while self.shared.done_count.load(Ordering::Acquire) < n {
                         dm = self.shared.done_cv.wait(dm).unwrap();
                     }
                     break;
@@ -211,9 +207,8 @@ fn worker_loop(shared: Arc<Shared>, tid: usize) {
             t(tid, shared.n_threads);
         }
         if shared.done_count.fetch_add(1, Ordering::AcqRel) + 1 == shared.n_threads {
-            let mut dm = shared.done_mu.lock().unwrap();
-            *dm = true;
-            shared.done_cv.notify_one();
+            let _dm = shared.done_mu.lock().unwrap();
+            shared.done_cv.notify_all();
         }
     }
 }
@@ -554,4 +549,42 @@ pub fn benchmark_cpu_gemv_gbps(pool: &CpuPool, qtype: GgmlType, rows: usize, col
     let dt = t0.elapsed().as_secs_f64().max(1e-9);
     std::hint::black_box(&out);
     (weights.len() as f64 * iters as f64) / dt / 1e9
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v0281_cpu_pool_rapid_barrier_no_premature_return() {
+        let pool = CpuPool::new(8);
+        for iter in 0..2000usize {
+            let mut buf = vec![0u64; 64];
+            let ptr = buf.as_mut_ptr() as usize;
+            pool.parallel(move |tid, _nth| {
+                if tid == 7 && iter % 2 == 1 {
+                    for _ in 0..2048 {
+                        std::hint::spin_loop();
+                    }
+                } else if tid == 0 && iter % 2 == 0 {
+                    for _ in 0..4096 {
+                        std::hint::spin_loop();
+                    }
+                }
+                unsafe {
+                    let p = ptr as *mut u64;
+                    let val = 0xA5A5_0000_0000_0000u64 | ((iter as u64) << 8) | (tid as u64);
+                    for k in 0..8 {
+                        *p.add(tid * 8 + k) = val;
+                    }
+                }
+            });
+            for tid in 0..8usize {
+                let want = 0xA5A5_0000_0000_0000u64 | ((iter as u64) << 8) | (tid as u64);
+                for k in 0..8usize {
+                    assert_eq!(buf[tid * 8 + k], want, "iter={} tid={} k={}", iter, tid, k);
+                }
+            }
+        }
+    }
 }
