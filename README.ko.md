@@ -285,7 +285,8 @@ ferrum auto-mtp bench   -m dense.gguf --mtp-patch out.gguf [--min-speedup 1.03] 
 | `FERRUM_AUTO_MTP_TRAIN_SAMPLES` | `4096` | 사이클당 샘플 풀 크기 (`64..32768`로 clamp) |
 | `FERRUM_AUTO_MTP_MICRO_BATCH` | `16` | 배치 fwd/bwd 마이크로배치 행 수 (`1..64`로 clamp) |
 | `FERRUM_AUTO_MTP_GPU_ADAMW` | 켜짐 | `0`/`false`/`off`면 GPU 상주 AdamW 옵트아웃 |
-| `FERRUM_AUTO_MTP_RESIDENT_MB` | 여유 VRAM - 768 MiB | GPU 상주 옵티마이저 상태 예산 상한 |
+| `FERRUM_AUTO_MTP_RESIDENT_MB` | 여유 VRAM - 256 MiB | 트레이너 GPU 상주 예산 상한 (미러 우선, 이후 상주 AdamW) |
+| `FERRUM_AUTO_MTP_STREAM_MB` | `64` | 상주하지 못하는 미러용 FP16 가중치 스트리밍 스크래치. 할당은 CPU 트레이너로 떨어지지 않고 파라미터 단위로 저하된다(상주 미러/스트리밍/호스트 grad). Glimmer급 스트리밍 속도는 lab 재실측 전 |
 
 상태(포집/드롭 카운트, self-play 위치, 게이트 결과와 speedup, 트레이너 ms/step)는 서버 상태/메트릭에 노출됩니다. [벤치마크](#벤치마크-및-비교-결과)의 정직한 상태 표기를 보세요. Glimmer 사이드카는 아직 게이트를 못 넘었고, GPU 학습 step 시간은 아직 미실측입니다.
 

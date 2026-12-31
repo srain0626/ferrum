@@ -12,6 +12,13 @@
 //!   then runs as a GPU kernel that also rewrites the FP16 mirror, so a
 //!   step no longer pays grad D2H + CPU AdamW + FP16 H2D + sync for the
 //!   linear weights. Host copies are pulled back on export / release.
+//! - When the sidecar mirrors do not fit next to the base model (e.g.
+//!   Glimmer 30B TP=2, ~0.7GiB free per GPU), allocation degrades
+//!   per-parameter instead of dropping to the CPU trainer: FP16 mirrors
+//!   that fit the free-VRAM budget stay resident, the rest stream their
+//!   weights through a bounded scratch buffer in row chunks for the
+//!   fwd/bwd GEMMs, and grads accumulate on host. Only a missing stream
+//!   buffer (or kernel compile failure) falls back to CPU training.
 //! - Forward/backward run stage-wise over a micro-batch of samples
 //!   (`FERRUM_AUTO_MTP_MICRO_BATCH`, default 16): each projection GEMM and
 //!   activation is one launch with `m = micro_batch` rows instead of one
@@ -894,12 +901,36 @@ impl ParamOptBuf {
         }
     }
 
-    fn alloc_gpu(&mut self, dev: &dyn StreamGpuDevice) -> Result<(), String> {
+    fn alloc_gpu_mirror(&mut self, dev: &dyn StreamGpuDevice) -> Result<(), String> {
         let n = self.w.len();
         dev.set_device_active();
         self.d_w_f16 = dev.raw_alloc_dev((n * 2).max(16))?;
+        if let Err(e) = self.push_f16_to_gpu(dev) {
+            dev.raw_free_dev(self.d_w_f16);
+            self.d_w_f16 = std::ptr::null_mut();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn alloc_gpu_grad(&mut self, dev: &dyn StreamGpuDevice) -> Result<(), String> {
+        let n = self.w.len();
+        dev.set_device_active();
         self.d_dw_f32 = dev.raw_alloc_dev((n * 4).max(16))?;
-        self.push_f16_to_gpu(dev)
+        Ok(())
+    }
+
+    fn alloc_gpu(&mut self, dev: &dyn StreamGpuDevice) -> Result<(), String> {
+        self.alloc_gpu_mirror(dev)?;
+        if let Err(e) = self.alloc_gpu_grad(dev) {
+            self.free_gpu(dev);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn gpu_mirror_bytes(&self) -> usize {
+        self.w.len() * 2
     }
 
     fn push_f16_to_gpu(&mut self, dev: &dyn StreamGpuDevice) -> Result<(), String> {
@@ -1071,6 +1102,39 @@ struct GpuTrainKernels {
     d_buf_c: *mut c_void,
     d_buf_d: *mut c_void,
     d_buf_e: *mut c_void,
+    /// Bounded FP16 weight-streaming scratch for parameters whose mirror
+    /// does not fit resident next to the base model. Null when even the
+    /// smallest stream buffer could not be allocated.
+    d_w_stream: *mut c_void,
+    w_stream_elems: usize,
+}
+
+/// Row-chunk size for streaming a `rows x cols` weight through a scratch
+/// of `stream_elems` FP16 elements (also bounded by the FP32 grad scratch
+/// of `grad_elems` when a grad chunk must fit). Pure for unit tests.
+fn stream_chunk_rows(cols: usize, stream_elems: usize, grad_elems: usize) -> usize {
+    let cols = cols.max(1);
+    let by_stream = stream_elems / cols;
+    let by_grad = if grad_elems == 0 { usize::MAX } else { grad_elems / cols };
+    by_stream.min(by_grad).max(1)
+}
+
+/// Greedy per-parameter residency plan within `budget` bytes: largest
+/// parameters first (every resident byte saves the same streaming
+/// traffic, and large params are the ones that cannot stream cheaply).
+/// Returns a bool per input size. Pure for unit tests.
+fn residency_plan(sizes: &[usize], budget: usize) -> Vec<bool> {
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(sizes[i]));
+    let mut plan = vec![false; sizes.len()];
+    let mut used = 0usize;
+    for i in order {
+        if used + sizes[i] <= budget {
+            used += sizes[i];
+            plan[i] = true;
+        }
+    }
+    plan
 }
 
 impl GpuTrainKernels {
@@ -1088,6 +1152,25 @@ impl GpuTrainKernels {
         let d_buf_c = dev.raw_alloc_dev(sz)?;
         let d_buf_d = dev.raw_alloc_dev(sz)?;
         let d_buf_e = dev.raw_alloc_dev(sz)?;
+        // Weight-streaming scratch: 64MiB default, halving down to 4MiB.
+        // Failure is not fatal here; residency planning decides whether
+        // streaming is needed, and a null buffer only forces CPU fallback
+        // when no mirror fits either.
+        let stream_mb = std::env::var("FERRUM_AUTO_MTP_STREAM_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(64);
+        let mut d_w_stream = std::ptr::null_mut();
+        let mut w_stream_elems = 0usize;
+        let mut try_mb = stream_mb;
+        while try_mb >= 4 {
+            if let Ok(ptr) = dev.raw_alloc_dev(try_mb * 1024 * 1024) {
+                d_w_stream = ptr;
+                w_stream_elems = try_mb * 1024 * 1024 / 2;
+                break;
+            }
+            try_mb /= 2;
+        }
         Ok(Self {
             module,
             gemm_nt: get("amtp_f16_gemm_nt_k")?,
@@ -1103,6 +1186,8 @@ impl GpuTrainKernels {
             d_buf_c,
             d_buf_d,
             d_buf_e,
+            d_w_stream,
+            w_stream_elems,
         })
     }
 
@@ -1116,6 +1201,48 @@ impl GpuTrainKernels {
         let d_x = self.d_buf_a;
         let d_y = self.d_buf_b;
         let _ = dev.raw_h2d_async(d_x, x_f16.as_ptr() as *const _, m * k * 2);
+        if p.d_w_f16.is_null() {
+            // Streaming: upload the FP16 weight in row chunks through the
+            // bounded scratch, one GEMM per chunk. Output columns are
+            // strided on host, so each sample row segment is copied back
+            // separately (stream-ordered, single sync at the end).
+            if self.d_w_stream.is_null() || self.w_stream_elems < k {
+                return Err("no resident mirror and no stream buffer".to_string());
+            }
+            let chunk = stream_chunk_rows(k, self.w_stream_elems, 0);
+            let mut out = vec![0.0f32; m * n];
+            let mut a = 0usize;
+            while a < n {
+                let b = (a + chunk).min(n);
+                let cn = b - a;
+                let _ = dev.raw_h2d_async(
+                    self.d_w_stream,
+                    p.w_f16[a * k..b * k].as_ptr() as *const _,
+                    cn * k * 2,
+                );
+                let mut ap = d_x;
+                let mut bp = self.d_w_stream;
+                let mut cp = d_y;
+                let mut mi = m as i32;
+                let mut ni = cn as i32;
+                let mut ki = k as i32;
+                let mut ps: [*mut c_void; 6] = [
+                    &mut ap as *mut _ as *mut _, &mut bp as *mut _ as *mut _, &mut cp as *mut _ as *mut _,
+                    &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+                ];
+                let _ = dev.raw_launch(self.gemm_nt, ((cn as u32) + 3) / 4, ((m as u32) + 15) / 16, 1, 128, 1, 1, 0, &mut ps);
+                for i in 0..m {
+                    let _ = dev.raw_d2h_async(
+                        out[i * n + a..].as_mut_ptr() as *mut _,
+                        (d_y as *mut u8).add(i * cn * 4) as *mut c_void,
+                        cn * 4,
+                    );
+                }
+                a = b;
+            }
+            dev.raw_stream_sync()?;
+            return Ok(out);
+        }
         let mut ap = d_x;
         let mut bp = p.d_w_f16;
         let mut cp = d_y;
@@ -1141,7 +1268,10 @@ impl GpuTrainKernels {
         p: &ParamOptBuf,
         m: usize,
         compute_dw: bool,
-    ) -> Result<Vec<f32>, String> {
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), String> {
+        // Returns (dx, host_dw). host_dw is Some when the grad could not
+        // accumulate in a resident device buffer (streaming / mirror-only
+        // parameter): the caller adds it into the host grad accumulator.
         let k = p.cols;
         let n = p.rows;
         if m * k > self.buf_elems || m * n > self.buf_elems {
@@ -1151,6 +1281,91 @@ impl GpuTrainKernels {
         let d_dy = self.d_buf_b;
         let d_dx = self.d_buf_c;
         let _ = dev.raw_h2d_async(d_x, x.as_ptr() as *const _, m * k * 4);
+        if p.d_w_f16.is_null() || (compute_dw && p.d_dw_f32.is_null()) {
+            if p.d_w_f16.is_null() && (self.d_w_stream.is_null() || self.w_stream_elems < k) {
+                return Err("no resident mirror and no stream buffer".to_string());
+            }
+            // Chunk over output rows. dy columns are strided on host, so
+            // each chunk is gathered contiguous before upload; dx chunks
+            // accumulate on host; dw chunks land directly in host_dw.
+            let chunk = stream_chunk_rows(k, self.w_stream_elems.max(k), self.buf_elems);
+            let n_chunks = n.div_ceil(chunk);
+            // Gather dy chunks into one stable host buffer and collect dx
+            // chunks into another, so the whole loop is stream-ordered
+            // with a single sync at the end (per-chunk syncs would cost
+            // ~100 syncs per FFN parameter at Glimmer dims).
+            let mut dy_gathered = vec![0.0f32; m * n];
+            for ci in 0..n_chunks {
+                let a = ci * chunk;
+                let b = (a + chunk).min(n);
+                for i in 0..m {
+                    dy_gathered[ci * m * chunk + i * (b - a)..ci * m * chunk + (i + 1) * (b - a)]
+                        .copy_from_slice(&dy[i * n + a..i * n + b]);
+                }
+            }
+            let mut dx_parts = vec![0.0f32; n_chunks * m * k];
+            let mut host_dw: Option<Vec<f32>> =
+                if compute_dw { Some(vec![0.0f32; n * k]) } else { None };
+            for ci in 0..n_chunks {
+                let a = ci * chunk;
+                let b = (a + chunk).min(n);
+                let cn = b - a;
+                let _ = dev.raw_h2d_async(
+                    d_dy,
+                    dy_gathered[ci * m * chunk..].as_ptr() as *const _,
+                    m * cn * 4,
+                );
+                let w_ptr = if p.d_w_f16.is_null() {
+                    let _ = dev.raw_h2d_async(
+                        self.d_w_stream,
+                        p.w_f16[a * k..b * k].as_ptr() as *const _,
+                        cn * k * 2,
+                    );
+                    self.d_w_stream
+                } else {
+                    (p.d_w_f16 as *mut u8).add(a * k * 2) as *mut c_void
+                };
+                let mut dyp = d_dy;
+                let mut wp = w_ptr;
+                let mut dxp = d_dx;
+                let mut mi = m as i32;
+                let mut ni = cn as i32;
+                let mut ki = k as i32;
+                let mut ps1: [*mut c_void; 6] = [
+                    &mut dyp as *mut _ as *mut _, &mut wp as *mut _ as *mut _, &mut dxp as *mut _ as *mut _,
+                    &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+                ];
+                let _ = dev.raw_launch(self.gemm_nn, ((k as u32) + 255) / 256, m as u32, 1, 256, 1, 1, 0, &mut ps1);
+                let _ = dev.raw_d2h_async(
+                    dx_parts[ci * m * k..].as_mut_ptr() as *mut _,
+                    d_dx,
+                    m * k * 4,
+                );
+                if let Some(dw) = host_dw.as_mut() {
+                    let d_dw = self.d_buf_d;
+                    let mut xp = d_x;
+                    let mut dwp = d_dw;
+                    let mut ps2: [*mut c_void; 6] = [
+                        &mut dyp as *mut _ as *mut _, &mut xp as *mut _ as *mut _, &mut dwp as *mut _ as *mut _,
+                        &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+                    ];
+                    let _ = dev.raw_launch(self.gemm_tn, ((k as u32) + 255) / 256, cn as u32, 1, 256, 1, 1, 0, &mut ps2);
+                    let _ = dev.raw_d2h_async(
+                        dw[a * k..].as_mut_ptr() as *mut _,
+                        d_dw,
+                        cn * k * 4,
+                    );
+                }
+            }
+            dev.raw_stream_sync()?;
+            let mut dx = vec![0.0f32; m * k];
+            for ci in 0..n_chunks {
+                for (dst, src) in dx.iter_mut().zip(dx_parts[ci * m * k..(ci + 1) * m * k].iter()) {
+                    *dst += *src;
+                }
+            }
+            return Ok((dx, host_dw));
+        }
         let _ = dev.raw_h2d_async(d_dy, dy.as_ptr() as *const _, m * n * 4);
 
         let mut dyp = d_dy;
@@ -1178,7 +1393,7 @@ impl GpuTrainKernels {
         let mut dx = vec![0.0f32; m * k];
         let _ = dev.raw_d2h_async(dx.as_mut_ptr() as *mut _, d_dx, m * k * 4);
         dev.raw_stream_sync()?;
-        Ok(dx)
+        Ok((dx, None))
     }
 
     unsafe fn act_fwd_bwd(
@@ -1271,7 +1486,7 @@ impl GpuTrainKernels {
 
     fn unload(&self, dev: &dyn StreamGpuDevice) {
         dev.set_device_active();
-        for p in [self.d_buf_a, self.d_buf_b, self.d_buf_c, self.d_buf_d, self.d_buf_e] {
+        for p in [self.d_buf_a, self.d_buf_b, self.d_buf_c, self.d_buf_d, self.d_buf_e, self.d_w_stream] {
             if !p.is_null() {
                 dev.raw_free_dev(p);
             }
@@ -1697,63 +1912,89 @@ impl HybridCpuGpuTrainer {
                 let max_dim = cfg.n_embd.max(cfg.ffn_dim).max(cfg.q_dim()).max(16);
                 match GpuTrainKernels::compile(dev, max_dim, micro_batch_rows()) {
                     Ok(k) => {
-                        let mut ok = true;
                         let mut gpu_idxs = vec![2usize, 4, 5, 6, 7, 9, 10, 11];
                         if let Some(ig) = idx_ag {
                             gpu_idxs.push(ig);
                         }
-                        for &pi in &gpu_idxs {
-                            if params[pi].alloc_gpu(dev).is_err() {
-                                ok = false;
-                                break;
+                        // Budget-bounded degradation, never all-or-nothing:
+                        // a Glimmer-scale sidecar (~410M linear params)
+                        // needs ~820MiB of FP16 mirrors + ~1.6GiB of FP32
+                        // grads, which cannot fit next to the base model
+                        // (~0.7GiB free per GPU at TP=2). Mirrors that fit
+                        // the free-VRAM budget stay resident (largest
+                        // first); the rest stream through the bounded
+                        // scratch buffer. Resident AdamW (grad + master +
+                        // m/v + anchor, ~18B/param beyond the mirror) is
+                        // allocated only from what budget remains.
+                        let reserve = 256usize * 1024 * 1024;
+                        let mut budget = std::env::var("FERRUM_AUTO_MTP_RESIDENT_MB")
+                            .ok()
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .map(|mb| mb * 1024 * 1024)
+                            .unwrap_or_else(|| {
+                                (dev.free_vram() as usize).saturating_sub(reserve)
+                            });
+                        let mirror_sizes: Vec<usize> =
+                            gpu_idxs.iter().map(|&pi| params[pi].gpu_mirror_bytes()).collect();
+                        let mirror_plan = residency_plan(&mirror_sizes, budget);
+                        let mut mirror_n = 0usize;
+                        for (j, &pi) in gpu_idxs.iter().enumerate() {
+                            if mirror_plan[j] && params[pi].alloc_gpu_mirror(dev).is_ok() {
+                                budget = budget.saturating_sub(mirror_sizes[j]);
+                                mirror_n += 1;
                             }
                         }
-                        if ok {
-                            // Resident optimizer is per-parameter and
-                            // budget-bounded: a Glimmer-scale sidecar
-                            // (d=6656, ~410M linear params) needs
-                            // ~20B/param resident, which exceeds one
-                            // 11GiB GPU next to the base model, so
-                            // all-or-nothing would always fall back.
-                            // Largest params go resident first within
-                            // the free-VRAM budget; the rest keep the
-                            // CPU optimizer path for their grads only.
-                            if gpu_adamw_enabled() {
-                                let reserve = 768usize * 1024 * 1024;
-                                let budget = std::env::var("FERRUM_AUTO_MTP_RESIDENT_MB")
-                                    .ok()
-                                    .and_then(|v| v.parse::<usize>().ok())
-                                    .map(|mb| mb * 1024 * 1024)
-                                    .unwrap_or_else(|| {
-                                        (dev.free_vram() as usize).saturating_sub(reserve)
-                                    });
-                                let mut by_size: Vec<usize> = gpu_idxs.clone();
-                                by_size.sort_by_key(|&pi| std::cmp::Reverse(params[pi].w.len()));
-                                let mut used = 0usize;
-                                let mut resident_n = 0usize;
-                                for &pi in &by_size {
-                                    let need = params[pi].resident_bytes();
-                                    if used + need > budget {
-                                        continue;
-                                    }
-                                    if params[pi].alloc_gpu_resident(dev).is_ok() {
-                                        used += need;
-                                        resident_n += 1;
+                        if gpu_adamw_enabled() {
+                            let mut by_size: Vec<usize> = gpu_idxs
+                                .iter()
+                                .copied()
+                                .filter(|&pi| !params[pi].d_w_f16.is_null())
+                                .collect();
+                            by_size.sort_by_key(|&pi| std::cmp::Reverse(params[pi].w.len()));
+                            let mut resident_n = 0usize;
+                            for &pi in &by_size {
+                                let need = params[pi].resident_bytes();
+                                if need > budget {
+                                    continue;
+                                }
+                                if params[pi].alloc_gpu_grad(dev).is_ok()
+                                    && params[pi].alloc_gpu_resident(dev).is_ok()
+                                {
+                                    budget -= need;
+                                    resident_n += 1;
+                                } else {
+                                    // Partial failure: drop grad/resident,
+                                    // keep the mirror (host-grad path).
+                                    params[pi].free_gpu_resident(dev);
+                                    if !params[pi].d_dw_f32.is_null() {
+                                        dev.set_device_active();
+                                        dev.raw_free_dev(params[pi].d_dw_f32);
+                                        params[pi].d_dw_f32 = std::ptr::null_mut();
                                     }
                                 }
-                                gpu_adamw = resident_n > 0;
+                            }
+                            gpu_adamw = resident_n > 0;
+                            if resident_n > 0 {
                                 eprintln!(
-                                    "auto-mtp trainer: GPU-resident AdamW {}/{} linear params, {:.0} MiB resident (budget {:.0} MiB)",
+                                    "auto-mtp trainer: GPU-resident AdamW {}/{} linear params",
                                     resident_n,
-                                    gpu_idxs.len(),
-                                    used as f64 / 1048576.0,
-                                    budget as f64 / 1048576.0
+                                    gpu_idxs.len()
                                 );
                             }
+                        }
+                        let streaming_n = gpu_idxs.len() - mirror_n;
+                        if mirror_n > 0 || !k.d_w_stream.is_null() {
+                            eprintln!(
+                                "auto-mtp trainer: GPU fwd/bwd active, {}/{} mirrors resident, {} streaming ({} MiB stream scratch)",
+                                mirror_n,
+                                gpu_idxs.len(),
+                                streaming_n,
+                                k.w_stream_elems * 2 / 1048576
+                            );
                             gpu_k = Some(k);
                             use_gpu = true;
                         } else {
-                            eprintln!("auto-mtp trainer: GPU weight alloc failed; falling back to CPU");
+                            eprintln!("auto-mtp trainer: no mirror fits and no stream buffer; falling back to CPU");
                             for p in &mut params {
                                 p.free_gpu(dev);
                             }
@@ -2110,7 +2351,16 @@ impl HybridCpuGpuTrainer {
         }
         if self.use_gpu {
             if let (Some(d), Some(k)) = (dev, self.gpu_k.as_ref()) {
-                if let Ok(dx) = unsafe { k.linear_bwd(d, x, dy, &self.params[p_idx], m, compute_dw) } {
+                if let Ok((dx, host_dw)) =
+                    unsafe { k.linear_bwd(d, x, dy, &self.params[p_idx], m, compute_dw) }
+                {
+                    if let Some(dw) = host_dw {
+                        // Streaming / mirror-only parameter: grads live in
+                        // the host accumulator (zeroed by the optimizer).
+                        for (dst, src) in self.params[p_idx].g.iter_mut().zip(dw.iter()) {
+                            *dst += *src;
+                        }
+                    }
                     return dx;
                 }
             }
@@ -3528,6 +3778,13 @@ impl HybridCpuGpuTrainer {
             // would run on stale host state and diverge. Skip the update
             // (grads are re-zeroed next step) rather than corrupt weights.
             eprintln!("auto-mtp trainer: GPU-resident AdamW active but no device handle; skipping optimizer step");
+            // Host-accumulated (streaming) grads must not leak into the
+            // next step; device grads are re-zeroed at step start.
+            for pi in self.gpu_linear_param_indices() {
+                if self.params[pi].d_dw_f32.is_null() {
+                    self.params[pi].g.fill(0.0);
+                }
+            }
             return (kl_sum * inv_b, hits as f32 * inv_b);
         }
         self.step_count += 1;
@@ -4453,6 +4710,35 @@ mod tests {
                 assert!(w[0].1 - w[0].0 <= c);
             }
         }
+    }
+
+    #[test]
+    fn residency_plan_degrades_per_parameter() {
+        // Glimmer-like: mirrors 354+266+266+88 MiB, budget 400 MiB.
+        // Largest-first greedy must keep a subset resident (never the
+        // old all-or-nothing CPU fallback) and respect the budget.
+        let mib = 1024 * 1024;
+        let sizes = vec![354 * mib, 266 * mib, 266 * mib, 88 * mib];
+        let plan = residency_plan(&sizes, 400 * mib);
+        let used: usize = sizes.iter().zip(&plan).filter(|(_, &p)| p).map(|(s, _)| s).sum();
+        assert!(used <= 400 * mib);
+        assert!(plan.iter().any(|&p| p), "some mirror must stay resident");
+        assert!(plan.iter().any(|&p| !p), "rest must stream, not fail");
+        // Everything fits -> everything resident (small-model path).
+        assert!(residency_plan(&sizes, 4096 * mib).iter().all(|&p| p));
+        // Nothing fits -> all stream.
+        assert!(residency_plan(&sizes, 0).iter().all(|&p| !p));
+    }
+
+    #[test]
+    fn stream_chunk_rows_bounds_scratch() {
+        // 64MiB FP16 scratch = 32M elems; eh_proj cols=26624.
+        assert_eq!(stream_chunk_rows(26624, 32 * 1024 * 1024, 0), 1260);
+        // Grad scratch bounds tighter when present.
+        assert_eq!(stream_chunk_rows(6656, 32 * 1024 * 1024, 1_277_952), 192);
+        // Degenerate sizes still make progress one row at a time.
+        assert_eq!(stream_chunk_rows(6656, 100, 100), 1);
+        assert_eq!(stream_chunk_rows(0, 100, 0), 100);
     }
 
     #[test]

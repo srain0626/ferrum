@@ -1811,6 +1811,22 @@ impl Model {
     /// Returns false when capture cannot run (MoE model, no GPU stream, or
     /// already installed). Tap registration itself is (re)done by
     /// `register_auto_mtp_capture_taps` whenever sidecar ownership changes.
+    /// Why live capture cannot install, for operator logs. Empty when
+    /// capture is installed or installable.
+    pub fn auto_mtp_capture_blocker(&self) -> &'static str {
+        if self.auto_mtp_capture.get().is_some() {
+            ""
+        } else if self.cfg.n_experts > 0 {
+            "MoE model"
+        } else if self.dflash.is_some() {
+            "DFlash owns tap registration"
+        } else if self.dual_stream.is_none() && self.gpu_stream.is_none() {
+            "no GPU stream plan for this architecture (legacy engine path)"
+        } else {
+            "tap buffer allocation failed"
+        }
+    }
+
     pub fn install_auto_mtp_capture(
         &self,
         tx: std::sync::mpsc::SyncSender<crate::tiered_store::FrmtSample>,

@@ -1232,7 +1232,10 @@ fn spawn_auto_mtp_daemon(state: Arc<ServerState>) {
             let (cap_tx, cap_rx) = std::sync::mpsc::sync_channel::<crate::tiered_store::FrmtSample>(256);
             let capture_installed = state.model.install_auto_mtp_capture(cap_tx);
             if !capture_installed {
-                eprintln!("ferrum auto-mtp: live capture unavailable (CPU-only or MoE); self-play extract fallback");
+                eprintln!(
+                    "ferrum auto-mtp: live capture unavailable ({}); self-play extract fallback",
+                    state.model.auto_mtp_capture_blocker()
+                );
             }
 
             // Scaffold the untrained init sidecar as a *train seed only*.

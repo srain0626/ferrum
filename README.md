@@ -285,7 +285,8 @@ ferrum auto-mtp bench   -m dense.gguf --mtp-patch out.gguf [--min-speedup 1.03] 
 | `FERRUM_AUTO_MTP_TRAIN_SAMPLES` | `4096` | Sample pool size per cycle (clamped `64..32768`) |
 | `FERRUM_AUTO_MTP_MICRO_BATCH` | `16` | Micro-batch rows for batched fwd/bwd (clamped `1..64`) |
 | `FERRUM_AUTO_MTP_GPU_ADAMW` | on | `0`/`false`/`off` opts out of GPU-resident AdamW |
-| `FERRUM_AUTO_MTP_RESIDENT_MB` | free VRAM - 768 MiB | Budget cap for GPU-resident optimizer state |
+| `FERRUM_AUTO_MTP_RESIDENT_MB` | free VRAM - 256 MiB | Budget cap for trainer GPU residency (mirrors first, then resident AdamW) |
+| `FERRUM_AUTO_MTP_STREAM_MB` | `64` | FP16 weight-streaming scratch for mirrors that do not fit resident; allocation degrades per-parameter (resident mirror / streaming / host grads) instead of dropping to the CPU trainer. Glimmer-scale streaming speed is not yet re-measured on lab |
 
 Status (capture/drop counts, self-play position, gate result and speedup, trainer ms/step) is exposed in the server status/metrics. See the honest-status note in [Benchmarks](#benchmarks--comparison): the Glimmer sidecar has not passed the gate yet, and GPU training step time is still unmeasured.
 
