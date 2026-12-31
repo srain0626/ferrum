@@ -64,6 +64,7 @@ These are the newest observations. They were **not** all measured under the same
 | Auto-MTP on Glimmer 30B (TP=2) | Lab, main `5cc122e`, 2026-12-31 | Live capture works: `captured 33 → 79 → 475`, drops `0`; suffix-only start; gate incumbent `46.75` vs candidate `43.04 tok/s`, speedup `0.921` → **rejected_speed**; trainer GPU allocation failed → CPU fallback `7810 ms/step` | **`0.1-0.2 s/step` and `100+ tok/s` not reached.** Serving was emptied for `322 s` for the measurement, then restored (health `ok`) |
 
 > **Honest status:** `v0.31.0` and the GPU-resident AdamW commits are on `main`, but the tag, release, and OTA rollout are **still on hold** — GPU measurement (2026-12-31) confirmed the loop and the gate, but Glimmer training fell back to CPU; lab serving is still `v0.30.0`. Neither `100+ tok/s` on Glimmer nor `0.1-0.2 s/step` training is reached or guaranteed — both need large-scale distillation past break-even acceptance plus a faster Dense baseline.
+> **Phase-1 hotfix (Gemini audit, verified):** streaming chunk grad scratch no longer accumulates stale data (`accum` flag; ROCm parity probe rel_err 946 -> <2e-2), trainer GPU residency is released before the live gate and re-acquired next cycle, AdamW NaN guards use IEEE bitmasks (fast-math safe) with FP16-snapped anchors, and `embd_scale` is applied in the trainer. **Phase-2 design (not implemented):** Frozen Q8_0 + eh_proj Diag+LoRA + Attn/FFN LoRA, analytically estimated at 89-115 ms/step on Glimmer TP=2 with +/-18-25% uncertainty — an estimate, not a measurement.
 
 ### Benchmark history by version
 
@@ -491,7 +492,7 @@ answer, summary = harness.run_agent(
 ## Testing
 
 ```bash
-# Pure-Rust unit, GPU, HTTP, agent, SSH mux, async BG, TUI & installer suite (215 passed, 0 failed, 2 ignored — `cargo test --offline`)
+# Pure-Rust unit, GPU, HTTP, agent, SSH mux, async BG, TUI & installer suite (218 passed, 0 failed, 2 ignored — `cargo test --offline`)
 cargo test --offline --manifest-path rust_backend/Cargo.toml
 
 # Python stdlib-only suite (60 tests: E2E mock server, MCP, A2A, browser, TUI/GUI, leak & dep audits)

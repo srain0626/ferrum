@@ -64,6 +64,7 @@
 | Glimmer 30B auto-MTP (TP=2) | lab, main `5cc122e`, 2026-12-31 | 라이브 캡처 동작: `captured 33 → 79 → 475`, 드롭 `0`; suffix-only 시작; 게이트 incumbent `46.75` vs 후보 `43.04 tok/s`, speedup `0.921` → **rejected_speed**; 트레이너 GPU 할당 실패로 CPU 폴백 `7810 ms/step` | **`0.1~0.2초/step`·`100+ tok/s` 미달성.** 실측을 위해 서빙을 `322초` 비웠다가 복구(health `ok`) |
 
 > **정직한 상태:** `v0.31.0`과 GPU 상주 AdamW 커밋은 `main`에 있지만, 태그·릴리즈·OTA 배포는 **여전히 보류** 중입니다. 2026-12-31 GPU 실측으로 루프와 게이트는 확인됐지만 Glimmer 학습은 CPU로 폴백했고, lab 서빙은 아직 `v0.30.0`입니다. Glimmer `100+ tok/s`도, 학습 `0.1~0.2초/step`도 달성되지 않았고 보장되지 않습니다. 둘 다 손익분기를 넘는 대량 증류와 Dense 본체 베이스라인 상향이 함께 필요합니다.
+> **Phase-1 핫픽스(Gemini 검수, 검증 완료):** 스트리밍 청크 grad 스크래치의 stale 누적 제거(`accum` 플래그, ROCm 패리티 rel_err 946 -> <2e-2), 게이트 전 트레이너 GPU 상주 해제·다음 사이클 재획득, AdamW NaN 가드 비트마스크(fast-math 안전)와 FP16 스냅 anchor, 트레이너 `embd_scale` 적용. **Phase-2 설계(미구현):** Frozen Q8_0 + eh_proj Diag+LoRA + Attn/FFN LoRA, Glimmer TP=2에서 89-115ms/step 분석 추정(불확실성 ±18-25%, 실측 아님).
 
 ### 버전별 벤치마크 이력
 
@@ -491,7 +492,7 @@ answer, summary = harness.run_agent(
 ## 테스트
 
 ```bash
-# 순수 Rust 단위 · GPU · HTTP · 에이전트 · SSH mux · 비동기 BG · TUI · 인스톨러 테스트 (215 passed, 0 failed, 2 ignored — `cargo test --offline`)
+# 순수 Rust 단위 · GPU · HTTP · 에이전트 · SSH mux · 비동기 BG · TUI · 인스톨러 테스트 (218 passed, 0 failed, 2 ignored — `cargo test --offline`)
 cargo test --offline --manifest-path rust_backend/Cargo.toml
 
 # Python 표준 라이브러리 전용 테스트 (60개: 모의 서버, MCP, A2A, 브라우저, TUI/GUI, 누출/의존성 감사)

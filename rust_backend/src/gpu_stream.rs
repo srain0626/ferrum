@@ -32264,7 +32264,7 @@ impl DenseAutoMtpGpu {
 
                     dev1.set_device_active();
                     let _ = dev1.raw_h2d_async(tp.ranks[1].sc.block_in, ha.as_ptr() as *const _, d * 4);
-                    let mut cands: Vec<(u32, f32)> = Vec::with_capacity(4);
+                    let mut k_effs = [0usize; 2];
                     for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
                         dev.set_device_active();
                         let rk = &tp.ranks[idx];
@@ -32274,7 +32274,7 @@ impl DenseAutoMtpGpu {
                         rk.launch_quant(dev, rk.sc.block_in, rk.sc.block_in_q, d);
                         rk.launch_gemm(dev, wout, rk.sc.block_in, rk.sc.block_in_q, rk.sc.logits, 1, wout.rows);
                         rk.maybe_launch_vocab_mask(dev, s, std::ptr::null_mut(), wout.rows, 1);
-                        let k_eff = rk
+                        k_effs[idx] = rk
                             .launch_topk_scaled(
                                 dev,
                                 wout.rows,
@@ -32285,8 +32285,13 @@ impl DenseAutoMtpGpu {
                                 rk.sc.topk_out_dev,
                             )
                             .ok_or("TP topk unavailable")?;
+                    }
+                    let mut cands: Vec<(u32, f32)> = Vec::with_capacity(4);
+                    for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
+                        dev.set_device_active();
                         dev.raw_stream_sync()?;
-                        let pairs = std::slice::from_raw_parts(rk.sc.topk_out_host as *const TopKPair, k_eff);
+                        let rk = &tp.ranks[idx];
+                        let pairs = std::slice::from_raw_parts(rk.sc.topk_out_host as *const TopKPair, k_effs[idx]);
                         let voff = rk.vocab_offset as u32;
                         for p in pairs {
                             cands.push((p.id as u32 + voff, p.val));

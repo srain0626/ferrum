@@ -1490,6 +1490,15 @@ fn spawn_auto_mtp_daemon(state: Arc<ServerState>) {
                             }
                         }
                         let tr = trainer.as_mut().unwrap();
+                        if !tr.use_gpu {
+                            let maybe_dev = state
+                                .model
+                                .engine
+                                .gpu
+                                .as_ref()
+                                .and_then(|g| g.as_stream_device());
+                            tr.reacquire_gpu(maybe_dev);
+                        }
                         auto_mtp_set_status(&state, |st| {
                             st.phase = "training".to_string();
                             st.trainer_gpu = tr.use_gpu;
@@ -1558,6 +1567,14 @@ fn spawn_auto_mtp_daemon(state: Arc<ServerState>) {
                         // best_val_kl/tau advance only in finish_gate,
                         // once the outcome is known (parity rejection must
                         // not raise the bar for the retry from old seed).
+                        // Release trainer GPU residency/scratch before mounting
+                        // the candidate sidecar for the live A/B gate: on tight
+                        // VRAM (e.g. Glimmer 30B TP=2 on 11 GiB GPUs), holding
+                        // `free_vram - 256 MiB` while `DenseAutoMtpGpu` allocates
+                        // ~235 MiB on Rank 0 causes OOM / silent CPU downgrade.
+                        // `release_gpu` pulls resident master weights + m/v to
+                        // host so optimizer momentum is preserved across re-init.
+                        tr.release_gpu(dev);
                         let _ = persisted.save(&work_dir);
                         let incumbent = persisted.incumbent_path.clone();
                         let (outcome, report) =

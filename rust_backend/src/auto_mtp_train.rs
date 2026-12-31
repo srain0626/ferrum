@@ -47,7 +47,7 @@ use crate::hybrid::{BackendChoice, DeviceSpec, HybridEngine, MultiGpuMode};
 use crate::kv_cache::KvQuant;
 use crate::model::{LoadOptions, Model, SpecType};
 use crate::os::cpu_threads;
-use crate::quant::{dequantize_row, f32_to_f16};
+use crate::quant::{dequantize_row, f16_to_f32, f32_to_f16};
 use crate::sampler::{Sampler, SamplingParams};
 use crate::tiered_store::{
     FrmtMmapRing, FrmtSample, TieredBudgetPlanner, FRMT_TOP_K,
@@ -167,12 +167,12 @@ extern "C" __global__ void amtp_f16_gemm_nt_k(
     }
 }
 
-// dX[M, K] = dY[M, N] * W[N, K]   (1D 256-thread shared-memory tiled)
+// dX[M, K] = (accum ? dX : 0) + dY[M, N] * W[N, K]   (1D 256-thread shared-memory tiled)
 extern "C" __global__ void amtp_f16_gemm_nn_k(
     const float* __restrict__ dY,
     const unsigned short* __restrict__ W,
     float* __restrict__ dX,
-    int M, int N, int K
+    int M, int N, int K, int accum
 ) {
     int k = blockIdx.x * 256 + threadIdx.x;
     int m = blockIdx.y;
@@ -193,20 +193,23 @@ extern "C" __global__ void amtp_f16_gemm_nn_k(
         }
         __syncthreads();
     }
-    if (k < K) dX[(long long)m * K + k] = acc;
+    if (k < K) {
+        long long idx = (long long)m * K + k;
+        dX[idx] = accum ? (dX[idx] + acc) : acc;
+    }
 }
 
-// dW[N, K] += dY[M, N]^T * X[M, K]   (1D 256-thread coalesced)
+// dW[N, K] = (accum ? dW : 0) + dY[M, N]^T * X[M, K]   (1D 256-thread coalesced)
 extern "C" __global__ void amtp_f16_gemm_tn_k(
     const float* __restrict__ dY,
     const float* __restrict__ X,
     float* __restrict__ dW,
-    int M, int N, int K
+    int M, int N, int K, int accum
 ) {
     int k = blockIdx.x * 256 + threadIdx.x;
     int n = blockIdx.y;
     if (n >= N || k >= K) return;
-    float acc = dW[(long long)n * K + k];
+    float acc = accum ? dW[(long long)n * K + k] : 0.0f;
     for (int m = 0; m < M; ++m) {
         acc += dY[(long long)m * N + n] * X[(long long)m * K + k];
     }
@@ -329,7 +332,8 @@ extern "C" __global__ void amtp_adamw_k(
     long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
     float gi = G[i];
-    if (!(gi >= -3.4028235e38f && gi <= 3.4028235e38f)) gi = 0.0f;
+    unsigned int gbits = __float_as_uint(gi);
+    if ((gbits & 0x7F800000u) == 0x7F800000u) gi = 0.0f;
     float wi = W[i];
     if (l2_anchor > 0.0f) gi += l2_anchor * (wi - amtp_fp16_to_fp32(Winit[i]));
     gi = fminf(fmaxf(gi, -5.0f), 5.0f);
@@ -338,7 +342,8 @@ extern "C" __global__ void amtp_adamw_k(
     M[i] = mi;
     V[i] = vi;
     float upd = coeff * mi / (sqrtf(vi) + eps_sqrt_bc2);
-    if (upd >= -3.4028235e38f && upd <= 3.4028235e38f) wi -= upd;
+    unsigned int ubits = __float_as_uint(upd);
+    if ((ubits & 0x7F800000u) != 0x7F800000u) wi -= upd;
     W[i] = wi;
     Wf16[i] = amtp_fp32_to_fp16(wi);
     G[i] = 0.0f;
@@ -775,13 +780,17 @@ impl ParamOptBuf {
     fn new(name: &str, is_eh_or_norm: bool, cols: usize, rows: usize, init: Vec<f32>) -> Self {
         let n = init.len();
         let w_f16: Vec<u16> = init.iter().map(|&x| f32_to_f16(x)).collect();
+        // Snap initial master weights + anchor to the exact FP16 representation
+        // (matching `d_w_init_f16` and `d_w_f16`) so `w == w_init` at step 0
+        // gives identically zero L2 anchor drift on both CPU and GPU-resident AdamW.
+        let w_snapped: Vec<f32> = w_f16.iter().map(|&h| f16_to_f32(h)).collect();
         Self {
             name: name.to_string(),
             is_eh_or_norm,
             cols,
             rows,
-            w_init: init.clone(),
-            w: init,
+            w_init: w_snapped.clone(),
+            w: w_snapped,
             m: vec![0.0f32; n],
             v: vec![0.0f32; n],
             g: vec![0.0f32; n],
@@ -1265,13 +1274,10 @@ impl GpuTrainKernels {
         dev: &dyn StreamGpuDevice,
         x: &[f32],
         dy: &[f32],
-        p: &ParamOptBuf,
+        p: &mut ParamOptBuf,
         m: usize,
         compute_dw: bool,
-    ) -> Result<(Vec<f32>, Option<Vec<f32>>), String> {
-        // Returns (dx, host_dw). host_dw is Some when the grad could not
-        // accumulate in a resident device buffer (streaming / mirror-only
-        // parameter): the caller adds it into the host grad accumulator.
+    ) -> Result<Vec<f32>, String> {
         let k = p.cols;
         let n = p.rows;
         if m * k > self.buf_elems || m * n > self.buf_elems {
@@ -1285,15 +1291,14 @@ impl GpuTrainKernels {
             if p.d_w_f16.is_null() && (self.d_w_stream.is_null() || self.w_stream_elems < k) {
                 return Err("no resident mirror and no stream buffer".to_string());
             }
-            // Chunk over output rows. dy columns are strided on host, so
-            // each chunk is gathered contiguous before upload; dx chunks
-            // accumulate on host; dw chunks land directly in host_dw.
+            // Chunk over output rows:
+            // - dX accumulates in-place on GPU (`d_dx`: ci==0 overwrites, ci>0 adds),
+            //   eliminating `n_chunks * m * k * 4` bytes of redundant D2H + host reduce.
+            // - dW overwrites `d_buf_d` (`accum = 0`) per chunk (fixing unzeroed scratch
+            //   cross-chunk contamination) and streams into one scratch buffer for parallel
+            //   host accumulation into `p.g`.
             let chunk = stream_chunk_rows(k, self.w_stream_elems.max(k), self.buf_elems);
             let n_chunks = n.div_ceil(chunk);
-            // Gather dy chunks into one stable host buffer and collect dx
-            // chunks into another, so the whole loop is stream-ordered
-            // with a single sync at the end (per-chunk syncs would cost
-            // ~100 syncs per FFN parameter at Glimmer dims).
             let mut dy_gathered = vec![0.0f32; m * n];
             for ci in 0..n_chunks {
                 let a = ci * chunk;
@@ -1303,7 +1308,6 @@ impl GpuTrainKernels {
                         .copy_from_slice(&dy[i * n + a..i * n + b]);
                 }
             }
-            let mut dx_parts = vec![0.0f32; n_chunks * m * k];
             let mut host_dw: Option<Vec<f32>> =
                 if compute_dw { Some(vec![0.0f32; n * k]) } else { None };
             for ci in 0..n_chunks {
@@ -1331,23 +1335,22 @@ impl GpuTrainKernels {
                 let mut mi = m as i32;
                 let mut ni = cn as i32;
                 let mut ki = k as i32;
-                let mut ps1: [*mut c_void; 6] = [
+                let mut acc_dx = i32::from(ci > 0);
+                let mut ps1: [*mut c_void; 7] = [
                     &mut dyp as *mut _ as *mut _, &mut wp as *mut _ as *mut _, &mut dxp as *mut _ as *mut _,
                     &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+                    &mut acc_dx as *mut _ as *mut _,
                 ];
                 let _ = dev.raw_launch(self.gemm_nn, ((k as u32) + 255) / 256, m as u32, 1, 256, 1, 1, 0, &mut ps1);
-                let _ = dev.raw_d2h_async(
-                    dx_parts[ci * m * k..].as_mut_ptr() as *mut _,
-                    d_dx,
-                    m * k * 4,
-                );
                 if let Some(dw) = host_dw.as_mut() {
                     let d_dw = self.d_buf_d;
                     let mut xp = d_x;
                     let mut dwp = d_dw;
-                    let mut ps2: [*mut c_void; 6] = [
+                    let mut acc_dw = 0i32;
+                    let mut ps2: [*mut c_void; 7] = [
                         &mut dyp as *mut _ as *mut _, &mut xp as *mut _ as *mut _, &mut dwp as *mut _ as *mut _,
                         &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+                        &mut acc_dw as *mut _ as *mut _,
                     ];
                     let _ = dev.raw_launch(self.gemm_tn, ((k as u32) + 255) / 256, cn as u32, 1, 256, 1, 1, 0, &mut ps2);
                     let _ = dev.raw_d2h_async(
@@ -1357,14 +1360,13 @@ impl GpuTrainKernels {
                     );
                 }
             }
-            dev.raw_stream_sync()?;
             let mut dx = vec![0.0f32; m * k];
-            for ci in 0..n_chunks {
-                for (dst, src) in dx.iter_mut().zip(dx_parts[ci * m * k..(ci + 1) * m * k].iter()) {
-                    *dst += *src;
-                }
+            let _ = dev.raw_d2h_async(dx.as_mut_ptr() as *mut _, d_dx, m * k * 4);
+            dev.raw_stream_sync()?;
+            if let Some(ref dw) = host_dw {
+                accum_grad_parallel(&mut p.g, dw);
             }
-            return Ok((dx, host_dw));
+            return Ok(dx);
         }
         let _ = dev.raw_h2d_async(d_dy, dy.as_ptr() as *const _, m * n * 4);
 
@@ -1374,18 +1376,22 @@ impl GpuTrainKernels {
         let mut mi = m as i32;
         let mut ni = n as i32;
         let mut ki = k as i32;
-        let mut ps1: [*mut c_void; 6] = [
+        let mut acc_dx = 0i32;
+        let mut ps1: [*mut c_void; 7] = [
             &mut dyp as *mut _ as *mut _, &mut wp as *mut _ as *mut _, &mut dxp as *mut _ as *mut _,
             &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+            &mut acc_dx as *mut _ as *mut _,
         ];
         let _ = dev.raw_launch(self.gemm_nn, ((k as u32) + 255) / 256, m as u32, 1, 256, 1, 1, 0, &mut ps1);
 
         if compute_dw {
             let mut xp = d_x;
             let mut dwp = p.d_dw_f32;
-            let mut ps2: [*mut c_void; 6] = [
+            let mut acc_dw = 1i32;
+            let mut ps2: [*mut c_void; 7] = [
                 &mut dyp as *mut _ as *mut _, &mut xp as *mut _ as *mut _, &mut dwp as *mut _ as *mut _,
                 &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+                &mut acc_dw as *mut _ as *mut _,
             ];
             let _ = dev.raw_launch(self.gemm_tn, ((k as u32) + 255) / 256, n as u32, 1, 256, 1, 1, 0, &mut ps2);
         }
@@ -1393,7 +1399,7 @@ impl GpuTrainKernels {
         let mut dx = vec![0.0f32; m * k];
         let _ = dev.raw_d2h_async(dx.as_mut_ptr() as *mut _, d_dx, m * k * 4);
         dev.raw_stream_sync()?;
-        Ok((dx, None))
+        Ok(dx)
     }
 
     unsafe fn act_fwd_bwd(
@@ -1541,6 +1547,27 @@ fn trainer_threads(work: usize) -> usize {
         .map(|n| n.get())
         .unwrap_or(1)
         .min(8)
+}
+
+fn accum_grad_parallel(dst: &mut [f32], src: &[f32]) {
+    let n = dst.len().min(src.len());
+    let n_thr = trainer_threads(n * 8);
+    if n_thr <= 1 || n == 0 {
+        for (d, &s) in dst[..n].iter_mut().zip(src[..n].iter()) {
+            *d += s;
+        }
+        return;
+    }
+    let chunk = n.div_ceil(n_thr);
+    std::thread::scope(|sc| {
+        for (dc, sc_in) in dst[..n].chunks_mut(chunk).zip(src[..n].chunks(chunk)) {
+            sc.spawn(move || {
+                for (d, &s) in dc.iter_mut().zip(sc_in.iter()) {
+                    *d += s;
+                }
+            });
+        }
+    });
 }
 
 /// CPU linear forward `y[m,n] = x[m,k] * w[n,k]^T`, row-chunk parallel.
@@ -1804,6 +1831,7 @@ pub struct HybridCpuGpuTrainer {
     neg_pool: Vec<u32>,
     step_count: usize,
     gpu_k: Option<GpuTrainKernels>,
+    force_cpu: bool,
     pub use_gpu: bool,
     /// True when every linear param has resident optimizer buffers and
     /// the GPU AdamW path is active. False = CPU optimizer fallback.
@@ -1927,10 +1955,11 @@ impl HybridCpuGpuTrainer {
                         // m/v + anchor, ~18B/param beyond the mirror) is
                         // allocated only from what budget remains.
                         let reserve = 256usize * 1024 * 1024;
+                        let scratch_bytes = 5 * k.buf_elems * 4 + k.w_stream_elems * 2;
                         let mut budget = std::env::var("FERRUM_AUTO_MTP_RESIDENT_MB")
                             .ok()
                             .and_then(|v| v.parse::<usize>().ok())
-                            .map(|mb| mb * 1024 * 1024)
+                            .map(|mb| (mb * 1024 * 1024).saturating_sub(scratch_bytes))
                             .unwrap_or_else(|| {
                                 (dev.free_vram() as usize).saturating_sub(reserve)
                             });
@@ -2024,6 +2053,7 @@ impl HybridCpuGpuTrainer {
             neg_pool: Vec::new(),
             step_count: 0,
             gpu_k,
+            force_cpu,
             use_gpu,
             gpu_adamw,
             resident_dirty: false,
@@ -2053,7 +2083,7 @@ impl HybridCpuGpuTrainer {
     pub fn release_gpu(&mut self, dev: Option<&dyn StreamGpuDevice>) {
         if let Some(d) = dev {
             // Preserve weights + optimizer state on host before freeing,
-            // so a later CPU continuation or export is identical.
+            // so a later CPU continuation, GPU re-acquire, or export is identical.
             self.sync_resident_to_host(Some(d), true);
             for p in &mut self.params {
                 p.free_gpu(d);
@@ -2065,6 +2095,77 @@ impl HybridCpuGpuTrainer {
         self.use_gpu = false;
         self.gpu_adamw = false;
         self.resident_dirty = false;
+    }
+
+    /// Re-acquire GPU kernels, mirrors, and resident optimizer state from
+    /// preserved host weights and `m`/`v` after a pre-gate `release_gpu`.
+    pub fn reacquire_gpu(&mut self, dev: Option<&dyn StreamGpuDevice>) {
+        if self.use_gpu || self.force_cpu {
+            return;
+        }
+        let Some(dev) = dev else {
+            return;
+        };
+        let max_dim = self.cfg.n_embd.max(self.cfg.ffn_dim).max(self.cfg.q_dim()).max(16);
+        let Ok(k) = GpuTrainKernels::compile(dev, max_dim, self.micro_batch) else {
+            return;
+        };
+        let gpu_idxs = self.gpu_linear_param_indices();
+        let reserve = 256usize * 1024 * 1024;
+        let scratch_bytes = 5 * k.buf_elems * 4 + k.w_stream_elems * 2;
+        let mut budget = std::env::var("FERRUM_AUTO_MTP_RESIDENT_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|mb| (mb * 1024 * 1024).saturating_sub(scratch_bytes))
+            .unwrap_or_else(|| (dev.free_vram() as usize).saturating_sub(reserve));
+        let mirror_sizes: Vec<usize> =
+            gpu_idxs.iter().map(|&pi| self.params[pi].gpu_mirror_bytes()).collect();
+        let mirror_plan = residency_plan(&mirror_sizes, budget);
+        let mut mirror_n = 0usize;
+        for (j, &pi) in gpu_idxs.iter().enumerate() {
+            if mirror_plan[j] && self.params[pi].alloc_gpu_mirror(dev).is_ok() {
+                budget = budget.saturating_sub(mirror_sizes[j]);
+                mirror_n += 1;
+            }
+        }
+        let mut resident_n = 0usize;
+        if gpu_adamw_enabled() {
+            let mut by_size: Vec<usize> = gpu_idxs
+                .iter()
+                .copied()
+                .filter(|&pi| !self.params[pi].d_w_f16.is_null())
+                .collect();
+            by_size.sort_by_key(|&pi| std::cmp::Reverse(self.params[pi].w.len()));
+            for &pi in &by_size {
+                let need = self.params[pi].resident_bytes();
+                if need > budget {
+                    continue;
+                }
+                if self.params[pi].alloc_gpu_grad(dev).is_ok()
+                    && self.params[pi].alloc_gpu_resident(dev).is_ok()
+                {
+                    budget -= need;
+                    resident_n += 1;
+                } else {
+                    self.params[pi].free_gpu_resident(dev);
+                    if !self.params[pi].d_dw_f32.is_null() {
+                        dev.set_device_active();
+                        dev.raw_free_dev(self.params[pi].d_dw_f32);
+                        self.params[pi].d_dw_f32 = std::ptr::null_mut();
+                    }
+                }
+            }
+        }
+        if mirror_n > 0 || !k.d_w_stream.is_null() {
+            self.gpu_k = Some(k);
+            self.use_gpu = true;
+            self.gpu_adamw = resident_n > 0;
+        } else {
+            for p in &mut self.params {
+                p.free_gpu(dev);
+            }
+            k.unload(dev);
+        }
     }
 
     pub fn export_weights(&mut self, dev: Option<&dyn StreamGpuDevice>) -> AutoMtpWeights {
@@ -2115,6 +2216,12 @@ impl HybridCpuGpuTrainer {
         let raw = self.base_gguf.tensor_bytes(ti);
         let n = cols.min(out.len());
         dequantize_row(ti.qtype, &raw[row_idx * rb..(row_idx + 1) * rb], &mut out[..n]);
+        if (self.cfg.embd_scale - 1.0).abs() > 1e-6 {
+            let sc = self.cfg.embd_scale;
+            for v in &mut out[..n] {
+                *v *= sc;
+            }
+        }
     }
 
     fn out_row(&self, tok_id: u32, out: &mut [f32]) {
@@ -2351,16 +2458,9 @@ impl HybridCpuGpuTrainer {
         }
         if self.use_gpu {
             if let (Some(d), Some(k)) = (dev, self.gpu_k.as_ref()) {
-                if let Ok((dx, host_dw)) =
-                    unsafe { k.linear_bwd(d, x, dy, &self.params[p_idx], m, compute_dw) }
+                if let Ok(dx) =
+                    unsafe { k.linear_bwd(d, x, dy, &mut self.params[p_idx], m, compute_dw) }
                 {
-                    if let Some(dw) = host_dw {
-                        // Streaming / mirror-only parameter: grads live in
-                        // the host accumulator (zeroed by the optimizer).
-                        for (dst, src) in self.params[p_idx].g.iter_mut().zip(dw.iter()) {
-                            *dst += *src;
-                        }
-                    }
                     return dx;
                 }
             }
@@ -4048,6 +4148,80 @@ pub fn check_gpu_vs_cpu_grad_parity(
     Ok(max_rel)
 }
 
+/// Streaming GPU backward parity probe (forces `d_w_f16 = null`, `d_dw_f32 = null`,
+/// and multi-chunk `w_stream_elems = 2 * cols` + poisoned `d_buf_d` scratch to
+/// verify `gemm_nn` in-place `dX` accumulation and `gemm_tn` `accum=0` overwrite).
+#[cfg(test)]
+pub fn check_gpu_streaming_grad_parity(
+    model: &Model,
+    sidecar_path: &Path,
+    sample: &FrmtSample,
+) -> Result<f32, String> {
+    let dev = model
+        .engine
+        .gpu
+        .as_ref()
+        .and_then(|g| g.as_stream_device())
+        .ok_or("no GPU device")?;
+    let mut tr_cpu = HybridCpuGpuTrainer::from_model(model, sidecar_path, true, 1)?;
+    let mut tr_str = HybridCpuGpuTrainer::from_model(model, sidecar_path, false, 1)?;
+    if !tr_str.use_gpu {
+        return Err("GPU trainer kernels failed to compile".to_string());
+    }
+    // Force every linear parameter onto the streaming + host-grad path and
+    // shrink stream scratch to 2 rows (`n_chunks >= rows/2 >= 4`) while
+    // poisoning `d_buf_d` with non-zero bytes to catch unzeroed `+=` bugs.
+    for pi in tr_str.gpu_linear_param_indices() {
+        tr_str.params[pi].free_gpu(dev);
+    }
+    let max_cols = tr_str
+        .gpu_linear_param_indices()
+        .iter()
+        .map(|&pi| tr_str.params[pi].cols)
+        .max()
+        .unwrap_or(64);
+    if let Some(ref mut k) = tr_str.gpu_k {
+        k.w_stream_elems = max_cols * 2;
+        dev.set_device_active();
+        unsafe {
+            let _ = dev.raw_memset_async(k.d_buf_d, 0x3f, k.buf_elems * 4);
+        }
+        dev.raw_stream_sync()?;
+    }
+    tr_str.gpu_adamw = false;
+
+    let d = tr_cpu.cfg.n_embd;
+    let mut emb = vec![0.0f32; d];
+    tr_cpu.embed_row(sample.cur_tok, &mut emb);
+    let taps = [
+        &sample.taps_f32[..d],
+        &sample.taps_f32[d..2 * d],
+        &sample.taps_f32[2 * d..3 * d],
+    ];
+    let c_cpu = tr_cpu.forward_block(None, taps, &emb, sample.pos as usize, &[], &[], &[]);
+    let c_str = tr_str.forward_block(Some(dev), taps, &emb, sample.pos as usize, &[], &[], &[]);
+    let (_, dh_cpu, _) = tr_cpu.subspace_kl_and_grad(&c_cpu.h_norm, sample, 1.0);
+    let (_, dh_str, _) = tr_str.subspace_kl_and_grad(&c_str.h_norm, sample, 1.0);
+    let zero_e = vec![0.0f32; d];
+    tr_cpu.backward_block(None, &c_cpu, &dh_cpu, &zero_e, None, None, sample.pos as usize, &[], &[], false);
+    tr_str.backward_block(Some(dev), &c_str, &dh_str, &zero_e, None, None, sample.pos as usize, &[], &[], false);
+    let mut max_rel = 0.0f32;
+    for pi in tr_cpu.gpu_linear_param_indices() {
+        let gc = &tr_cpu.params[pi].g;
+        let gs = &tr_str.params[pi].g;
+        let norm_c = gc.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+        let diff = gc.iter().zip(gs.iter()).map(|(&a, &b)| ((a - b) as f64).powi(2)).sum::<f64>().sqrt();
+        if norm_c > 1e-6 {
+            let rel = (diff / norm_c) as f32;
+            if rel > max_rel {
+                max_rel = rel;
+            }
+        }
+    }
+    tr_str.release_gpu(Some(dev));
+    Ok(max_rel)
+}
+
 
 /// GPU-resident AdamW vs CPU AdamW parity probe (unit tests, GPU only).
 /// Returns max relative weight diff after one update with hostile grads.
@@ -4739,6 +4913,16 @@ mod tests {
         // Degenerate sizes still make progress one row at a time.
         assert_eq!(stream_chunk_rows(6656, 100, 100), 1);
         assert_eq!(stream_chunk_rows(0, 100, 0), 100);
+    }
+
+    #[test]
+    fn accum_grad_parallel_matches_serial_above_threshold() {
+        let n = (1 << 19) + 37; // n * 8 >= 2^21 triggers parallel path
+        let mut dst = pseudo(n, 0x1020_3040);
+        let src = pseudo(n, 0x5060_7080);
+        let expect: Vec<f32> = dst.iter().zip(src.iter()).map(|(&a, &b)| a + b).collect();
+        accum_grad_parallel(&mut dst, &src);
+        assert_eq!(dst, expect);
     }
 
     #[test]

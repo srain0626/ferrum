@@ -9794,6 +9794,8 @@ pub mod tests {
             if has_gpu {
                 let rel = crate::auto_mtp_train::check_gpu_vs_cpu_grad_parity(&model, &init_p, &samples[0]).unwrap();
                 assert!(rel < 2e-2, "GPU FP16 vs CPU FP32 grad parity rel_err={rel} >= 2e-2");
+                let rel_s = crate::auto_mtp_train::check_gpu_streaming_grad_parity(&model, &init_p, &samples[0]).unwrap();
+                assert!(rel_s < 2e-2, "GPU streaming multi-chunk vs CPU grad parity rel_err={rel_s} >= 2e-2");
                 let rel_a = crate::auto_mtp_train::check_gpu_adamw_parity(&model).unwrap();
                 assert!(rel_a < 1e-5, "GPU-resident AdamW vs CPU parity rel_err={rel_a} >= 1e-5");
             }
@@ -9804,6 +9806,14 @@ pub mod tests {
             let (init_kl_tr, _) = trainer.eval_samples(dev, &samples[..tr_len]);
             let m = trainer.train_loop(dev, &samples, 30, 6, 8e-4, 6, &|| false);
             let (after_kl_tr, after_tau_tr) = trainer.eval_samples(dev, &samples[..tr_len]);
+            if has_gpu && trainer.use_gpu {
+                trainer.release_gpu(dev);
+                assert!(!trainer.use_gpu);
+                trainer.reacquire_gpu(model.engine.gpu.as_ref().and_then(|g| g.as_stream_device()));
+                assert!(trainer.use_gpu, "reacquire_gpu must restore GPU trainer");
+                let (reacq_kl_tr, _) = trainer.eval_samples(dev, &samples[..tr_len]);
+                assert!((reacq_kl_tr - after_kl_tr).abs() < 1e-4, "release/reacquire drift: {after_kl_tr} vs {reacq_kl_tr}");
+            }
             eprintln!(
                 "v030_train_diag: n_samples={} init_kl_tr={:.6} after_kl_tr={:.6} tau_tr={:.4} init_kl_val={:.6} final_kl={:.6} val_kl={:.6} tau_val={:.4} used_gpu={}",
                 samples.len(), init_kl_tr, after_kl_tr, after_tau_tr, m.initial_kl, m.final_kl, m.val_kl, m.tau_sim, m.used_gpu
