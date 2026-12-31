@@ -59,9 +59,11 @@ These are the newest observations. They were **not** all measured under the same
 | Lab Qwen4 decode | `v0.26.1` release-note measurement, ctx `65536`, 3 slots, `q4_rot` KV, MTP draft n-max `2` | **avg `135.0 tok/s`** (code `144.7`, English prose `141.7`, Korean prose `134.7`), up from avg `80.4` | Release-note measurement |
 | Muse Glimmer 30B Dense auto-MTP sidecar | Early trained sidecar, smoke training (160 steps) | Base `44.64 tok/s`, sidecar `41.01 tok/s` (**`0.919x`**); acceptance `2.31%` → `15.73%` | **Below the promotion gate — not mounted.** Break-even acceptance is roughly `50-65%+`, which needs on the order of `100k-300k` training tokens |
 | Auto-MTP daemon loop on CPU | Qwen3VL-2B, CPU backend (lab, separate port) | Self-play filled the replay ring `0` → `733` samples; gate A/B incumbent `14.51` vs candidate `14.33 tok/s`, speedup `0.988` → **rejected**; trainer `1522 ms/step` | CPU numbers — **not comparable** to GPU ms/step |
-| Trainer structure (GPU-resident AdamW + batched fwd/bwd) | Micro-batch `16`, by construction | Launches + syncs per step ~`576` → ~`38`; GEMM weight traffic ~`16x` lower | Structural count. **GPU ms/step is not measured yet** (waiting for a lab maintenance window) |
+| Trainer structure (GPU-resident AdamW + batched fwd/bwd) | Micro-batch `16`, by construction | Launches + syncs per step ~`576` → ~`38`; GEMM weight traffic ~`16x` lower | Structural count; GPU ms/step measured below |
+| Auto-MTP GPU trainer | Qwen3VL-2B, 1 GPU, lab, main `5cc122e`, 2026-12-31 | GPU AdamW **`74.9-76.1 ms/step`** vs CPU `186.7-194.6 ms/step` (~`2.5x`); residency `8/8` params, `774 MiB`; self-play ring `0` → `4113`; gate speedup `1.006` → `1.012` → **rejected_speed** | Live capture **not supported on the 2B path** — fell back, `captured=0` |
+| Auto-MTP on Glimmer 30B (TP=2) | Lab, main `5cc122e`, 2026-12-31 | Live capture works: `captured 33 → 79 → 475`, drops `0`; suffix-only start; gate incumbent `46.75` vs candidate `43.04 tok/s`, speedup `0.921` → **rejected_speed**; trainer GPU allocation failed → CPU fallback `7810 ms/step` | **`0.1-0.2 s/step` and `100+ tok/s` not reached.** Serving was emptied for `322 s` for the measurement, then restored (health `ok`) |
 
-> **Honest status:** `v0.31.0` and the GPU-resident AdamW commits are on `main`, but the tag, release, and OTA rollout are **on hold until GPU measurement**; lab serving is still `v0.30.0`. Neither `100+ tok/s` on Glimmer nor `0.1-0.2 s/step` training is guaranteed — both need large-scale distillation past break-even acceptance plus a faster Dense baseline.
+> **Honest status:** `v0.31.0` and the GPU-resident AdamW commits are on `main`, but the tag, release, and OTA rollout are **still on hold** — GPU measurement (2026-12-31) confirmed the loop and the gate, but Glimmer training fell back to CPU; lab serving is still `v0.30.0`. Neither `100+ tok/s` on Glimmer nor `0.1-0.2 s/step` training is reached or guaranteed — both need large-scale distillation past break-even acceptance plus a faster Dense baseline.
 
 ### Benchmark history by version
 
@@ -78,13 +80,37 @@ Rows were measured under different versions, hardware, models, and flags. **Do n
 | `v0.27.1` | ctx `49152`, 1 slot, observed during real work | `124.4 tok/s` |
 | `v0.30.0` | ctx `49152`, 1 slot, observed during real work | **`139.2 tok/s`** (observation, not a controlled A/B) |
 
-**Lab — Qwen4, 2× RTX 2080 Ti, CUDA TP=2**
+**Lab — Qwen4-35B-A3B abliterated UD-IQ4_XS, 2× RTX 2080 Ti 11 GB (250 W), CUDA TP=2 — OTA autotune history**
 
-| Version | Condition | Result |
-| :--- | :--- | :--- |
-| `v0.15.4` | vs `v0.15.2`, dual 11 GB CUDA TP=2 | Avg prefill `381.8 tok/s` (from `348.4`); `code_rust` decode `119.49 tok/s` (from `107.46`) |
-| `v0.15.4` binary (reported in `v0.16.0` notes) | Dual 11 GB CUDA TP=2, fully VRAM-resident, 3-workload average | Avg `103.30 tok/s` (different condition from the row above) |
-| `v0.26.1` | ctx `65536`, 3 slots, `q4_rot` KV, MTP draft n-max `2` | **Avg `135.0 tok/s`** — code `144.7`, English prose `141.7`, Korean prose `134.7` (up from avg `80.4`) |
+Source: lab `~/qwen/ota/ota.log` autotune history (3-prompt mean; tg = decode tok/s, pp = prefill tok/s). Autotune conditions (ctx/slots) changed over time and are not recorded per row in the log, so **do not compare rows across the condition changes as a pure version effect**. In particular the drop around `v0.19.0` re-measure / `v0.20.0` (~`100` → ~`83 tg`) and the jump at `v0.26.1` (`80.4` → `122.1 tg`) may include condition changes, not only code changes. Current serving condition: ctx `65536`, 3 slots, `q4_rot` KV, TP=2, draft-mtp n-max `2`.
+
+| Version | Date (KST) | Baseline tg | Winner | Winner tg | Baseline pp | Winner pp |
+|---|---|---|---|---|---|---|
+| `0.16.0` | 2026-12-29 21:54 | 100.15 | `phase_b_moe=1` | 102.00 | 381.0 | 381.4 |
+| `0.17.0` | 2026-12-29 23:09 | 99.94 | `phase_b_moe=1` | 101.82 | 414.7 | 407.3 |
+| `0.18.0` | 2026-12-29 23:46 | 100.61 | `baseline` | 100.61 | 407.9 | 407.9 |
+| `0.19.0` | 2026-12-30 00:34 | 100.63 | `baseline` | 100.63 | 398.8 | 398.8 |
+| `0.19.0 re-measure` | 2026-12-30 01:42 | 81.59 | `phase_b_moe=1` | 84.31 | 323.4 | 336.6 |
+| `0.20.0` | 2026-12-30 02:17 | 83.32 | `phase_b_moe=1` | 85.18 | 335.0 | 337.7 |
+| `0.21.0` | 2026-12-30 02:46 | 84.72 | `baseline` | 84.72 | 345.5 | 345.5 |
+| `0.22.0` | 2026-12-30 04:00 | 83.75 | `baseline` | 83.75 | 335.2 | 335.2 |
+| `0.22.1` | 2026-12-30 04:22 | 79.28 | `baseline` | 79.28 | 344.6 | 344.6 |
+| `0.23.0` | 2026-12-30 05:17 | 79.49 | `baseline` | 79.49 | 345.0 | 345.0 |
+| `0.24.0` | 2026-12-30 12:44 | 79.63 | `baseline` | 79.63 | 345.9 | 345.9 |
+| `0.25.0` | 2026-12-30 20:07 | 79.41 | `baseline` | 79.41 | 340.3 | 340.3 |
+| `0.25.1` | 2026-12-30 20:50 | 79.05 | `baseline` | 79.05 | 335.2 | 335.2 |
+| `0.26.0` | 2026-12-30 22:39 | 80.43 | `baseline` | 80.43 | 331.0 | 331.0 |
+| `0.26.1` | 2026-12-31 00:22 | 122.11 | `baseline` | 122.11 | 444.3 | 444.3 |
+| `0.27.0` | 2026-12-31 02:23 | 122.74 | `tp_moe=ep` | 123.74 | 450.6 | 487.5 |
+| `0.27.1` | 2026-12-31 03:09 | 122.36 | `tp_moe=ep` | 123.51 | 454.7 | 485.5 |
+| `0.28.0` | 2026-12-31 04:07 | 120.21 | `tp_moe=ep` | 122.72 | 453.1 | 483.2 |
+| `0.28.1` | 2026-12-31 04:50 | 122.00 | `tp_moe=ep` | 123.02 | 453.4 | 487.3 |
+| `0.29.0` | 2026-12-31 05:50 | 121.82 | `tp_moe=ep` | 123.57 | 452.4 | 484.8 |
+| `0.29.1` | 2026-12-31 06:08 | 122.28 | `tp_moe=ep` | 123.37 | 447.0 | 486.1 |
+| `0.29.2` | 2026-12-31 06:33 | 121.87 | `baseline` | 121.87 | 442.0 | 442.0 |
+| `0.30.0` | 2026-12-31 09:19 | 117.82 | `baseline` | 117.82 | 424.1 | 424.1 |
+
+Per-prompt baseline tg where backups exist (code / English / Korean): `v0.16.0` `112.19 / 104.56 / 83.70`, `v0.19.0` `120.33 / 105.18 / 76.37`, `v0.20.0` `97.42 / 84.92 / 67.62`, `v0.23.0` `89.26 / 86.18 / 63.04`, `v0.30.0` `129.34 / 124.26 / 99.85`. The `v0.26.1` release-note measurement (avg `135.0 tok/s`, ctx `65536`, 3 slots) used a different measurement than autotune and is kept in the latest table above.
 
 **Lab — Muse Glimmer 30B (Dense)**
 
@@ -92,7 +118,8 @@ Rows were measured under different versions, hardware, models, and flags. **Do n
 | :--- | :--- | :--- |
 | `v0.9.0` DFlash2 | Dual-GPU CUDA TP=2, ctx `262144`, temp `0` | Korean chat `84.98 tok/s`, Rust LRU `81.56 tok/s` — `2.7-3.3x` vs a `26-32 tok/s` llama-server baseline |
 | `v0.30.0` auto-MTP (early) | Post-hoc MTP sidecar, smoke training (160 steps) | Base `44.64 tok/s`, sidecar `41.01 tok/s` (**`0.919x`**) — **below the promotion gate, not mounted.** Different path/condition from DFlash2 above; do not compare directly |
-| `v0.31.0` (main) | Auto-MTP loop closed + GPU-resident AdamW | No speed number yet — GPU ms/step measurement is still in progress |
+| `v0.31.0` (main `5cc122e`) | Auto-MTP loop closed + GPU-resident AdamW, lab TP=2, 2026-12-31 | Live capture `33 → 79 → 475` (drops `0`), suffix-only start, gate `46.75` vs `43.04 tok/s` speedup `0.921` **rejected**; trainer GPU allocation failed → CPU `7810 ms/step`. `100+ tok/s` / `0.1-0.2 s/step` **not reached** |
+| `v0.15.4` Glimmer profile | OnPolicy-v2-Hybrid drafter n_max `7`, ctx `32768`, `q4_rot`, temp `0`, 2026-12-29 | eval_7 mean `64.58 tok/s` (en `70.92`, code `61.39`, ko `54.74`); VRAM `16.5 GiB` total |
 
 ### vs llama.cpp / llama-server
 
