@@ -116,7 +116,12 @@ pub fn redact_secrets(input: &str) -> String {
                 s.replace_range(pos..end, "<redacted>");
                 from = pos + "<redacted>".len();
             } else {
+                // pos+1 can land inside a multibyte char (e.g. "Bearer 토큰"):
+                // advance to the next char boundary before slicing s[from..].
                 from = end.max(pos + 1);
+                while from < s.len() && !s.is_char_boundary(from) {
+                    from += 1;
+                }
             }
         }
     }
@@ -1820,4 +1825,19 @@ pub fn exec_verify_hypothesis(
         body.push('\n');
     }
     Ok(redact_secrets(body.trim_end()))
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::redact_secrets;
+
+    #[test]
+    fn bearer_followed_by_multibyte_does_not_panic() {
+        // Regression: 2027-01-01 PC backend died at step 95 when checkpoint
+        // redaction hit "Bearer " + Korean text; pos+1 split the char.
+        let s = redact_secrets("{\"note\":\"Bearer 토큰 확인 Bearer abcdefghij 끝\"}");
+        assert!(s.contains("토큰"));
+        assert!(s.contains("<redacted>"));
+        assert!(!s.contains("abcdefghij"));
+    }
 }
