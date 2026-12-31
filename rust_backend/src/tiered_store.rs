@@ -586,6 +586,32 @@ impl FrmtMmapRing {
         out
     }
 
+    /// Load the most recent `max_n` samples in write order. Unlike
+    /// `load_all` (physical slot order from 0), this follows the write
+    /// cursor, so after the ring wraps the live-captured samples are the
+    /// ones returned instead of the oldest survivors.
+    pub fn load_recent(&self, max_n: usize) -> Vec<FrmtSample> {
+        let avail = self.valid_slots.min(self.capacity_slots) as usize;
+        let take = avail.min(max_n);
+        if take == 0 || self.capacity_slots == 0 {
+            return Vec::new();
+        }
+        if self.mmap.is_some() {
+            let start = self.write_cursor.saturating_sub(take as u64);
+            let mut out = Vec::with_capacity(take);
+            for i in 0..take as u64 {
+                let phys = (start + i) % self.capacity_slots;
+                if let Some(s) = self.read_slot(phys) {
+                    out.push(s);
+                }
+            }
+            out
+        } else {
+            let skip = self.hot_samples.len().saturating_sub(take);
+            self.hot_samples.iter().skip(skip).cloned().collect()
+        }
+    }
+
     /// Load up to `max_n` samples from the ring (prefers full SSD mmap if present,
     /// otherwise returns the RAM hot cache).
     pub fn load_all(&self, max_n: usize) -> Vec<FrmtSample> {
@@ -893,6 +919,16 @@ mod tests {
         }
         ring.flush_header().unwrap();
         assert_eq!(ring.valid_slots(), 20);
+        // load_recent follows the write cursor across the wrap: the last
+        // five writes are i=20..24 in write order, not physical slots 0..4
+        // (which would be 20,21,22,23,24 only by coincidence here) nor the
+        // oldest survivors i=5..9 that load_all(5) would return.
+        let recent = ring.load_recent(5);
+        assert_eq!(recent.iter().map(|s| s.cur_tok).collect::<Vec<_>>(), vec![20, 21, 22, 23, 24]);
+        let recent_all = ring.load_recent(100);
+        assert_eq!(recent_all.len(), 20);
+        assert_eq!(recent_all.first().unwrap().cur_tok, 5);
+        assert_eq!(recent_all.last().unwrap().cur_tok, 24);
         ring.prefetch_batch(&[0, 4, 19]);
         // Slot 0 was overwritten by i=20!
         let s0 = ring.read_slot(0).unwrap();

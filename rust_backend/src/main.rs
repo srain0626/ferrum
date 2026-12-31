@@ -3,6 +3,7 @@
 
 mod agent;
 mod auto_mtp;
+mod auto_mtp_daemon;
 mod auto_mtp_train;
 mod auto_tune;
 mod agent_tools;
@@ -63,7 +64,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.30.0";
+pub const FERRUM_VERSION: &str = "0.31.0";
 
 fn print_help() {
     println!(
@@ -631,20 +632,13 @@ fn main() {
             opts.spec_draft_n_max = 2;
         }
         if opts.mtp_patch_path.is_none() {
+            // Only the gate-passed incumbent recorded by the daemon is
+            // auto-mounted at startup. Scanning for the newest gen_*.gguf
+            // (the old behavior) resurrected untrained/rejected sidecars
+            // after every restart, bypassing the promotion gate.
             if let Some(ref ad) = opts.auto_mtp_dir {
-                if let Ok(rd) = std::fs::read_dir(ad) {
-                    let mut cands: Vec<PathBuf> = rd
-                        .flatten()
-                        .map(|e| e.path())
-                        .filter(|p| {
-                            let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                            nm.starts_with("gen_") && nm.ends_with(".gguf")
-                        })
-                        .collect();
-                    cands.sort();
-                    if let Some(latest) = cands.pop() {
-                        opts.mtp_patch_path = Some(latest);
-                    }
+                if let Some(persisted) = auto_mtp_daemon::AutoMtpPersisted::load(ad) {
+                    opts.mtp_patch_path = persisted.incumbent_path;
                 }
             }
         }

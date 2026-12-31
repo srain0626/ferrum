@@ -204,6 +204,20 @@ pub struct AutoMtpDaemonStatus {
     pub last_tau_sim: f32,
     pub promotions: u64,
     pub preemptions: u64,
+    pub captured_samples: u64,
+    pub dropped_samples: u64,
+    pub selfplay_seed_idx: u64,
+    pub incumbent_path: String,
+    pub train_seed_path: String,
+    pub candidate_path: String,
+    pub gate_outcome: String,
+    pub gate_speedup: f64,
+    pub gate_incumbent_tps: f64,
+    pub gate_candidate_tps: f64,
+    pub gate_accept_rate: f64,
+    pub rejections: u64,
+    pub last_train_ms_per_step: f64,
+    pub trainer_gpu: bool,
     pub budget: Option<json::Val>,
 }
 
@@ -1041,10 +1055,159 @@ pub fn serve(state: Arc<ServerState>, host: &str, port: u16) -> Result<(), Strin
     Ok(())
 }
 
+fn auto_mtp_busy(state: &ServerState) -> bool {
+    state.active_gpu_decoders.load(Ordering::Relaxed) > 0
+        || state.queued_waiters.load(Ordering::Relaxed) > 0
+}
+
+fn auto_mtp_set_status(state: &ServerState, f: impl FnOnce(&mut AutoMtpDaemonStatus)) {
+    if let Ok(mut st) = state.auto_mtp_status.write() {
+        f(&mut st);
+    }
+}
+
+/// Live promotion gate: A/B the candidate against the incumbent arm
+/// (suffix-only drafting when nothing has been promoted yet) on the same
+/// 4-prompt greedy suite as the offline bench, then judge with
+/// `judge_gate` (speedup margin + per-prompt floor + parity + UTF-8).
+///
+/// On Promote the candidate stays mounted. On any other outcome the
+/// incumbent is restored (or unmounted back to suffix-only) before
+/// returning, so live traffic never keeps an ungated sidecar. Traffic
+/// arriving between prompts aborts the gate; a request that arrives
+/// mid-prompt may share the candidate for that one prompt (<1s at
+/// 48 tokens) and is detected before the next prompt.
+fn run_live_promotion_gate(
+    state: &Arc<ServerState>,
+    candidate: &std::path::Path,
+    incumbent: Option<&std::path::Path>,
+) -> (crate::auto_mtp_daemon::GateOutcome, Option<crate::auto_mtp_daemon::GateReport>) {
+    use crate::auto_mtp_daemon::{judge_gate, GateOutcome, GateReport};
+    const SUITE: [(&str, &str); 4] = [
+        ("prose_en", "Explain in two crisp paragraphs why speculative decoding accelerates autoregressive LLM inference without altering the greedy output distribution."),
+        ("code_rust", "Write a compact Rust function implementing binary search on a sorted slice of i32 returning Result<usize, usize> with unit tests."),
+        ("prose_ko", "트랜스포머 추론에서 KV 캐시가 메모리 대역폭을 절약하는 원리를 간결하게 설명해줘."),
+        ("json_tool", "Return a JSON object with keys service, status, latency_ms, and checks describing a healthy inference backend."),
+    ];
+    let mut params = SamplingParams::default();
+    params.temperature = 0.0;
+    params.max_tokens = 48;
+    params.repeat_penalty = 1.0;
+
+    // One arm: returns (texts, tokens, eval_s, draft_proposed,
+    // draft_accepted, per-prompt tps) or None when external traffic
+    // arrived mid-arm. Per-prompt tps is measured per prompt (not the
+    // arm ratio replicated) so the gate's per-prompt regression floor
+    // can actually fire.
+    let run_arm = |state: &Arc<ServerState>| -> Option<(Vec<String>, usize, f64, usize, usize, Vec<f64>)> {
+        let req0 = state.total_requests.load(Ordering::Relaxed);
+        let mut texts = Vec::new();
+        let mut per_prompt_tps = Vec::new();
+        let (mut toks, mut secs, mut dp, mut da) = (0usize, 0.0f64, 0usize, 0usize);
+        for (i, &(_, prompt)) in SUITE.iter().enumerate() {
+            if i > 0 {
+                let expected = req0 + i as u64;
+                if state.total_requests.load(Ordering::Relaxed) > expected
+                    || state.queued_waiters.load(Ordering::Relaxed) > 0
+                {
+                    return None;
+                }
+            }
+            match generate_for_prompt(state, prompt, false, &params, SlotRole::Aux, None, None) {
+                Ok(r) => {
+                    toks += r.eval_n;
+                    secs += r.eval_ms / 1000.0;
+                    dp += r.draft_proposed;
+                    da += r.draft_accepted;
+                    per_prompt_tps.push(r.eval_n as f64 / (r.eval_ms / 1000.0).max(1e-6));
+                    texts.push(r.text);
+                }
+                Err(_) => return None,
+            }
+        }
+        Some((texts, toks, secs, dp, da, per_prompt_tps))
+    };
+
+    let rollback = |state: &Arc<ServerState>| match incumbent {
+        Some(p) => {
+            let _ = state.model.hot_swap_dense_auto_mtp(p);
+        }
+        None => state.model.clear_dense_auto_mtp(),
+    };
+
+    auto_mtp_set_status(state, |st| {
+        st.phase = "gate_bench".to_string();
+        st.candidate_path = candidate.display().to_string();
+    });
+    // Ensure the incumbent arm really runs the incumbent: after a
+    // restart or a previous aborted gate the mounted state may not
+    // match the persisted incumbent, which would mismeasure the
+    // baseline (and rollback would then mount a different config than
+    // the one that was benched).
+    let mounted = state.model.dense_auto_mtp_sidecar_path();
+    let incumbent_mounted = match (incumbent, mounted.as_deref()) {
+        (None, None) => true,
+        (Some(p), Some(m)) => p == m,
+        _ => false,
+    };
+    if !incumbent_mounted {
+        rollback(state);
+    }
+    // Warmup prompt (discarded): clock ramp / suffix cold-start would
+    // otherwise bias the incumbent arm slow and inflate speedup.
+    let _ = generate_for_prompt(state, SUITE[0].1, false, &params, SlotRole::Aux, None, None);
+    let Some((inc_texts, inc_toks, inc_secs, _, _, inc_per_prompt)) = run_arm(state) else {
+        return (GateOutcome::Aborted, None);
+    };
+    if let Err(e) = state.model.hot_swap_dense_auto_mtp(candidate) {
+        rollback(state);
+        return (GateOutcome::RejectSpeed(format!("candidate mount failed: {}", e)), None);
+    }
+    if state.model.has_gpu_stream() && state.model.dense_auto_mtp_vram_bytes() == 0 {
+        // Silent CPU-reference downgrade: draft would not run on GPU.
+        rollback(state);
+        return (GateOutcome::RejectSpeed("candidate GPU mount failed (CPU reference)".to_string()), None);
+    }
+    let Some((cand_texts, cand_toks, cand_secs, dp, da, cand_per_prompt)) = run_arm(state) else {
+        rollback(state);
+        return (GateOutcome::Aborted, None);
+    };
+    let parity_ok = inc_texts == cand_texts;
+    let utf8_ok = cand_texts.iter().all(|t| !t.contains('\u{FFFD}'));
+    let inc_tps = inc_toks as f64 / inc_secs.max(1e-6);
+    let cand_tps = cand_toks as f64 / cand_secs.max(1e-6);
+    let per_prompt_speedup: Vec<f64> = cand_per_prompt
+        .iter()
+        .zip(inc_per_prompt.iter())
+        .map(|(c, i)| c / i.max(1e-6))
+        .collect();
+    let report = GateReport {
+        incumbent_tps: inc_tps,
+        candidate_tps: cand_tps,
+        per_prompt_speedup,
+        accept_rate: if dp > 0 { da as f64 / dp as f64 } else { 0.0 },
+        tok_per_step: cand_toks as f64 / (cand_toks.saturating_sub(da).max(1)) as f64,
+        draft_proposed: dp,
+        parity_ok,
+        utf8_ok,
+        incumbent_tokens: inc_toks,
+        candidate_tokens: cand_toks,
+    };
+    let outcome = judge_gate(&report);
+    if outcome != GateOutcome::Promote {
+        rollback(state);
+    }
+    (outcome, Some(report))
+}
+
 fn spawn_auto_mtp_daemon(state: Arc<ServerState>) {
     let _ = std::thread::Builder::new()
         .name("ferrum-auto-mtp-daemon".to_string())
         .spawn(move || {
+            use crate::auto_mtp_daemon::{
+                candidate_path, decide_daemon_action, sidecar_generation,
+                AutoMtpPersisted, DaemonAction,
+            };
             let work_dir = state
                 .model
                 .opts
@@ -1058,149 +1221,505 @@ fn spawn_auto_mtp_daemon(state: Arc<ServerState>) {
                 state.model.opts.auto_mtp_ring_mb,
                 state.model.opts.kv_ssd_cache_mb,
             );
-            {
-                let mut st = state.auto_mtp_status.write().unwrap();
+            auto_mtp_set_status(&state, |st| {
                 st.enabled = true;
                 st.phase = "init".to_string();
                 st.budget = Some(budget.to_json_val());
+            });
+
+            // Live capture: decode steps try_send paired samples; this
+            // thread is the single replay-ring writer.
+            let (cap_tx, cap_rx) = std::sync::mpsc::sync_channel::<crate::tiered_store::FrmtSample>(256);
+            let capture_installed = state.model.install_auto_mtp_capture(cap_tx);
+            if !capture_installed {
+                eprintln!("ferrum auto-mtp: live capture unavailable (CPU-only or MoE); self-play extract fallback");
             }
+
+            // Scaffold the untrained init sidecar as a *train seed only*.
+            // It is never mounted: initial serving is suffix-only drafting
+            // until a candidate passes the promotion gate.
             let init_path = work_dir.join("gen_000_init.gguf");
-            if !state.model.has_dense_auto_mtp() {
-                if !init_path.is_file() {
-                    let _ = crate::auto_mtp::scaffold_sidecar(&state.model.model_path, &init_path, 0.375);
-                }
-                if init_path.is_file() {
-                    let _ = state.model.hot_swap_dense_auto_mtp(&init_path);
+            if !init_path.is_file() {
+                if let Err(e) = crate::auto_mtp::scaffold_sidecar(&state.model.model_path, &init_path, 0.375) {
+                    eprintln!("ferrum auto-mtp: scaffold seed failed: {}", e);
+                    auto_mtp_set_status(&state, |st| st.phase = "seed_unavailable".to_string());
                 }
             }
+
+            let mut persisted = AutoMtpPersisted::load(&work_dir).unwrap_or(AutoMtpPersisted {
+                best_val_kl: f32::INFINITY,
+                ..Default::default()
+            });
+            // Legacy migration: an untrained init mounted by an old daemon
+            // (state file present, no recorded incumbent) comes down now.
+            if let Some(mounted) = state.model.dense_auto_mtp_sidecar_path() {
+                let is_init = mounted.file_name().and_then(|s| s.to_str()) == Some("gen_000_init.gguf");
+                if is_init && persisted.incumbent_path.is_none() {
+                    state.model.clear_dense_auto_mtp();
+                    eprintln!("ferrum auto-mtp: unmounted legacy untrained gen_000_init; suffix-only until gate promotion");
+                } else if persisted.incumbent_path.is_none() {
+                    // Explicit --mtp-patch (or previously promoted) sidecar:
+                    // adopt as incumbent so gate A/B has a baseline.
+                    persisted.incumbent_path = Some(mounted);
+                }
+            }
+            if persisted.train_seed_path.is_none() && init_path.is_file() {
+                persisted.train_seed_path = Some(init_path.clone());
+            }
+            // Generation counter never reuses numbers across restarts.
+            if let Ok(rd) = std::fs::read_dir(&work_dir) {
+                for e in rd.flatten() {
+                    if let Some(g) = e.file_name().to_str().and_then(sidecar_generation) {
+                        persisted.generation = persisted.generation.max(g);
+                    }
+                }
+            }
+            let _ = persisted.save(&work_dir);
+
             let ring_path = work_dir.join("replay.frmt");
-            let mut generation = 0u64;
-            let mut best_val_kl = f32::INFINITY;
-            let mut best_tau_sim = 0.0f32;
-            {
-                let mut st = state.auto_mtp_status.write().unwrap();
-                st.phase = "idle".to_string();
-                st.sidecar_path = state
-                    .model
-                    .dense_auto_mtp_sidecar_path()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
-            }
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                let busy = state.active_gpu_decoders.load(Ordering::Relaxed) > 0
-                    || state.queued_waiters.load(Ordering::Relaxed) > 0;
-                if busy {
-                    let mut st = state.auto_mtp_status.write().unwrap();
-                    st.phase = "paused_traffic".to_string();
-                    continue;
-                }
-                let ring = match crate::tiered_store::FrmtMmapRing::open_or_create(
+            let mut ring = loop {
+                match crate::tiered_store::FrmtMmapRing::open_or_create(
                     Some(&ring_path),
                     state.model.cfg.n_embd,
                     0,
                     budget.ssd_ring_bytes,
                     budget.hot_shard_ram_bytes.min(256 * 1024 * 1024),
                 ) {
-                    Ok(r) => r,
-                    Err(_) => {
+                    Ok(r) => break r,
+                    Err(e) => {
+                        eprintln!("ferrum auto-mtp: ring open failed: {}", e);
+                        auto_mtp_set_status(&state, |st| st.phase = "ring_error".to_string());
                         std::thread::sleep(std::time::Duration::from_secs(5));
-                        continue;
                     }
-                };
+                }
+            };
+
+            let seeds = crate::auto_mtp_train::builtin_auto_mtp_seeds();
+            let mut seed_idx = 0usize;
+            let mut trainer: Option<crate::auto_mtp_train::HybridCpuGpuTrainer> = None;
+            let mut pending: Option<(std::path::PathBuf, u64, u32, f32, f32)> = None; // (cand, gen, retries, val_kl, tau)
+            let mut idle_since: Option<Instant> = None;
+            let mut cycle = 0u64;
+            // Per idle cycle: 64 steps x batch 16 = 1024 sample-tokens.
+            // The trainer persists across cycles, so cumulative volume
+            // reaches the 100k-300k token scale over ~100-300 idle
+            // cycles without ever blocking traffic for one huge run.
+            // Both knobs are env-tunable for faster distillation.
+            let train_steps: usize = std::env::var("FERRUM_AUTO_MTP_TRAIN_STEPS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(64);
+            let train_samples: usize = std::env::var("FERRUM_AUTO_MTP_TRAIN_SAMPLES")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(4096)
+                .clamp(64, 32768);
+            auto_mtp_set_status(&state, |st| {
+                st.phase = "idle".to_string();
+                st.generation = persisted.generation;
+                st.promotions = persisted.promotions;
+                st.rejections = persisted.rejections;
+                st.incumbent_path = persisted
+                    .incumbent_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                st.sidecar_path = st.incumbent_path.clone();
+                st.train_seed_path = persisted
+                    .train_seed_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+            });
+
+            loop {
+                // Always drain capture, traffic or not, so the bounded
+                // channel never saturates during busy periods.
+                let mut drained = 0usize;
+                while let Ok(sample) = cap_rx.try_recv() {
+                    if ring.push(sample).is_ok() {
+                        drained += 1;
+                    }
+                }
+                if drained > 0 {
+                    let _ = ring.flush_header();
+                }
+                let (captured, dropped) = state.model.auto_mtp_capture_counts();
                 let valid = ring.valid_slots();
-                let cap = ring.capacity_slots();
-                {
-                    let mut st = state.auto_mtp_status.write().unwrap();
+                auto_mtp_set_status(&state, |st| {
                     st.ring_valid_slots = valid;
-                    st.ring_capacity_slots = cap;
-                }
-                if valid < 64 {
-                    let mut st = state.auto_mtp_status.write().unwrap();
-                    st.phase = "waiting_samples".to_string();
-                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    st.ring_capacity_slots = ring.capacity_slots();
+                    st.captured_samples = captured;
+                    st.dropped_samples = dropped;
+                    st.selfplay_seed_idx = seed_idx as u64;
+                });
+
+                let busy = auto_mtp_busy(&state);
+                if busy {
+                    idle_since = None;
+                    auto_mtp_set_status(&state, |st| st.phase = "paused_traffic".to_string());
+                    std::thread::sleep(std::time::Duration::from_millis(200));
                     continue;
                 }
-                let Some(cur_sidecar) = state.model.dense_auto_mtp_sidecar_path() else {
-                    continue;
-                };
-                let samples = ring.load_all(512);
-                let n_thr = budget.threads_for(state.active_gpu_decoders.load(Ordering::Relaxed));
-                let mut trainer = match crate::auto_mtp_train::HybridCpuGpuTrainer::from_model(
-                    &state.model,
-                    &cur_sidecar,
-                    true,
-                    n_thr,
-                ) {
-                    Ok(t) => t,
-                    Err(_) => continue,
-                };
+                let idle_ms = idle_since
+                    .get_or_insert_with(Instant::now)
+                    .elapsed()
+                    .as_millis() as u64;
+                let mut action = decide_daemon_action(false, idle_ms, valid, 64);
+                // Alternate train / self-play until the 300-seed rotation
+                // is done or the ring reaches the target occupancy, so
+                // training volume is not capped at the 64-sample threshold.
+                if action == DaemonAction::Train
+                    && valid < crate::auto_mtp_daemon::SELFPLAY_TARGET_SAMPLES
+                    && seed_idx < seeds.len()
+                    && cycle % 2 == 1
                 {
-                    let mut st = state.auto_mtp_status.write().unwrap();
-                    st.phase = "training".to_string();
+                    action = DaemonAction::SelfPlay;
                 }
-                let should_yield = || {
-                    state.active_gpu_decoders.load(Ordering::Relaxed) > 0
-                        || state.queued_waiters.load(Ordering::Relaxed) > 0
-                };
-                let metrics = trainer.train_loop(None, &samples, 16, 16, 2e-4, 4, &should_yield);
-                {
-                    let mut st = state.auto_mtp_status.write().unwrap();
-                    st.train_steps += metrics.steps_done as u64;
-                    st.last_val_kl = metrics.val_kl;
-                    st.last_tau_sim = metrics.tau_sim;
-                    if metrics.preempted {
-                        st.preemptions += 1;
-                        st.phase = "preempted".to_string();
+
+                match action {
+                    DaemonAction::DrainOnly => {
+                        auto_mtp_set_status(&state, |st| {
+                            st.phase = if valid < 64 { "waiting_samples" } else { "idle" }.to_string()
+                        });
+                        std::thread::sleep(std::time::Duration::from_millis(500));
                     }
-                }
-                let kl_ok = !best_val_kl.is_finite() || metrics.val_kl <= best_val_kl - 0.02;
-                let tau_ok = metrics.tau_sim >= best_tau_sim;
-                let disk_ok = crate::os::disk_free_bytes(&work_dir)
-                    .map(|b| b > crate::tiered_store::DISK_FREE_WATERMARK_BYTES)
-                    .unwrap_or(false);
-                if metrics.steps_done >= 8 && kl_ok && tau_ok && trainer.params_all_finite() && disk_ok {
-                    generation += 1;
-                    let cand_path = work_dir.join(format!("gen_{:03}.gguf", generation));
-                    if trainer
-                        .save_sidecar(
-                            &cand_path,
+                    DaemonAction::SelfPlay => {
+                        auto_mtp_set_status(&state, |st| st.phase = "self_play".to_string());
+                        let seed = seeds[seed_idx % seeds.len()].clone();
+                        seed_idx += 1;
+                        if capture_installed {
+                            // Existing generate path: slot acquire, prefill,
+                            // suffix/auto-mtp decode and capture all reuse
+                            // the live wiring. Boost captures every step.
+                            state.model.set_auto_mtp_capture_boost(true);
+                            let mut params = SamplingParams::default();
+                            params.temperature = 0.0;
+                            params.max_tokens = crate::auto_mtp_daemon::SELFPLAY_CHUNK_TOKENS;
+                            params.repeat_penalty = 1.0;
+                            let res = generate_for_prompt(
+                                &state,
+                                &seed,
+                                false,
+                                &params,
+                                SlotRole::Aux,
+                                None,
+                                None,
+                            );
+                            state.model.set_auto_mtp_capture_boost(false);
+                            if let Err(e) = res {
+                                eprintln!("ferrum auto-mtp: self-play chunk failed: {}", e);
+                                std::thread::sleep(std::time::Duration::from_secs(2));
+                            }
+                        } else if !state.model.has_gpu_stream() {
+                            // CPU-only fallback: offline extract core into
+                            // the daemon-owned ring (no GPU tap hijack).
+                            let _ = crate::auto_mtp_train::extract_to_ring(
+                                &state.model,
+                                &mut ring,
+                                std::slice::from_ref(&seed),
+                                crate::auto_mtp_daemon::SELFPLAY_CHUNK_TOKENS,
+                                256,
+                            );
+                            let _ = ring.flush_header();
+                        } else {
+                            // GPU stream but capture install failed: do not
+                            // hijack tap registration under live decode.
+                            auto_mtp_set_status(&state, |st| {
+                                st.phase = "capture_unavailable".to_string()
+                            });
+                            std::thread::sleep(std::time::Duration::from_secs(5));
+                        }
+                        idle_since = None;
+                    }
+                    DaemonAction::Train => {
+                        cycle += 1;
+                        // Pending candidate re-gate takes priority over
+                        // further training.
+                        if let Some((cand, gen, retries, val_kl, tau_sim)) = pending.take() {
+                            let incumbent = persisted.incumbent_path.clone();
+                            let (outcome, report) =
+                                run_live_promotion_gate(&state, &cand, incumbent.as_deref());
+                            finish_gate(
+                                &state,
+                                &work_dir,
+                                &mut persisted,
+                                &mut trainer,
+                                &mut pending,
+                                cand,
+                                gen,
+                                retries,
+                                val_kl,
+                                tau_sim,
+                                outcome,
+                                report,
+                            );
+                            idle_since = None;
+                            continue;
+                        }
+                        let Some(seed_path) = persisted.train_seed_path.clone() else {
+                            auto_mtp_set_status(&state, |st| st.phase = "seed_unavailable".to_string());
+                            std::thread::sleep(std::time::Duration::from_secs(5));
+                            continue;
+                        };
+                        let samples = ring.load_recent(train_samples);
+                        if samples.len() < 64 {
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                            continue;
+                        }
+                        if trainer.is_none() {
+                            let n_thr = budget.threads_for(0);
+                            // GPU trainer when available (falls back to CPU
+                            // internally); persistent across cycles so
+                            // optimizer state and kernel compile amortize.
+                            match crate::auto_mtp_train::HybridCpuGpuTrainer::from_model(
+                                &state.model,
+                                &seed_path,
+                                false,
+                                n_thr,
+                            ) {
+                                Ok(t) => trainer = Some(t),
+                                Err(e) => {
+                                    eprintln!("ferrum auto-mtp: trainer init failed: {}", e);
+                                    std::thread::sleep(std::time::Duration::from_secs(5));
+                                    continue;
+                                }
+                            }
+                        }
+                        let tr = trainer.as_mut().unwrap();
+                        auto_mtp_set_status(&state, |st| {
+                            st.phase = "training".to_string();
+                            st.trainer_gpu = tr.use_gpu;
+                        });
+                        let dev = if tr.use_gpu {
+                            state
+                                .model
+                                .engine
+                                .gpu
+                                .as_ref()
+                                .and_then(|g| g.as_stream_device())
+                        } else {
+                            None
+                        };
+                        let should_yield = || auto_mtp_busy(&state);
+                        let metrics = tr.train_loop(dev, &samples, train_steps, 16, 2e-4, 4, &should_yield);
+                        eprintln!(
+                            "ferrum auto-mtp: train cycle steps={} gpu={} ms/step={:.1} eval_s={:.2} val_kl={:.4} tau={:.4} preempted={}",
+                            metrics.steps_done,
+                            metrics.used_gpu,
+                            metrics.ms_per_step(),
+                            metrics.eval_s,
+                            metrics.val_kl,
+                            metrics.tau_sim,
+                            metrics.preempted
+                        );
+                        auto_mtp_set_status(&state, |st| {
+                            st.train_steps += metrics.steps_done as u64;
+                            st.last_val_kl = metrics.val_kl;
+                            st.last_tau_sim = metrics.tau_sim;
+                            st.last_train_ms_per_step = metrics.ms_per_step();
+                            st.trainer_gpu = metrics.used_gpu;
+                            if metrics.preempted {
+                                st.preemptions += 1;
+                                st.phase = "preempted".to_string();
+                            }
+                        });
+                        let kl_ok = !persisted.best_val_kl.is_finite()
+                            || metrics.val_kl <= persisted.best_val_kl - 0.02;
+                        let tau_ok = metrics.tau_sim >= persisted.best_tau_sim;
+                        let disk_ok = crate::os::disk_free_bytes(&work_dir)
+                            .map(|b| b > crate::tiered_store::DISK_FREE_WATERMARK_BYTES)
+                            .unwrap_or(false);
+                        if metrics.steps_done < 8 || !kl_ok || !tau_ok || !tr.params_all_finite() || !disk_ok {
+                            // Keep training from the in-memory weights; the
+                            // next idle cycle continues where this left off.
+                            std::thread::sleep(std::time::Duration::from_secs(1));
+                            continue;
+                        }
+                        persisted.generation += 1;
+                        let gen = persisted.generation;
+                        let cand = candidate_path(&work_dir, gen);
+                        if let Err(e) = tr.save_sidecar(
+                            &cand,
                             &[
                                 ("ferrum.auto_mtp.val_kl", metrics.val_kl),
                                 ("ferrum.auto_mtp.tau_sim", metrics.tau_sim),
                             ],
-                        )
-                        .is_ok()
-                        && state.model.hot_swap_dense_auto_mtp(&cand_path).is_ok()
-                    {
-                        best_val_kl = metrics.val_kl;
-                        best_tau_sim = metrics.tau_sim;
-                        let mut st = state.auto_mtp_status.write().unwrap();
-                        st.generation = generation;
-                        st.promotions += 1;
-                        st.sidecar_path = cand_path.display().to_string();
-                        st.phase = "promoted".to_string();
-                        // Retain at most 3 `gen_*.gguf` sidecar checkpoints.
-                        if let Ok(rd) = std::fs::read_dir(&work_dir) {
-                            let mut gens: Vec<std::path::PathBuf> = rd
-                                .flatten()
-                                .map(|e| e.path())
-                                .filter(|p| {
-                                    let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                                    nm.starts_with("gen_") && nm.ends_with(".gguf")
-                                })
-                                .collect();
-                            gens.sort();
-                            while gens.len() > 3 {
-                                let old = gens.remove(0);
-                                let _ = std::fs::remove_file(old);
-                            }
+                        ) {
+                            eprintln!("ferrum auto-mtp: candidate save failed: {}", e);
+                            continue;
                         }
+                        // best_val_kl/tau advance only in finish_gate,
+                        // once the outcome is known (parity rejection must
+                        // not raise the bar for the retry from old seed).
+                        let _ = persisted.save(&work_dir);
+                        let incumbent = persisted.incumbent_path.clone();
+                        let (outcome, report) =
+                            run_live_promotion_gate(&state, &cand, incumbent.as_deref());
+                        finish_gate(
+                            &state,
+                            &work_dir,
+                            &mut persisted,
+                            &mut trainer,
+                            &mut pending,
+                            cand,
+                            gen,
+                            0,
+                            metrics.val_kl,
+                            metrics.tau_sim,
+                            outcome,
+                            report,
+                        );
+                        idle_since = None;
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_secs(2));
             }
         });
+}
+
+/// Apply a gate outcome: promote / advance seed / quarantine / requeue,
+/// persist state, prune old sidecars, and update status. Rollback of the
+/// live mount already happened inside `run_live_promotion_gate` for every
+/// non-Promote outcome.
+#[allow(clippy::too_many_arguments)]
+fn finish_gate(
+    state: &Arc<ServerState>,
+    work_dir: &std::path::Path,
+    persisted: &mut crate::auto_mtp_daemon::AutoMtpPersisted,
+    trainer: &mut Option<crate::auto_mtp_train::HybridCpuGpuTrainer>,
+    pending: &mut Option<(std::path::PathBuf, u64, u32, f32, f32)>,
+    cand: std::path::PathBuf,
+    gen: u64,
+    retries: u32,
+    val_kl: f32,
+    tau_sim: f32,
+    outcome: crate::auto_mtp_daemon::GateOutcome,
+    report: Option<crate::auto_mtp_daemon::GateReport>,
+) {
+    use crate::auto_mtp_daemon::{promoted_path, sidecar_generation, GateOutcome};
+    let (outcome_str, phase) = match &outcome {
+        GateOutcome::Promote => {
+            let gen_path = promoted_path(work_dir, gen);
+            // Copy + remount under the promoted name so the mounted path,
+            // persisted incumbent and restart auto-mount all agree.
+            let mounted_ok = std::fs::copy(&cand, &gen_path).is_ok()
+                && state.model.hot_swap_dense_auto_mtp(&gen_path).is_ok();
+            if mounted_ok {
+                let _ = std::fs::remove_file(&cand);
+                persisted.incumbent_path = Some(gen_path.clone());
+            } else {
+                // Candidate weights are already mounted from `cand`.
+                persisted.incumbent_path = Some(cand.clone());
+            }
+            persisted.train_seed_path = persisted.incumbent_path.clone();
+            persisted.promotions += 1;
+            ("promoted", "promoted")
+        }
+        GateOutcome::RejectSpeed(reason) => {
+            eprintln!("ferrum auto-mtp: gate rejected gen {} (speed): {}", gen, reason);
+            // KL improved but speed did not: seed advances so the next
+            // candidate starts from these weights; live incumbent stays.
+            persisted.train_seed_path = Some(cand.clone());
+            persisted.rejections += 1;
+            ("rejected_speed", "gate_rejected")
+        }
+        GateOutcome::RejectParity(reason) => {
+            eprintln!("ferrum auto-mtp: gate rejected gen {} (parity): {}", gen, reason);
+            // Seed must not advance; drop the in-memory trainer so the
+            // next cycle restarts from the last accepted seed file.
+            *trainer = None;
+            persisted.rejections += 1;
+            ("rejected_parity", "gate_rejected")
+        }
+        GateOutcome::Inconclusive(reason) => {
+            eprintln!("ferrum auto-mtp: gate inconclusive gen {}: {}", gen, reason);
+            if retries >= 1 {
+                persisted.train_seed_path = Some(cand.clone());
+                persisted.rejections += 1;
+                ("rejected_speed", "gate_rejected")
+            } else {
+                *pending = Some((cand.clone(), gen, retries + 1, val_kl, tau_sim));
+                ("inconclusive", "gate_inconclusive")
+            }
+        }
+        GateOutcome::Aborted => {
+            if retries >= 5 {
+                persisted.train_seed_path = Some(cand.clone());
+                persisted.rejections += 1;
+                ("rejected_speed", "gate_rejected")
+            } else {
+                *pending = Some((cand.clone(), gen, retries + 1, val_kl, tau_sim));
+                ("aborted", "gate_aborted")
+            }
+        }
+    };
+    if !matches!(outcome, GateOutcome::RejectParity(_)) && pending.is_none() {
+        persisted.best_val_kl = val_kl;
+        persisted.best_tau_sim = tau_sim;
+    }
+    let _ = persisted.save(work_dir);
+    // Prune: keep incumbent, train seed, init seed and the newest 3
+    // promoted generations; drop stale candidates except the pending one.
+    if let Ok(rd) = std::fs::read_dir(work_dir) {
+        let keep: Vec<std::path::PathBuf> = [
+            persisted.incumbent_path.clone(),
+            persisted.train_seed_path.clone(),
+            Some(work_dir.join("gen_000_init.gguf")),
+            pending.as_ref().map(|p| p.0.clone()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let mut gens: Vec<(u64, std::path::PathBuf)> = Vec::new();
+        for e in rd.flatten() {
+            let p = e.path();
+            let nm = e.file_name();
+            let Some(nm) = nm.to_str() else { continue };
+            if keep.iter().any(|k| k == &p) {
+                continue;
+            }
+            if nm.starts_with("cand_") && nm.ends_with(".gguf") {
+                let _ = std::fs::remove_file(&p);
+            } else if nm.starts_with("gen_") && nm.ends_with(".gguf") {
+                if let Some(g) = sidecar_generation(nm) {
+                    gens.push((g, p));
+                }
+            }
+        }
+        gens.sort_by_key(|(g, _)| *g);
+        while gens.len() > 3 {
+            let (_, old) = gens.remove(0);
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    auto_mtp_set_status(state, |st| {
+        st.phase = phase.to_string();
+        st.generation = persisted.generation;
+        st.promotions = persisted.promotions;
+        st.rejections = persisted.rejections;
+        st.gate_outcome = outcome_str.to_string();
+        if let Some(r) = &report {
+            st.gate_speedup = r.speedup();
+            st.gate_incumbent_tps = r.incumbent_tps;
+            st.gate_candidate_tps = r.candidate_tps;
+            st.gate_accept_rate = r.accept_rate;
+        }
+        st.incumbent_path = persisted
+            .incumbent_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        st.sidecar_path = st.incumbent_path.clone();
+        st.train_seed_path = persisted
+            .train_seed_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        st.candidate_path = pending
+            .as_ref()
+            .map(|p| p.0.display().to_string())
+            .unwrap_or_default();
+    });
 }
 
 #[allow(dead_code)]
@@ -2012,6 +2531,20 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                 m.insert("last_tau_sim".to_string(), json::Val::Num(st.last_tau_sim as f64));
                 m.insert("promotions".to_string(), json::Val::Num(st.promotions as f64));
                 m.insert("preemptions".to_string(), json::Val::Num(st.preemptions as f64));
+                m.insert("captured_samples".to_string(), json::Val::Num(st.captured_samples as f64));
+                m.insert("dropped_samples".to_string(), json::Val::Num(st.dropped_samples as f64));
+                m.insert("selfplay_seed_idx".to_string(), json::Val::Num(st.selfplay_seed_idx as f64));
+                m.insert("incumbent_path".to_string(), json::Val::Str(st.incumbent_path.clone()));
+                m.insert("train_seed_path".to_string(), json::Val::Str(st.train_seed_path.clone()));
+                m.insert("candidate_path".to_string(), json::Val::Str(st.candidate_path.clone()));
+                m.insert("gate_outcome".to_string(), json::Val::Str(st.gate_outcome.clone()));
+                m.insert("gate_speedup".to_string(), json::Val::Num(st.gate_speedup));
+                m.insert("gate_incumbent_tps".to_string(), json::Val::Num(st.gate_incumbent_tps));
+                m.insert("gate_candidate_tps".to_string(), json::Val::Num(st.gate_candidate_tps));
+                m.insert("gate_accept_rate".to_string(), json::Val::Num(st.gate_accept_rate));
+                m.insert("rejections".to_string(), json::Val::Num(st.rejections as f64));
+                m.insert("last_train_ms_per_step".to_string(), json::Val::Num(st.last_train_ms_per_step));
+                m.insert("trainer_gpu".to_string(), json::Val::Bool(st.trainer_gpu));
                 if let Some(ref b) = st.budget {
                     m.insert("budget".to_string(), b.clone());
                 }

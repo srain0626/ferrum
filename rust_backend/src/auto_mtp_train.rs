@@ -505,54 +505,41 @@ pub fn compute_top32_and_tail_lse(logits: &[f32]) -> ([u32; FRMT_TOP_K], [f32; F
     if logits.is_empty() {
         return (ids, [0.0; FRMT_TOP_K], f32::NEG_INFINITY);
     }
-    let mut top: Vec<(u32, f32)> = Vec::with_capacity(FRMT_TOP_K + 1);
-    let mut min_val = f32::NEG_INFINITY;
+    // Insertion-maintained descending top-32: O(vocab * 32) worst case but
+    // with a single compare for the common below-threshold element, and no
+    // repeated sort. Tail membership is a binary search over sorted ids
+    // instead of the previous O(32 * vocab) linear scan.
+    let mut top: Vec<(u32, f32)> = Vec::with_capacity(FRMT_TOP_K);
     for (i, &z) in logits.iter().enumerate() {
         if !z.is_finite() {
             continue;
         }
-        if top.len() < FRMT_TOP_K {
-            top.push((i as u32, z));
-            if top.len() == FRMT_TOP_K {
-                top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                min_val = top[FRMT_TOP_K - 1].1;
-            }
-        } else if z > min_val {
-            top[FRMT_TOP_K - 1] = (i as u32, z);
-            top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            min_val = top[FRMT_TOP_K - 1].1;
+        if top.len() == FRMT_TOP_K && z <= top[FRMT_TOP_K - 1].1 {
+            continue;
         }
+        let pos = top.iter().position(|&(_, v)| z > v).unwrap_or(top.len());
+        top.insert(pos, (i as u32, z));
+        top.truncate(FRMT_TOP_K);
     }
-    top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    for (k, &(id, v)) in top.iter().take(FRMT_TOP_K).enumerate() {
+    for (k, &(id, v)) in top.iter().enumerate() {
         ids[k] = id;
         vals[k] = v;
     }
+    let mut top_ids: Vec<u32> = top.iter().map(|t| t.0).collect();
+    top_ids.sort_unstable();
+    let in_top = |i: usize| top_ids.binary_search(&(i as u32)).is_ok();
     let mut tail_max = f64::NEG_INFINITY;
     for (i, &z) in logits.iter().enumerate() {
-        if !z.is_finite() {
-            continue;
-        }
-        let ui = i as u32;
-        if top.iter().any(|&(tid, _)| tid == ui) {
-            continue;
-        }
-        let zf = z as f64;
-        if zf > tail_max {
-            tail_max = zf;
+        if z.is_finite() && !in_top(i) && (z as f64) > tail_max {
+            tail_max = z as f64;
         }
     }
     let tail_lse = if tail_max.is_finite() {
         let mut s = 0.0f64;
         for (i, &z) in logits.iter().enumerate() {
-            if !z.is_finite() {
-                continue;
+            if z.is_finite() && !in_top(i) {
+                s += ((z as f64) - tail_max).exp();
             }
-            let ui = i as u32;
-            if top.iter().any(|&(tid, _)| tid == ui) {
-                continue;
-            }
-            s += ((z as f64) - tail_max).exp();
         }
         (tail_max + s.max(1e-30).ln()) as f32
     } else {
@@ -787,36 +774,64 @@ impl ParamOptBuf {
         }
     }
 
-    fn apply_adamw(&mut self, lr: f32, beta1: f32, beta2: f32, eps: f32, l2_anchor: f32, step: usize, freeze: bool) {
+    fn apply_adamw(&mut self, lr: f32, beta1: f32, beta2: f32, eps: f32, l2_anchor: f32, step: usize, freeze: bool, maintain_f16: bool) {
         if freeze {
             self.g.fill(0.0);
             return;
         }
-        let bc1 = 1.0 - beta1.powi(step as i32);
-        let bc2 = 1.0 - beta2.powi(step as i32);
+        let bc1 = (1.0 - beta1.powi(step as i32)).max(1e-8);
+        let bc2 = (1.0 - beta2.powi(step as i32)).max(1e-8);
+        // upd = lr*(mi/bc1)/(sqrt(vi/bc2)+eps)
+        //     = coeff*mi/(sqrt(vi)+eps_sqrt_bc2): one sqrt + one div
+        // per element instead of two divs + sqrt.
+        let coeff = lr * bc2.sqrt() / bc1;
+        let eps_sqrt_bc2 = eps * bc2.sqrt();
+        // Element-chunk parallel: the old per-parameter parallelism left
+        // eh_proj (~41% of all elements) on one thread as critical path.
+        // Elementwise update => chunking is bit-identical.
         let n = self.w.len();
-        for i in 0..n {
-            let mut gi = self.g[i];
-            if !gi.is_finite() {
-                gi = 0.0;
+        let n_thr = trainer_threads(n * 16);
+        let chunk = if n_thr > 1 { n.div_ceil(n_thr) } else { n.max(1) };
+        let w_init = &self.w_init;
+        std::thread::scope(|sc| {
+            let mut w_it = self.w.chunks_mut(chunk);
+            let mut m_it = self.m.chunks_mut(chunk);
+            let mut v_it = self.v.chunks_mut(chunk);
+            let mut g_it = self.g.chunks_mut(chunk);
+            let mut f_it = self.w_f16.chunks_mut(chunk);
+            let mut i_it = w_init.chunks(chunk);
+            loop {
+                let (Some(wc), Some(mc), Some(vc), Some(gc), Some(fc), Some(ic)) =
+                    (w_it.next(), m_it.next(), v_it.next(), g_it.next(), f_it.next(), i_it.next())
+                else {
+                    break;
+                };
+                sc.spawn(move || {
+                    for i in 0..wc.len() {
+                        let mut gi = gc[i];
+                        if !gi.is_finite() {
+                            gi = 0.0;
+                        }
+                        if l2_anchor > 0.0 {
+                            gi += l2_anchor * (wc[i] - ic[i]);
+                        }
+                        gi = gi.clamp(-5.0, 5.0);
+                        let mi = beta1 * mc[i] + (1.0 - beta1) * gi;
+                        let vi = beta2 * vc[i] + (1.0 - beta2) * gi * gi;
+                        mc[i] = mi;
+                        vc[i] = vi;
+                        let upd = coeff * mi / (vi.sqrt() + eps_sqrt_bc2);
+                        if upd.is_finite() {
+                            wc[i] -= upd;
+                        }
+                        if maintain_f16 {
+                            fc[i] = f32_to_f16(wc[i]);
+                        }
+                        gc[i] = 0.0;
+                    }
+                });
             }
-            if l2_anchor > 0.0 {
-                gi += l2_anchor * (self.w[i] - self.w_init[i]);
-            }
-            gi = gi.clamp(-5.0, 5.0);
-            let mi = beta1 * self.m[i] + (1.0 - beta1) * gi;
-            let vi = beta2 * self.v[i] + (1.0 - beta2) * gi * gi;
-            self.m[i] = mi;
-            self.v[i] = vi;
-            let mhat = mi / bc1.max(1e-8);
-            let vhat = vi / bc2.max(1e-8);
-            let upd = lr * mhat / (vhat.sqrt() + eps);
-            if upd.is_finite() {
-                self.w[i] -= upd;
-            }
-            self.w_f16[i] = f32_to_f16(self.w[i]);
-            self.g[i] = 0.0;
-        }
+        });
     }
 }
 
@@ -1038,36 +1053,131 @@ fn rms_bwd_row(dy: &[f32], x: &[f32], w: &[f32], inv: f32, dw: &mut [f32]) -> Ve
     dx
 }
 
+fn trainer_threads(work: usize) -> usize {
+    if work < 1 << 21 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8)
+}
+
+/// CPU linear forward `y[m,n] = x[m,k] * w[n,k]^T`, row-chunk parallel.
+/// The trainer previously ran this single-threaded scalar even though the
+/// daemon path is CPU-forced, which dominated step time at d>=2048.
 fn mat_fwd_cpu(x: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
     let mut y = vec![0.0f32; m * n];
-    for r in 0..m {
-        let xr = &x[r * k..(r + 1) * k];
-        for c in 0..n {
-            let wr = &w[c * k..(c + 1) * k];
-            let mut acc = 0.0f32;
-            for j in 0..k {
-                acc += xr[j] * wr[j];
+    let n_thr = trainer_threads(m * n * k);
+    if n_thr <= 1 || m == 0 || n == 0 {
+        for r in 0..m {
+            let xr = &x[r * k..(r + 1) * k];
+            for c in 0..n {
+                let wr = &w[c * k..(c + 1) * k];
+                let mut acc = 0.0f32;
+                for j in 0..k {
+                    acc += xr[j] * wr[j];
+                }
+                y[r * n + c] = acc;
             }
-            y[r * n + c] = acc;
         }
+        return y;
+    }
+    if m == 1 {
+        // Split output columns; y is one contiguous row.
+        let chunk = n.div_ceil(n_thr);
+        std::thread::scope(|sc| {
+            for (ci, ychunk) in y.chunks_mut(chunk).enumerate() {
+                let c0 = ci * chunk;
+                sc.spawn(move || {
+                    for (off, yc) in ychunk.iter_mut().enumerate() {
+                        let wr = &w[(c0 + off) * k..(c0 + off + 1) * k];
+                        let mut acc = 0.0f32;
+                        for j in 0..k {
+                            acc += x[j] * wr[j];
+                        }
+                        *yc = acc;
+                    }
+                });
+            }
+        });
+    } else {
+        // Split batch rows; each y chunk is whole rows.
+        let rows_per = m.div_ceil(n_thr);
+        std::thread::scope(|sc| {
+            for (ci, ychunk) in y.chunks_mut(rows_per * n).enumerate() {
+                let r0 = ci * rows_per;
+                sc.spawn(move || {
+                    for (off, yrow) in ychunk.chunks_mut(n).enumerate() {
+                        let xr = &x[(r0 + off) * k..(r0 + off + 1) * k];
+                        for c in 0..n {
+                            let wr = &w[c * k..(c + 1) * k];
+                            let mut acc = 0.0f32;
+                            for j in 0..k {
+                                acc += xr[j] * wr[j];
+                            }
+                            yrow[c] = acc;
+                        }
+                    }
+                });
+            }
+        });
     }
     y
 }
 
+/// CPU linear backward: `dx[m,k] = dy[m,n] * w[n,k]`, `dw[n,k] += dy^T x`.
+/// Parallel over output rows `n`: each thread owns a contiguous `dw`
+/// chunk and accumulates a private `dx` partial, summed in thread order
+/// afterwards (deterministic for a fixed thread count).
 fn mat_bwd_cpu(x: &[f32], dy: &[f32], w: &[f32], dw: &mut [f32], m: usize, n: usize, k: usize) -> Vec<f32> {
     let mut dx = vec![0.0f32; m * k];
-    for r in 0..m {
-        let dyr = &dy[r * n..(r + 1) * n];
-        let xr = &x[r * k..(r + 1) * k];
-        let dxr = &mut dx[r * k..(r + 1) * k];
-        for c in 0..n {
-            let g = dyr[c];
-            let wr = &w[c * k..(c + 1) * k];
-            let dwr = &mut dw[c * k..(c + 1) * k];
-            for j in 0..k {
-                dxr[j] += g * wr[j];
-                dwr[j] += g * xr[j];
+    let n_thr = trainer_threads(m * n * k);
+    if n_thr <= 1 || m == 0 || n == 0 {
+        for r in 0..m {
+            let dyr = &dy[r * n..(r + 1) * n];
+            let xr = &x[r * k..(r + 1) * k];
+            let dxr = &mut dx[r * k..(r + 1) * k];
+            for c in 0..n {
+                let g = dyr[c];
+                let wr = &w[c * k..(c + 1) * k];
+                let dwr = &mut dw[c * k..(c + 1) * k];
+                for j in 0..k {
+                    dxr[j] += g * wr[j];
+                    dwr[j] += g * xr[j];
+                }
             }
+        }
+        return dx;
+    }
+    let rows_per = n.div_ceil(n_thr);
+    let partials: Vec<Vec<f32>> = std::thread::scope(|sc| {
+        let mut handles = Vec::new();
+        for (ci, dwchunk) in dw.chunks_mut(rows_per * k).enumerate() {
+            let c0 = ci * rows_per;
+            handles.push(sc.spawn(move || {
+                let mut dx_part = vec![0.0f32; m * k];
+                for (off, dwr) in dwchunk.chunks_mut(k).enumerate() {
+                    let c = c0 + off;
+                    let wr = &w[c * k..(c + 1) * k];
+                    for r in 0..m {
+                        let g = dy[r * n + c];
+                        let xr = &x[r * k..(r + 1) * k];
+                        let dxr = &mut dx_part[r * k..(r + 1) * k];
+                        for j in 0..k {
+                            dxr[j] += g * wr[j];
+                            dwr[j] += g * xr[j];
+                        }
+                    }
+                }
+                dx_part
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    });
+    for part in &partials {
+        for (a, &b) in dx.iter_mut().zip(part.iter()) {
+            *a += b;
         }
     }
     dx
@@ -1081,8 +1191,22 @@ pub struct TrainMetrics {
     pub val_kl: f32,
     pub tau_sim: f32,
     pub elapsed_s: f64,
+    /// Wall time in optimizer steps only (excludes the two val evals,
+    /// which otherwise inflate per-step time on short cycles).
+    pub train_s: f64,
+    pub eval_s: f64,
     pub preempted: bool,
     pub used_gpu: bool,
+}
+
+impl TrainMetrics {
+    pub fn ms_per_step(&self) -> f64 {
+        if self.steps_done > 0 {
+            self.train_s * 1000.0 / self.steps_done as f64
+        } else {
+            0.0
+        }
+    }
 }
 
 struct BlockCache {
@@ -2286,25 +2410,14 @@ impl HybridCpuGpuTrainer {
         }
         self.step_count += 1;
         let step_n = self.step_count;
-        let n_thr = self.cpu_pool.num_threads();
-        if n_thr > 1 && self.params.len() >= 4 {
-            std::thread::scope(|sc| {
-                for p in &mut self.params {
-                    let freeze = in_warmup && !p.is_eh_or_norm;
-                    let la = if freeze { 0.0 } else { l2_anchor };
-                    let p_lr = if p.is_eh_or_norm { lr } else { lr * 0.1 };
-                    sc.spawn(move || {
-                        p.apply_adamw(p_lr, 0.9, 0.95, 1e-8, la, step_n, freeze);
-                    });
-                }
-            });
-        } else {
-            for p in &mut self.params {
-                let freeze = in_warmup && !p.is_eh_or_norm;
-                let la = if freeze { 0.0 } else { l2_anchor };
-                let p_lr = if p.is_eh_or_norm { lr } else { lr * 0.1 };
-                p.apply_adamw(p_lr, 0.9, 0.95, 1e-8, la, step_n, freeze);
-            }
+        // Serial over parameters; apply_adamw parallelizes over elements
+        // internally (per-parameter parallelism left eh_proj as the
+        // single-thread critical path).
+        for p in &mut self.params {
+            let freeze = in_warmup && !p.is_eh_or_norm;
+            let la = if freeze { 0.0 } else { l2_anchor };
+            let p_lr = if p.is_eh_or_norm { lr } else { lr * 0.1 };
+            p.apply_adamw(p_lr, 0.9, 0.95, 1e-8, la, step_n, freeze, self.use_gpu);
         }
         if self.use_gpu {
             if let Some(d_gpu) = dev {
@@ -2346,6 +2459,8 @@ impl HybridCpuGpuTrainer {
                 val_kl: 0.0,
                 tau_sim: 0.0,
                 elapsed_s: 0.0,
+                train_s: 0.0,
+                eval_s: 0.0,
                 preempted: false,
                 used_gpu: self.use_gpu,
             };
@@ -2354,12 +2469,23 @@ impl HybridCpuGpuTrainer {
         let val_n = (samples.len() / 5).max(1).min(64);
         let tr_n = samples.len().saturating_sub(val_n).max(1);
         let val_start = samples.len() - val_n;
+        let t_eval0 = Instant::now();
         let (init_kl, _) = self.eval_samples_in_context(dev, samples, val_start, samples.len());
+        let mut eval_s = t_eval0.elapsed().as_secs_f64();
+        let t_train = Instant::now();
         let mut last_kl = init_kl;
         let mut steps_done = 0usize;
         let mut preempted = false;
         let bs = batch_size.clamp(1, tr_n);
-        let mut rng = 0x51a7_c0de_f00d_babeu64;
+        // Seed from cumulative step count: a fixed seed replayed the
+        // identical batch sequence every daemon cycle, so cumulative
+        // training volume never actually covered new sample mixes.
+        let mut rng = 0x51a7_c0de_f00d_babeu64
+            ^ (self.step_count as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ ((samples.len() as u64) << 17);
+        if rng == 0 {
+            rng = 0x2545_f491_4f6c_dd1d;
+        }
         for step in 0..steps {
             if should_yield() {
                 preempted = true;
@@ -2391,7 +2517,10 @@ impl HybridCpuGpuTrainer {
                 );
             }
         }
+        let train_s = t_train.elapsed().as_secs_f64();
+        let t_eval1 = Instant::now();
         let (val_kl, tau_sim) = self.eval_samples_in_context(dev, samples, val_start, samples.len());
+        eval_s += t_eval1.elapsed().as_secs_f64();
         TrainMetrics {
             steps_done,
             initial_kl: init_kl,
@@ -2399,6 +2528,8 @@ impl HybridCpuGpuTrainer {
             val_kl,
             tau_sim,
             elapsed_s: t0.elapsed().as_secs_f64(),
+            train_s,
+            eval_s,
             preempted,
             used_gpu: self.use_gpu,
         }
@@ -2597,7 +2728,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 Ok(r) => r,
                 Err(e) => { eprintln!("auto-mtp train ring error: {}", e); return 1; }
             };
-            let samples = ring.load_all(max_load);
+            let samples = ring.load_recent(max_load);
             if samples.len() < 4 {
                 eprintln!("auto-mtp train error: ring has only {} sample(s)", samples.len());
                 return 1;
@@ -2621,8 +2752,8 @@ pub fn run_cli(args: &[String]) -> i32 {
                 Err(e) => { eprintln!("auto-mtp save error: {}", e); return 1; }
             };
             println!(
-                "auto-mtp train: ok steps={} gpu={} init_kl={:.4} final_kl={:.4} val_kl={:.4} tau_sim={:.4} wall={:.2}s bytes={} out={}",
-                m.steps_done, m.used_gpu, m.initial_kl, m.final_kl, m.val_kl, m.tau_sim, m.elapsed_s, saved, out_p
+                "auto-mtp train: ok steps={} gpu={} init_kl={:.4} final_kl={:.4} val_kl={:.4} tau_sim={:.4} wall={:.2}s ms/step={:.1} eval_s={:.2} bytes={} out={}",
+                m.steps_done, m.used_gpu, m.initial_kl, m.final_kl, m.val_kl, m.tau_sim, m.elapsed_s, m.ms_per_step(), m.eval_s, saved, out_p
             );
             0
         }
@@ -2638,6 +2769,10 @@ pub fn run_cli(args: &[String]) -> i32 {
             let n_tokens: usize = flag_val(rest, &["--n-tokens", "-n"]).and_then(|s| s.parse().ok()).unwrap_or(128);
             let ctx: usize = flag_val(rest, &["-c", "--ctx-size"]).and_then(|s| s.parse().ok()).unwrap_or(4096);
             let out_lang = flag_val(rest, &["--output-lang"]).unwrap_or_else(|| "off".to_string());
+            // Opt-in speedup gate: bench historically exited 0 on parity
+            // alone even when the sidecar was slower than raw (0.919x).
+            // `--min-speedup 1.0` makes that a failing gate.
+            let min_speedup: f64 = flag_val(rest, &["--min-speedup"]).and_then(|s| s.parse().ok()).unwrap_or(0.0);
             let as_json = has_flag(rest, &["--json"]);
             let eng = build_engine_from_flags(rest);
             let mut opts = LoadOptions::default();
@@ -2974,6 +3109,8 @@ pub fn run_cli(args: &[String]) -> i32 {
                 m.insert("draft_accepted".into(), json::Val::Num(da_tot as f64));
                 m.insert("sidecar_vram_mb".into(), json::Val::Num((sidecar_vram_mb * 10.0).round() / 10.0));
                 m.insert("greedy_parity_ok".into(), json::Val::Bool(parity_ok));
+                m.insert("min_speedup".into(), json::Val::Num(min_speedup));
+                m.insert("speedup_gate_ok".into(), json::Val::Bool(speedup >= min_speedup));
                 m.insert("utf8_clean_ok".into(), json::Val::Bool(utf8_ok));
                 println!("{}", json::Val::Obj(m).to_json());
             } else {
@@ -2983,11 +3120,135 @@ pub fn run_cli(args: &[String]) -> i32 {
                     tok_per_step, sidecar_vram_mb, parity_ok, utf8_ok
                 );
             }
-            if parity_ok && utf8_ok { 0 } else { 1 }
+            if parity_ok && utf8_ok && speedup >= min_speedup { 0 } else { 1 }
         }
         _ => {
             eprintln!("usage: ferrum auto-mtp <init|extract|train|bench> ...");
             2
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pseudo(n: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                ((s % 2000) as f32 / 1000.0) - 1.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parallel_mat_fwd_bwd_match_serial_reference() {
+        // Sizes above the parallel threshold (work >= 2^21).
+        let (m, n, k) = (8usize, 512usize, 1024usize);
+        let x = pseudo(m * k, 0x1234_5678);
+        let w = pseudo(n * k, 0x9abc_def0);
+        let dy = pseudo(m * n, 0x0fed_cba9);
+        let y = mat_fwd_cpu(&x, &w, m, n, k);
+        for r in 0..m {
+            for c in 0..n {
+                let expect: f32 = (0..k).map(|j| x[r * k + j] * w[c * k + j]).sum();
+                assert!((y[r * n + c] - expect).abs() < 1e-3, "fwd r={} c={}", r, c);
+            }
+        }
+        // m=1 column-split path.
+        let y1 = mat_fwd_cpu(&x[..k], &w, 1, n, k);
+        assert_eq!(&y1[..], &y[..n]);
+        let mut dw = vec![0.0f32; n * k];
+        let dx = mat_bwd_cpu(&x, &dy, &w, &mut dw, m, n, k);
+        for c in [0usize, 7, 255, 511] {
+            for j in [0usize, 3, 511, 1023] {
+                let expect: f32 = (0..m).map(|r| dy[r * n + c] * x[r * k + j]).sum();
+                assert!((dw[c * k + j] - expect).abs() < 1e-3, "dw c={} j={}", c, j);
+            }
+        }
+        for r in [0usize, 5] {
+            for j in [0usize, 100, 1023] {
+                let expect: f32 = (0..n).map(|c| dy[r * n + c] * w[c * k + j]).sum();
+                assert!((dx[r * k + j] - expect).abs() < 1e-2, "dx r={} j={}", r, j);
+            }
+        }
+    }
+
+    #[test]
+    fn top32_and_tail_match_brute_force() {
+        let mut logits = pseudo(5000, 0x7777_1111);
+        logits[10] = f32::NAN;
+        logits[20] = f32::INFINITY;
+        let (ids, vals, tail) = compute_top32_and_tail_lse(&logits);
+        let mut finite: Vec<(u32, f32)> = logits
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_finite())
+            .map(|(i, &v)| (i as u32, v))
+            .collect();
+        finite.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        for i in 0..FRMT_TOP_K {
+            assert_eq!(ids[i], finite[i].0, "rank {}", i);
+            assert_eq!(vals[i], finite[i].1);
+        }
+        let tail_expect = finite[FRMT_TOP_K..]
+            .iter()
+            .map(|&(_, v)| (v as f64).exp())
+            .sum::<f64>()
+            .ln() as f32;
+        assert!((tail - tail_expect).abs() < 1e-3, "tail {} vs {}", tail, tail_expect);
+    }
+}
+
+#[cfg(test)]
+mod bench_tests {
+    use super::*;
+
+    /// Manual profiling: `cargo test -- --ignored trainer_kernel_timing --nocapture`
+    /// Shapes approximate a d=2560 dense sidecar (eh_proj 4d->d dominant).
+    #[test]
+    #[ignore]
+    fn trainer_kernel_timing() {
+        let d = 2560usize;
+        let x = vec![0.01f32; 4 * d];
+        let w = vec![0.001f32; d * 4 * d];
+        let dy = vec![0.01f32; d];
+        let mut dw = vec![0.0f32; d * 4 * d];
+        for (name, f) in [
+            ("mat_fwd eh m=1", 0u8),
+            ("mat_bwd eh m=1", 1u8),
+        ] {
+            let t0 = Instant::now();
+            let iters = 20;
+            for _ in 0..iters {
+                if f == 0 {
+                    std::hint::black_box(mat_fwd_cpu(&x, &w, 1, d, 4 * d));
+                } else {
+                    std::hint::black_box(mat_bwd_cpu(&x, &dy, &w, &mut dw, 1, d, 4 * d));
+                }
+            }
+            eprintln!("{}: {:.2} ms/iter", name, t0.elapsed().as_secs_f64() * 1000.0 / iters as f64);
+        }
+        let mut p = ParamOptBuf::new("eh_proj", true, 4 * d, d, vec![0.001f32; d * 4 * d]);
+        for v in p.g.iter_mut() {
+            *v = 0.01;
+        }
+        let t0 = Instant::now();
+        let iters = 20;
+        for i in 0..iters {
+            for v in p.g.iter_mut() {
+                *v = 0.01;
+            }
+            p.apply_adamw(2e-4, 0.9, 0.95, 1e-8, 1e-4, i + 1, false, true);
+        }
+        eprintln!(
+            "adamw eh_proj ({} elems): {:.2} ms/iter",
+            d * 4 * d,
+            t0.elapsed().as_secs_f64() * 1000.0 / iters as f64
+        );
     }
 }

@@ -942,6 +942,38 @@ thread_local! {
     static CPU_TAP_CAPTURE: std::cell::RefCell<Option<([usize; 3], Vec<f32>)>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Live auto-MTP sample capture sink installed by the serve daemon.
+///
+/// Decode steps that fall inside a capture burst read the committed 3-tap
+/// hidden rows back and `try_send` paired `FrmtSample`s here; the daemon
+/// thread is the single ring writer. The channel is bounded and sends
+/// never block decode: a full channel drops the sample and counts it.
+pub struct AutoMtpCaptureSink {
+    tx: std::sync::mpsc::SyncSender<crate::tiered_store::FrmtSample>,
+    /// Self-play in progress: capture every step, ignoring duty cycle.
+    pub boost: std::sync::atomic::AtomicBool,
+    pub captured: std::sync::atomic::AtomicU64,
+    pub dropped: std::sync::atomic::AtomicU64,
+    per_slot: std::sync::Mutex<HashMap<usize, CaptureSlotState>>,
+}
+
+#[derive(Default)]
+struct CaptureSlotState {
+    prev: Option<crate::auto_mtp_daemon::CapturePrev>,
+    burst_left: usize,
+    cooldown_left: usize,
+}
+
+/// Capture duty denominator: capture bursts of 16 steps separated by
+/// `16 * (duty - 1)` cooldown steps. `FERRUM_AUTO_MTP_CAPTURE_DUTY=0`
+/// disables live capture (self-play boost still captures); default 16.
+fn auto_mtp_capture_duty() -> usize {
+    std::env::var("FERRUM_AUTO_MTP_CAPTURE_DUTY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(16)
+}
+
 pub struct Model {
     pub model_path: std::path::PathBuf,
     #[allow(dead_code)]
@@ -962,8 +994,12 @@ pub struct Model {
     dflash: Option<DFlash2Engine>,
     dense_auto_mtp: std::sync::RwLock<Option<Arc<DenseAutoMtpState>>>,
     pub suffix_drafter: crate::auto_mtp::SuffixCoopDrafter,
-    #[allow(dead_code)]
-    pub auto_mtp_ring: std::sync::Mutex<Option<crate::tiered_store::FrmtMmapRing>>,
+    /// Live capture sink (serve daemon). `None` until installed.
+    pub auto_mtp_capture: std::sync::OnceLock<AutoMtpCaptureSink>,
+    /// Standalone tap-capture device buffers (as `usize` addresses:
+    /// rank0/single, rank1) registered when no GPU sidecar owns the tap
+    /// registration, so capture works before any sidecar is promoted.
+    auto_mtp_capture_bufs: std::sync::Mutex<Option<(usize, usize)>>,
     dual_step_mu: std::sync::Mutex<()>,
     ram_cache: std::sync::Mutex<Option<crate::ram_cache::RamKvCache>>,
     pub flywheel: std::sync::OnceLock<Arc<crate::flywheel::FlywheelCollector>>,
@@ -998,6 +1034,22 @@ impl Drop for Model {
                 _ => None,
             };
             df.free_all(t_single, t_dual);
+        }
+        if let Ok(mut bufs) = self.auto_mtp_capture_bufs.lock() {
+            if let Some((b0, b1)) = bufs.take() {
+                if b0 != 0 {
+                    if let Some(dev) = dev0_opt {
+                        dev.set_device_active();
+                        dev.raw_free_dev(b0 as *mut core::ffi::c_void);
+                    }
+                }
+                if b1 != 0 {
+                    if let Some(dev) = dev1_opt {
+                        dev.set_device_active();
+                        dev.raw_free_dev(b1 as *mut core::ffi::c_void);
+                    }
+                }
+            }
         }
         if let (Some(mut ppn), Some(devs)) = (self.ppn_stream.take(), self.stream_gpu_list()) {
             ppn.free_all(&devs);
@@ -1523,7 +1575,8 @@ impl Model {
             dflash,
             dense_auto_mtp: std::sync::RwLock::new(None),
             suffix_drafter: crate::auto_mtp::SuffixCoopDrafter::new(),
-            auto_mtp_ring: std::sync::Mutex::new(None),
+            auto_mtp_capture: std::sync::OnceLock::new(),
+            auto_mtp_capture_bufs: std::sync::Mutex::new(None),
             dual_step_mu: std::sync::Mutex::new(()),
             ram_cache: std::sync::Mutex::new(None),
             flywheel: std::sync::OnceLock::new(),
@@ -1754,6 +1807,187 @@ impl Model {
             .unwrap_or(0)
     }
 
+    /// Install the live capture sink and allocate standalone tap buffers.
+    /// Returns false when capture cannot run (MoE model, no GPU stream, or
+    /// already installed). Tap registration itself is (re)done by
+    /// `register_auto_mtp_capture_taps` whenever sidecar ownership changes.
+    pub fn install_auto_mtp_capture(
+        &self,
+        tx: std::sync::mpsc::SyncSender<crate::tiered_store::FrmtSample>,
+    ) -> bool {
+        if self.cfg.n_experts > 0 || self.auto_mtp_capture.get().is_some() || self.dflash.is_some() {
+            // DFlash owns the tap registration when present; overwriting
+            // it would break dflash drafting.
+            return false;
+        }
+        let d = self.cfg.n_embd;
+        let dual = self.dual_stream.is_some() && self.stream_gpu_pair().is_some();
+        let single = self.gpu_stream.is_some() && self.stream_gpu().is_some();
+        if !dual && !single {
+            return false;
+        }
+        // Tap rows are indexed by trunk batch row; prefill chunks write up
+        // to MAX_BATCH rows, so the buffer must span the full batch.
+        let (b0, b1) = if dual {
+            let (dev0, dev1) = self.stream_gpu_pair().unwrap();
+            dev0.set_device_active();
+            let p0 = dev0.raw_alloc_dev(MAX_BATCH * 2 * d * 4).unwrap_or(std::ptr::null_mut());
+            dev1.set_device_active();
+            let p1 = dev1.raw_alloc_dev(MAX_BATCH * d * 4).unwrap_or(std::ptr::null_mut());
+            if p0.is_null() || p1.is_null() {
+                if !p0.is_null() {
+                    dev0.set_device_active();
+                    dev0.raw_free_dev(p0);
+                }
+                if !p1.is_null() {
+                    dev1.set_device_active();
+                    dev1.raw_free_dev(p1);
+                }
+                return false;
+            }
+            (p0 as usize, p1 as usize)
+        } else {
+            let dev = self.stream_gpu().unwrap();
+            dev.set_device_active();
+            let p0 = dev.raw_alloc_dev(MAX_BATCH * 3 * d * 4).unwrap_or(std::ptr::null_mut());
+            if p0.is_null() {
+                return false;
+            }
+            (p0 as usize, 0usize)
+        };
+        *self.auto_mtp_capture_bufs.lock().unwrap() = Some((b0, b1));
+        let sink = AutoMtpCaptureSink {
+            tx,
+            boost: std::sync::atomic::AtomicBool::new(false),
+            captured: std::sync::atomic::AtomicU64::new(0),
+            dropped: std::sync::atomic::AtomicU64::new(0),
+            per_slot: std::sync::Mutex::new(HashMap::new()),
+        };
+        if self.auto_mtp_capture.set(sink).is_err() {
+            return false;
+        }
+        self.register_auto_mtp_capture_taps();
+        true
+    }
+
+    /// Point the trunk tap registration at the capture buffers, unless a
+    /// GPU sidecar currently owns it (capture then reads the sidecar's
+    /// tap buffer, which holds the same committed rows).
+    pub fn register_auto_mtp_capture_taps(&self) {
+        if self.auto_mtp_capture.get().is_none() || self.dense_auto_mtp_vram_bytes() > 0 {
+            return;
+        }
+        let Some((b0, b1)) = *self.auto_mtp_capture_bufs.lock().unwrap() else {
+            return;
+        };
+        let d = self.cfg.n_embd;
+        let taps = crate::auto_mtp::AutoMtpConfig::default_taps(self.cfg.n_layers);
+        if self.dual_stream.is_some() {
+            self.set_auto_mtp_tap_capture(
+                taps,
+                b0 as *mut core::ffi::c_void,
+                2 * d,
+                b1 as *mut core::ffi::c_void,
+                d,
+            );
+        } else if self.gpu_stream.is_some() {
+            self.set_auto_mtp_tap_capture(
+                taps,
+                b0 as *mut core::ffi::c_void,
+                3 * d,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+    }
+
+    pub fn set_auto_mtp_capture_boost(&self, on: bool) {
+        if let Some(sink) = self.auto_mtp_capture.get() {
+            sink.boost.store(on, std::sync::atomic::Ordering::Relaxed);
+            if !on {
+                // Chain must not bridge self-play into live traffic.
+                sink.per_slot.lock().unwrap().clear();
+            }
+        }
+    }
+
+    pub fn auto_mtp_capture_counts(&self) -> (u64, u64) {
+        match self.auto_mtp_capture.get() {
+            Some(sink) => (
+                sink.captured.load(std::sync::atomic::Ordering::Relaxed),
+                sink.dropped.load(std::sync::atomic::Ordering::Relaxed),
+            ),
+            None => (0, 0),
+        }
+    }
+
+    /// Decide whether this decode step captures, advancing the per-slot
+    /// burst/cooldown state. Bursts (not strides) keep the prev-tap chain
+    /// intact when `keep_b == 1` in the cold suffix-only state.
+    fn auto_mtp_capture_decide(&self, slot_id: usize) -> bool {
+        let Some(sink) = self.auto_mtp_capture.get() else {
+            return false;
+        };
+        if sink.boost.load(std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
+        let duty = auto_mtp_capture_duty();
+        if duty == 0 {
+            return false;
+        }
+        let mut map = sink.per_slot.lock().unwrap();
+        let st = map.entry(slot_id).or_default();
+        if st.burst_left > 0 {
+            st.burst_left -= 1;
+            if st.burst_left == 0 {
+                st.cooldown_left = 16 * duty.saturating_sub(1);
+                st.prev = None;
+            }
+            true
+        } else if st.cooldown_left > 0 {
+            st.cooldown_left -= 1;
+            false
+        } else {
+            st.burst_left = 15;
+            true
+        }
+    }
+
+    /// Unmount the dense auto-MTP sidecar (rollback to suffix-only
+    /// drafting) and hand tap registration back to live capture.
+    pub fn clear_dense_auto_mtp(&self) {
+        let dual_ctx = self.dual_stream.as_ref().zip(self.stream_gpu_pair());
+        let single_ctx = self.gpu_stream.as_ref().zip(self.stream_gpu());
+        let _dual_guard = dual_ctx.map(|_| self.dual_step_mu.lock().unwrap());
+        let step_guard = if dual_ctx.is_none() {
+            single_ctx.map(|(plan, _)| plan.lock_decode_step())
+        } else {
+            None
+        };
+        let old_opt = {
+            let mut wg = self.dense_auto_mtp.write().unwrap();
+            wg.take()
+        };
+        if let Some(mut old_arc) = old_opt {
+            for _ in 0..100 {
+                if Arc::strong_count(&old_arc) == 1 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            if let Some(old_st) = Arc::get_mut(&mut old_arc) {
+                if let Some(mut gm) = old_st.gpu.take() {
+                    let t_single = single_ctx;
+                    let t_dual = dual_ctx.map(|(du, (d0, d1))| (du, d0, d1));
+                    gm.free_all(t_single, t_dual);
+                }
+            }
+        }
+        drop(step_guard);
+        drop(_dual_guard);
+        self.register_auto_mtp_capture_taps();
+    }
+
     pub fn clear_auto_mtp_slot(&self, slot_id: usize) {
         if let Ok(g) = self.dense_auto_mtp.read() {
             if let Some(ref st) = *g {
@@ -1767,6 +2001,9 @@ impl Model {
             }
         }
         self.suffix_drafter.clear_slot(slot_id);
+        if let Some(sink) = self.auto_mtp_capture.get() {
+            sink.per_slot.lock().unwrap().remove(&slot_id);
+        }
     }
 
     /// Mount or atomically replace an `auto_mtp_v1` sidecar on this Dense model without
@@ -1855,6 +2092,12 @@ impl Model {
         }
         drop(step_guard);
         drop(_dual_guard);
+        // Tap ownership may have changed (GPU sidecar <-> capture buffers);
+        // drop capture chains so samples never pair across the swap.
+        if let Some(sink) = self.auto_mtp_capture.get() {
+            sink.per_slot.lock().unwrap().clear();
+        }
+        self.register_auto_mtp_capture_taps();
         Ok(())
     }
 
@@ -1905,6 +2148,7 @@ impl Model {
                 }
             }
         }
+        self.register_auto_mtp_capture_taps();
     }
 
     pub fn read_auto_mtp_taps_f32(&self, b_cnt: usize, out: &mut [f32]) -> bool {
@@ -6900,7 +7144,18 @@ impl Model {
         };
 
         let is_greedy = params.temperature <= 1e-5;
-        let logit_mode = if is_greedy {
+        // Live capture needs a top-32 teacher row per committed position.
+        // Forcing TopK(32) on capture steps is lossless: greedy argmax is
+        // row[0], and the sampler truncates stochastic rows to
+        // `params.top_k` itself. Full-logit steps simply do not capture.
+        let capture_teacher_ok = is_greedy || params.can_use_gpu_topk(MAX_GPU_TOPK);
+        let capture_this_step = capture_teacher_ok
+            && self.opts.auto_mtp
+            && self.cfg.n_experts == 0
+            && self.auto_mtp_capture_decide(slot.id);
+        let logit_mode = if capture_this_step {
+            LogitMode::TopK(32usize.max(params.top_k).min(MAX_GPU_TOPK))
+        } else if is_greedy {
             LogitMode::Argmax
         } else if params.can_use_gpu_topk(MAX_GPU_TOPK) {
             LogitMode::TopK(params.top_k)
@@ -6936,7 +7191,13 @@ impl Model {
         let mut cur_b = 0usize;
 
         if is_greedy {
-            let ids = &trunk_out.argmax_ids;
+            // Capture steps run TopK(32): argmax is the sorted row head.
+            let topk_argmax: Vec<u32> = if trunk_out.argmax_ids.len() >= b_cnt {
+                Vec::new()
+            } else {
+                trunk_out.topk.iter().map(|r| r.first().map(|x| x.0).unwrap_or(0)).collect()
+            };
+            let ids: &[u32] = if topk_argmax.is_empty() { &trunk_out.argmax_ids } else { &topk_argmax };
             loop {
                 let target_tok = ids[cur_b];
                 if let Some((idx, _)) = tree_nodes
@@ -7035,6 +7296,57 @@ impl Model {
                 dual.compact_tree_kv_and_taps(dev0, dev1, slot.id, pos, &accepted_b);
             } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
                 sg.compact_tree_kv_and_taps(rocm, slot.id, pos, &accepted_b);
+            }
+        }
+
+        // Live sample capture: committed tap rows are compacted to
+        // 0..keep_b-1 above; read them back (still under the decode-step
+        // guard) and pair with this step's top-32 teacher rows. Sends are
+        // non-blocking; the daemon thread owns the replay ring.
+        if capture_this_step && keep_b > 0 {
+            if let Some(sink) = self.auto_mtp_capture.get() {
+                let mut flat = vec![0.0f32; keep_b * 3 * d];
+                if self.read_auto_mtp_taps_f32(keep_b, &mut flat)
+                    && trunk_out.topk.len() >= b_cnt
+                {
+                    let tap_rows: Vec<Vec<f32>> = (0..keep_b)
+                        .map(|m| flat[m * 3 * d..(m + 1) * 3 * d].to_vec())
+                        .collect();
+                    let teacher_rows: Vec<crate::auto_mtp_daemon::TeacherRow> = accepted_b
+                        .iter()
+                        .map(|&bm| crate::auto_mtp_daemon::teacher_from_topk(&trunk_out.topk[bm]))
+                        .collect();
+                    let (samples, new_prev) = {
+                        let mut map = sink.per_slot.lock().unwrap();
+                        let st = map.entry(slot.id).or_default();
+                        let prev = st.prev.take();
+                        let out = crate::auto_mtp_daemon::build_capture_samples(
+                            slot.id_task as u32,
+                            pos,
+                            cur_tok,
+                            &out_toks,
+                            &tap_rows,
+                            &teacher_rows,
+                            prev.as_ref(),
+                        );
+                        // Keep the chain only while the burst/boost continues.
+                        if sink.boost.load(std::sync::atomic::Ordering::Relaxed) || st.burst_left > 0 {
+                            st.prev = out.1.clone();
+                        }
+                        out
+                    };
+                    let _ = new_prev;
+                    for sample in samples {
+                        match sink.tx.try_send(sample) {
+                            Ok(()) => {
+                                sink.captured.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            Err(_) => {
+                                sink.dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
             }
         }
 
