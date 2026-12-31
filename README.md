@@ -63,15 +63,49 @@ These are the newest observations. They were **not** all measured under the same
 
 > **Honest status:** `v0.31.0` and the GPU-resident AdamW commits are on `main`, but the tag, release, and OTA rollout are **on hold until GPU measurement**; lab serving is still `v0.30.0`. Neither `100+ tok/s` on Glimmer nor `0.1-0.2 s/step` training is guaranteed — both need large-scale distillation past break-even acceptance plus a faster Dense baseline.
 
-### Historical benchmarks (superseded — not current performance)
+### Benchmark history by version
 
-<details>
-<summary>Historical: early ROCm and v0.9.0 DFlash2 measurements (kept for provenance only)</summary>
+Rows were measured under different versions, hardware, models, and flags. **Do not compare rows with different conditions as if they were one benchmark** — read each row with its condition column. Current performance is the latest table above.
 
-- Early single-GPU ROCm (RX 9070 XT, Qwen4-35B-A3B-UD-IQ4_XS, `-c 65536 -np 2`, draft-mtp n-max 2): cold prefill `135.8 t/s` vs Vulkan `82.6 t/s`, warm prefix `21.2 ms` vs `59.0 ms`, peak-clock `tg 89.7 t/s`; cold load `36.2 s` (v0.2.0) → `12.2 s`.
-- v0.9.0 dual-GPU CUDA TP=2 + DFlash2 (2× RTX 2080 Ti, Muse-Glimmer-1.5-30B-INT4-Q4_K, ctx 262144): Korean chat `84.98 t/s` (temp=0) / `77.45 t/s` (temp=0.6), Rust LRU `81.56 t/s`, vs a `26-32 t/s` llama-server baseline. Round-by-round tables from that era are retired; use the latest measured table above for current performance.
+**PC — Qwen4-35B-A3B, RX 9070 XT (single GPU, ROCm)**
 
-</details>
+| Version | Condition | Result |
+| :--- | :--- | :--- |
+| `v0.2.0` (early) | `-c 65536 -np 2`, draft-mtp n-max `2` | Cold load `36.2 s`; peak-clock tg `89.7 tok/s` |
+| `v0.14.1` | Expert VRAM residency, warm, temp `0`, 384 tokens | Prose `94.3-100.0 tok/s`, code `97.5-100.2 tok/s` |
+| `v0.14.1` + MTP draft | draft-mtp n-max `3` | Prose `109.7-113.6 tok/s`, code `148.5-156.6 tok/s` |
+| `v0.15.4` binary (reported in `v0.16.0` notes) | Single 16 GB ROCm, PCIe spill, 5-workload average | Avg `119.66 tok/s` |
+| `v0.27.1` | ctx `49152`, 1 slot, observed during real work | `124.4 tok/s` |
+| `v0.30.0` | ctx `49152`, 1 slot, observed during real work | **`139.2 tok/s`** (observation, not a controlled A/B) |
+
+**Lab — Qwen4, 2× RTX 2080 Ti, CUDA TP=2**
+
+| Version | Condition | Result |
+| :--- | :--- | :--- |
+| `v0.15.4` | vs `v0.15.2`, dual 11 GB CUDA TP=2 | Avg prefill `381.8 tok/s` (from `348.4`); `code_rust` decode `119.49 tok/s` (from `107.46`) |
+| `v0.15.4` binary (reported in `v0.16.0` notes) | Dual 11 GB CUDA TP=2, fully VRAM-resident, 3-workload average | Avg `103.30 tok/s` (different condition from the row above) |
+| `v0.26.1` | ctx `65536`, 3 slots, `q4_rot` KV, MTP draft n-max `2` | **Avg `135.0 tok/s`** — code `144.7`, English prose `141.7`, Korean prose `134.7` (up from avg `80.4`) |
+
+**Lab — Muse Glimmer 30B (Dense)**
+
+| Version | Condition | Result |
+| :--- | :--- | :--- |
+| `v0.9.0` DFlash2 | Dual-GPU CUDA TP=2, ctx `262144`, temp `0` | Korean chat `84.98 tok/s`, Rust LRU `81.56 tok/s` — `2.7-3.3x` vs a `26-32 tok/s` llama-server baseline |
+| `v0.30.0` auto-MTP (early) | Post-hoc MTP sidecar, smoke training (160 steps) | Base `44.64 tok/s`, sidecar `41.01 tok/s` (**`0.919x`**) — **below the promotion gate, not mounted.** Different path/condition from DFlash2 above; do not compare directly |
+| `v0.31.0` (main) | Auto-MTP loop closed + GPU-resident AdamW | No speed number yet — GPU ms/step measurement is still in progress |
+
+### vs llama.cpp / llama-server
+
+Measured on the same machines this project actually runs on. Conditions differ between rows, so these are **not controlled A/B results** unless stated.
+
+| Comparison | llama.cpp / llama-server | Ferrum | Note |
+| :--- | :--- | :--- | :--- |
+| PC Qwen4 decode (RX 9070 XT) | Bench `42.9-48.6 tok/s`, real work `52-56 tok/s` (ctx `65536`, Vulkan, MTP draft `2`) | **`139.2 tok/s`** observed in real work (`v0.30.0`, ctx `49152`, 1 slot) | ~`2.5-2.7x` on real-work numbers; different ctx/backend, not a controlled A/B |
+| Glimmer 30B decode (2× RTX 2080 Ti, TP=2) | llama-server baseline `26-32 tok/s` | **`84.98 tok/s`** (`v0.9.0` DFlash2, ctx `262144`, temp `0`) | `2.66-3.27x` vs baseline |
+| Cold load (early ROCm) | — | `36.2 s` → `12.2 s` | Early Ferrum versions, same machine |
+| Prefix reuse (lab) | — | 6,638-token prompt: first prefill `32.1 s` → repeat call `0.21 s` (6,637 tokens reused from cache) | `v0.12.0` release-note measurement |
+
+Beyond decode speed, the structural difference is scope: Ferrum is a zero-crate Rust single binary (`8.22 MB`) with the agent harness, Studio TUI, OTA updates, and the auto-MTP self-training loop built in. llama.cpp is an inference engine; it has no equivalent self-improving draft loop, so a Dense model without a native MTP head stays without speculative decode there.
 
 ### Historical co-design in Action: KV Stability & Zero-Timeout Async Execution
 
