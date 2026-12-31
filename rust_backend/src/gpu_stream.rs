@@ -32117,7 +32117,6 @@ enum DenseAutoMtpInner {
 pub struct DenseAutoMtpGpu {
     pub cfg: crate::auto_mtp::AutoMtpConfig,
     inner: DenseAutoMtpInner,
-    host_a: Mutex<Vec<f32>>,
     pub vram_bytes: u64,
 }
 
@@ -32129,7 +32128,6 @@ impl DenseAutoMtpGpu {
         target_single: Option<(&GpuStreamPlan, &dyn StreamGpuDevice)>,
         target_dual: Option<(&DualStreamPlan, &dyn StreamGpuDevice, &dyn StreamGpuDevice)>,
     ) -> Result<Self, String> {
-        let d = cfg.n_embd;
         if let Some((DualStreamPlan::Tp2(tp), dev0, dev1)) = target_dual {
             let r0 = AutoMtpGpuRank::try_build(dev0, sidecar, cfg, n_slots, Some(0))?;
             let r1 = AutoMtpGpuRank::try_build(dev1, sidecar, cfg, n_slots, Some(1))?;
@@ -32139,7 +32137,6 @@ impl DenseAutoMtpGpu {
             return Ok(Self {
                 cfg: cfg.clone(),
                 inner: DenseAutoMtpInner::DualTp2([r0, r1]),
-                host_a: Mutex::new(vec![0.0f32; MAX_LOGIT_B * d]),
                 vram_bytes: vb,
             });
         }
@@ -32150,7 +32147,6 @@ impl DenseAutoMtpGpu {
             return Ok(Self {
                 cfg: cfg.clone(),
                 inner: DenseAutoMtpInner::Single(r0),
-                host_a: Mutex::new(vec![0.0f32; MAX_LOGIT_B * d]),
                 vram_bytes: vb,
             });
         }
@@ -32249,28 +32245,24 @@ impl DenseAutoMtpGpu {
                     Ok((d1, margin, runner_up))
                 }
             }
-            DenseAutoMtpInner::DualTp2([r0, _r1]) => {
+            DenseAutoMtpInner::DualTp2([r0, r1]) => {
                 let (DualStreamPlan::Tp2(tp), dev0, dev1) = target_dual.ok_or("missing TP=2 target")? else {
                     return Err("expected TP=2 dual stream".to_string());
                 };
-                let mut ha = self.host_a.lock().unwrap();
                 let s = sl.min(r0.n_slots.saturating_sub(1));
                 unsafe {
-                    dev0.set_device_active();
-                    let h_src = (r0.last_h as *mut u8).add(s * d * 4) as *mut _;
-                    tp.ranks[0].launch_grouped_norm(dev0, h_src, r0.head_norm, tp.ranks[0].sc.block_in, d, 1, self.cfg.rms_eps, 1);
-                    let _ = dev0.raw_d2h_async(ha.as_mut_ptr() as *mut _, tp.ranks[0].sc.block_in, d * 4);
-                    let _ = dev0.raw_stream_sync();
-
-                    dev1.set_device_active();
-                    let _ = dev1.raw_h2d_async(tp.ranks[1].sc.block_in, ha.as_ptr() as *const _, d * 4);
+                    // Both ranks hold identical post-all-reduce `last_h` and replicated
+                    // `head_norm`, so each GPU runs `head_norm -> quant -> w_output -> topk`
+                    // locally without a host D2H -> stream_sync -> H2D round-trip.
                     let mut k_effs = [0usize; 2];
-                    for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
+                    for (idx, dev, ar) in [(0usize, dev0, r0), (1usize, dev1, r1)] {
                         dev.set_device_active();
                         let rk = &tp.ranks[idx];
                         let Some(wout) = rk.w_output.or(rk.w_token_embd) else {
                             return Err("TP rank missing w_output/w_token_embd".to_string());
                         };
+                        let h_src = (ar.last_h as *mut u8).add(s * d * 4) as *mut _;
+                        rk.launch_grouped_norm(dev, h_src, ar.head_norm, rk.sc.block_in, d, 1, self.cfg.rms_eps, 1);
                         rk.launch_quant(dev, rk.sc.block_in, rk.sc.block_in_q, d);
                         rk.launch_gemm(dev, wout, rk.sc.block_in, rk.sc.block_in_q, rk.sc.logits, 1, wout.rows);
                         rk.maybe_launch_vocab_mask(dev, s, std::ptr::null_mut(), wout.rows, 1);
@@ -32506,6 +32498,9 @@ impl DenseAutoMtpGpu {
                             let dst = (ar.saved_tap as *mut u8).add(sl * bytes) as *mut _;
                             let _ = dev.raw_d2d_async(dst, src, bytes);
                         }
+                    }
+                    for dev in [dev0, dev1] {
+                        dev.set_device_active();
                         let _ = dev.raw_stream_sync();
                     }
                 }
@@ -32542,6 +32537,9 @@ impl DenseAutoMtpGpu {
                             let src = (ar.saved_tap as *mut u8).add(sl * bytes) as *const _;
                             let _ = dev.raw_d2d_async(ar.tap_buf_dev, src, bytes);
                         }
+                    }
+                    for dev in [dev0, dev1] {
+                        dev.set_device_active();
                         let _ = dev.raw_stream_sync();
                     }
                 }

@@ -9798,6 +9798,8 @@ pub mod tests {
                 assert!(rel_s < 2e-2, "GPU streaming multi-chunk vs CPU grad parity rel_err={rel_s} >= 2e-2");
                 let rel_a = crate::auto_mtp_train::check_gpu_adamw_parity(&model).unwrap();
                 assert!(rel_a < 1e-5, "GPU-resident AdamW vs CPU parity rel_err={rel_a} >= 1e-5");
+                let rel_q8 = crate::auto_mtp_train::check_gpu_q8_lora_parity(&model, &init_p, &samples).unwrap();
+                assert!(rel_q8 < 2e-2, "Phase-2 Frozen-Q8_0 + Diag+LoRA GPU vs CPU parity rel_err={rel_q8} >= 2e-2");
             }
 
             let mut trainer = crate::auto_mtp_train::HybridCpuGpuTrainer::from_model(&model, &init_p, false, 2).unwrap();

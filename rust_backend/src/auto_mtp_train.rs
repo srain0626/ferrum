@@ -37,7 +37,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::auto_mtp::{
-    scaffold_sidecar, AutoMtpConfig, AutoMtpWeights,
+    encode_q8_0_matrix, scaffold_sidecar, AutoMtpConfig, AutoMtpWeights,
 };
 use crate::backend_cpu::{apply_rope_neox, apply_rope_norm, gelu, silu, CpuPool};
 use crate::chat::json;
@@ -47,7 +47,7 @@ use crate::hybrid::{BackendChoice, DeviceSpec, HybridEngine, MultiGpuMode};
 use crate::kv_cache::KvQuant;
 use crate::model::{LoadOptions, Model, SpecType};
 use crate::os::cpu_threads;
-use crate::quant::{dequantize_row, f16_to_f32, f32_to_f16};
+use crate::quant::{dequantize_row, f16_to_f32, f32_to_f16, GgmlType};
 use crate::sampler::{Sampler, SamplingParams};
 use crate::tiered_store::{
     FrmtMmapRing, FrmtSample, TieredBudgetPlanner, FRMT_TOP_K,
@@ -113,12 +113,12 @@ static __device__ __forceinline__ unsigned short amtp_fp32_to_fp16(float f) {
     return (unsigned short)(sign | ((unsigned int)exp << 10) | (round >> 13));
 }
 
-// C[M, N] = A[M, K] * B[N, K]^T   (4-warp coalesced amtp_u32x2 warp-reduction, M tile <= 16)
+// C[M, N] = (accum ? C : 0) + scale * (A[M, K] * B[N, K]^T)
 extern "C" __global__ void amtp_f16_gemm_nt_k(
     const unsigned short* __restrict__ A,
     const unsigned short* __restrict__ B,
     float* __restrict__ C,
-    int M, int N, int K
+    int M, int N, int K, float scale, int accum
 ) {
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -163,57 +163,217 @@ extern "C" __global__ void amtp_f16_gemm_nt_k(
         v += AMTP_SHFL_DOWN(v, 4);
         v += AMTP_SHFL_DOWN(v, 2);
         v += AMTP_SHFL_DOWN(v, 1);
-        if (lane == 0) C[(long long)(m0 + r) * N + col] = v;
+        if (lane == 0) {
+            long long idx = (long long)(m0 + r) * N + col;
+            float out_v = v * scale;
+            C[idx] = accum ? (C[idx] + out_v) : out_v;
+        }
     }
 }
 
-// dX[M, K] = (accum ? dX : 0) + dY[M, N] * W[N, K]   (1D 256-thread shared-memory tiled)
 extern "C" __global__ void amtp_f16_gemm_nn_k(
     const float* __restrict__ dY,
     const unsigned short* __restrict__ W,
     float* __restrict__ dX,
-    int M, int N, int K, int accum
+    int M, int N, int K, float scale, int accum
 ) {
     int k = blockIdx.x * 256 + threadIdx.x;
-    int m = blockIdx.y;
-    if (m >= M) return;
-    __shared__ float s_dy[256];
-    const float* dyrow = dY + (long long)m * N;
-    float acc = 0.0f;
-    for (int n0 = 0; n0 < N; n0 += 256) {
-        int ni = n0 + threadIdx.x;
-        s_dy[threadIdx.x] = (ni < N) ? dyrow[ni] : 0.0f;
+    int m0 = blockIdx.y * 16;
+    if (m0 >= M) return;
+    int mn = M - m0;
+    if (mn > 16) mn = 16;
+    __shared__ float s_dy[16][64];
+    float acc[16];
+    for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
+    for (int n0 = 0; n0 < N; n0 += 64) {
+        for (int idx = threadIdx.x; idx < mn * 64; idx += 256) {
+            int r = idx >> 6;
+            int c = idx & 63;
+            int ni = n0 + c;
+            s_dy[r][c] = (ni < N) ? dY[(long long)(m0 + r) * N + ni] : 0.0f;
+        }
         __syncthreads();
         if (k < K) {
             int tile = N - n0;
-            if (tile > 256) tile = 256;
+            if (tile > 64) tile = 64;
             for (int j = 0; j < tile; ++j) {
-                acc += s_dy[j] * amtp_fp16_to_fp32(W[(long long)(n0 + j) * K + k]);
+                float w = amtp_fp16_to_fp32(W[(long long)(n0 + j) * K + k]);
+                for (int r = 0; r < mn; ++r) {
+                    acc[r] += s_dy[r][j] * w;
+                }
             }
         }
         __syncthreads();
     }
     if (k < K) {
-        long long idx = (long long)m * K + k;
-        dX[idx] = accum ? (dX[idx] + acc) : acc;
+        for (int r = 0; r < mn; ++r) {
+            long long idx = (long long)(m0 + r) * K + k;
+            float out_v = acc[r] * scale;
+            dX[idx] = accum ? (dX[idx] + out_v) : out_v;
+        }
     }
 }
 
-// dW[N, K] = (accum ? dW : 0) + dY[M, N]^T * X[M, K]   (1D 256-thread coalesced)
 extern "C" __global__ void amtp_f16_gemm_tn_k(
     const float* __restrict__ dY,
     const float* __restrict__ X,
     float* __restrict__ dW,
-    int M, int N, int K, int accum
+    int M, int N, int K, float scale, int accum
 ) {
     int k = blockIdx.x * 256 + threadIdx.x;
     int n = blockIdx.y;
     if (n >= N || k >= K) return;
-    float acc = accum ? dW[(long long)n * K + k] : 0.0f;
+    float sum = 0.0f;
     for (int m = 0; m < M; ++m) {
-        acc += dY[(long long)m * N + n] * X[(long long)m * K + k];
+        sum += dY[(long long)m * N + n] * X[(long long)m * K + k];
     }
-    dW[(long long)n * K + k] = acc;
+    long long idx = (long long)n * K + k;
+    float out_v = sum * scale;
+    dW[idx] = accum ? (dW[idx] + out_v) : out_v;
+}
+
+extern "C" __global__ void amtp_f32_to_f16_vec_k(
+    const float* __restrict__ src,
+    unsigned short* __restrict__ dst,
+    int total
+) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < total) dst[i] = amtp_fp32_to_fp16(src[i]);
+}
+
+extern "C" __global__ void amtp_q8_gemm_nt_k(
+    const unsigned short* __restrict__ A,
+    const unsigned char* __restrict__ B_q8,
+    float* __restrict__ C,
+    int M, int N, int K, int accum
+) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int col = blockIdx.x * 4 + warp;
+    int m0 = blockIdx.y * 16;
+    if (col >= N || m0 >= M) return;
+    int mn = M - m0;
+    if (mn > 16) mn = 16;
+    float acc[16];
+    for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
+    int nb = K >> 5;
+    const unsigned char* brow = B_q8 + (long long)col * nb * 34;
+    for (int b = 0; b < nb; ++b) {
+        const unsigned char* blk = brow + (long long)b * 34;
+        float d = amtp_fp16_to_fp32(((const unsigned short*)blk)[0]);
+        float w = d * (float)((const signed char*)(blk + 2))[lane];
+        int k = (b << 5) + lane;
+        for (int r = 0; r < mn; ++r) {
+            acc[r] += amtp_fp16_to_fp32(A[(long long)(m0 + r) * K + k]) * w;
+        }
+    }
+    for (int r = 0; r < mn; ++r) {
+        float v = acc[r];
+        v += AMTP_SHFL_DOWN(v, 16);
+        v += AMTP_SHFL_DOWN(v, 8);
+        v += AMTP_SHFL_DOWN(v, 4);
+        v += AMTP_SHFL_DOWN(v, 2);
+        v += AMTP_SHFL_DOWN(v, 1);
+        if (lane == 0) {
+            long long idx = (long long)(m0 + r) * N + col;
+            C[idx] = accum ? (C[idx] + v) : v;
+        }
+    }
+}
+
+// Batched M-tile (up to 16 rows per block) Q8_0 backward dX GEMM:
+// reads each 34-byte Q8_0 weight block ONCE across up to 16 batch rows,
+// cutting W_q8 global memory traffic by 16x at micro_batch=16.
+extern "C" __global__ void amtp_q8_gemm_nn_k(
+    const float* __restrict__ dY,
+    const unsigned char* __restrict__ W_q8,
+    float* __restrict__ dX,
+    int M, int N, int K, int accum
+) {
+    int k = blockIdx.x * 256 + threadIdx.x;
+    int m0 = blockIdx.y * 16;
+    if (m0 >= M) return;
+    int mn = M - m0;
+    if (mn > 16) mn = 16;
+    int nb = K >> 5;
+    int b = k >> 5;
+    int lane = k & 31;
+    __shared__ float s_dy[16][64];
+    float acc[16];
+    for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
+    for (int n0 = 0; n0 < N; n0 += 64) {
+        for (int idx = threadIdx.x; idx < mn * 64; idx += 256) {
+            int r = idx >> 6;
+            int c = idx & 63;
+            int ni = n0 + c;
+            s_dy[r][c] = (ni < N) ? dY[(long long)(m0 + r) * N + ni] : 0.0f;
+        }
+        __syncthreads();
+        if (k < K) {
+            int tile = N - n0;
+            if (tile > 64) tile = 64;
+            for (int j = 0; j < tile; ++j) {
+                const unsigned char* blk = W_q8 + ((long long)(n0 + j) * nb + b) * 34;
+                float d = amtp_fp16_to_fp32(((const unsigned short*)blk)[0]);
+                float w = d * (float)((const signed char*)(blk + 2))[lane];
+                for (int r = 0; r < mn; ++r) {
+                    acc[r] += s_dy[r][j] * w;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (k < K) {
+        for (int r = 0; r < mn; ++r) {
+            long long idx = (long long)(m0 + r) * K + k;
+            dX[idx] = accum ? (dX[idx] + acc[r]) : acc[r];
+        }
+    }
+}
+
+extern "C" __global__ void amtp_diag4_fwd_k(
+    const float* __restrict__ X,
+    const unsigned short* __restrict__ AlphaF16,
+    float* __restrict__ Y,
+    int M, int D, int accum
+) {
+    int idx = blockIdx.x * 256 + threadIdx.x;
+    int total = M * D;
+    if (idx >= total) return;
+    int m = idx / D;
+    int j = idx - m * D;
+    const float* xrow = X + (long long)m * (4 * D);
+    float acc = 0.0f;
+    for (int t = 0; t < 4; ++t) {
+        acc += amtp_fp16_to_fp32(AlphaF16[t * D + j]) * xrow[t * D + j];
+    }
+    Y[idx] = accum ? (Y[idx] + acc) : acc;
+}
+
+extern "C" __global__ void amtp_diag4_bwd_k(
+    const float* __restrict__ dY,
+    const float* __restrict__ X,
+    const unsigned short* __restrict__ AlphaF16,
+    float* __restrict__ dAlpha,
+    float* __restrict__ dX,
+    int M, int D, int compute_dw, int accum_dx
+) {
+    int j = blockIdx.x * 256 + threadIdx.x;
+    if (j >= D) return;
+    for (int t = 0; t < 4; ++t) {
+        float a = amtp_fp16_to_fp32(AlphaF16[t * D + j]);
+        float da = 0.0f;
+        for (int m = 0; m < M; ++m) {
+            float dy = dY[(long long)m * D + j];
+            long long x_idx = (long long)m * (4 * D) + t * D + j;
+            float xv = X[x_idx];
+            dX[x_idx] = accum_dx ? (dX[x_idx] + dy * a) : (dy * a);
+            da += dy * xv;
+        }
+        if (compute_dw) {
+            dAlpha[t * D + j] += da;
+        }
+    }
 }
 
 extern "C" __global__ void amtp_rmsnorm_fwd_k(
@@ -753,6 +913,7 @@ struct ParamOptBuf {
     #[allow(dead_code)]
     name: String,
     is_eh_or_norm: bool,
+    lr_mult: f32,
     cols: usize,
     rows: usize,
     w: Vec<f32>,
@@ -778,15 +939,18 @@ unsafe impl Send for ParamOptBuf {}
 
 impl ParamOptBuf {
     fn new(name: &str, is_eh_or_norm: bool, cols: usize, rows: usize, init: Vec<f32>) -> Self {
+        let lr_mult = if is_eh_or_norm { 1.0 } else { 0.1 };
+        Self::new_with_lr(name, is_eh_or_norm, lr_mult, cols, rows, init)
+    }
+
+    fn new_with_lr(name: &str, is_eh_or_norm: bool, lr_mult: f32, cols: usize, rows: usize, init: Vec<f32>) -> Self {
         let n = init.len();
         let w_f16: Vec<u16> = init.iter().map(|&x| f32_to_f16(x)).collect();
-        // Snap initial master weights + anchor to the exact FP16 representation
-        // (matching `d_w_init_f16` and `d_w_f16`) so `w == w_init` at step 0
-        // gives identically zero L2 anchor drift on both CPU and GPU-resident AdamW.
         let w_snapped: Vec<f32> = w_f16.iter().map(|&h| f16_to_f32(h)).collect();
         Self {
             name: name.to_string(),
             is_eh_or_norm,
+            lr_mult,
             cols,
             rows,
             w_init: w_snapped.clone(),
@@ -802,6 +966,10 @@ impl ParamOptBuf {
             d_m_f32: std::ptr::null_mut(),
             d_v_f32: std::ptr::null_mut(),
         }
+    }
+
+    fn placeholder(name: &str, is_eh_or_norm: bool) -> Self {
+        Self::new(name, is_eh_or_norm, 0, 0, Vec::new())
     }
 
     fn gpu_resident(&self) -> bool {
@@ -979,7 +1147,7 @@ impl ParamOptBuf {
     }
 
     fn apply_adamw(&mut self, lr: f32, beta1: f32, beta2: f32, eps: f32, l2_anchor: f32, step: usize, freeze: bool, maintain_f16: bool) {
-        if freeze {
+        if freeze || self.w.is_empty() {
             self.g.fill(0.0);
             return;
         }
@@ -1094,11 +1262,158 @@ fn chunk_ranges(n: usize, chunk: usize) -> Vec<(usize, usize)> {
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Q8LoraConfig {
+    pub enabled: bool,
+    pub eh_rank: usize,
+    pub lora_rank: usize,
+}
+
+impl Q8LoraConfig {
+    pub fn from_env_defaults() -> Self {
+        let eh_rank = std::env::var("FERRUM_AUTO_MTP_EH_RANK")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|r| r.clamp(4, 256))
+            .unwrap_or(64);
+        let lora_rank = std::env::var("FERRUM_AUTO_MTP_LORA_RANK")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|r| r.clamp(4, 256))
+            .unwrap_or(32);
+        Self { enabled: true, eh_rank, lora_rank }
+    }
+}
+
+pub fn q8_lora_eligible(cfg: &AutoMtpConfig) -> bool {
+    cfg.n_embd >= 32
+        && cfg.n_embd % 32 == 0
+        && cfg.q_dim() >= 32
+        && cfg.q_dim() % 32 == 0
+        && cfg.ffn_dim >= 32
+        && cfg.ffn_dim % 32 == 0
+}
+
+pub fn q8_lora_footprint(
+    cfg: &AutoMtpConfig,
+    has_attn_gate: bool,
+    has_eh_q8_base: bool,
+    has_q_norm: bool,
+    has_k_norm: bool,
+    has_post_attn_norm: bool,
+    has_post_ffn_norm: bool,
+    eh_rank: usize,
+    lora_rank: usize,
+) -> (usize, usize, usize) {
+    let d = cfg.n_embd;
+    let q_dim = cfg.q_dim();
+    let kv_dim = cfg.kv_dim();
+    let ff = cfg.ffn_dim;
+    let r_eh = eh_rank.clamp(1, d.max(1));
+    let r_lo = lora_rank.clamp(1, d.min(ff).min(q_dim).max(1));
+    let q8_bytes_of = |rows: usize, cols: usize| -> usize { rows * (cols / 32) * 34 };
+    let mut frozen_q8 = q8_bytes_of(q_dim, d)
+        + q8_bytes_of(d, q_dim)
+        + q8_bytes_of(ff, d)
+        + q8_bytes_of(ff, d)
+        + q8_bytes_of(d, ff);
+    if has_attn_gate { frozen_q8 += q8_bytes_of(q_dim, d); }
+    if has_eh_q8_base { frozen_q8 += q8_bytes_of(d, 4 * d); }
+
+    let eh_trainable = 4 * d + r_eh * (4 * d) + d * r_eh;
+    let mut lora_trainable = (r_lo * d + q_dim * r_lo)
+        + (r_lo * q_dim + d * r_lo)
+        + 2 * (r_lo * d + ff * r_lo)
+        + (r_lo * ff + d * r_lo);
+    if has_attn_gate { lora_trainable += r_lo * d + q_dim * r_lo; }
+    let kv_trainable = 2 * (kv_dim * d);
+    let gpu_linear_trainable = eh_trainable + lora_trainable + kv_trainable;
+
+    let mut norm_trainable = 7 * d;
+    if has_q_norm { norm_trainable += cfg.head_dim; }
+    if has_k_norm { norm_trainable += cfg.head_dim; }
+    if has_post_attn_norm { norm_trainable += d; }
+    if has_post_ffn_norm { norm_trainable += d; }
+    (frozen_q8, gpu_linear_trainable + norm_trainable, gpu_linear_trainable * 20)
+}
+
+pub fn fit_q8_lora_ranks_to_budget(
+    cfg: &AutoMtpConfig,
+    has_attn_gate: bool,
+    has_eh_q8_base: bool,
+    req_eh_rank: usize,
+    req_lora_rank: usize,
+    budget_bytes: usize,
+) -> (usize, usize) {
+    let mut r_eh = req_eh_rank.clamp(4, cfg.n_embd.max(4));
+    let mut r_lo = req_lora_rank.clamp(4, cfg.n_embd.min(cfg.ffn_dim).min(cfg.q_dim()).max(4));
+    loop {
+        let (q8_b, _, adam_b) = q8_lora_footprint(
+            cfg, has_attn_gate, has_eh_q8_base, false, false, false, false, r_eh, r_lo,
+        );
+        if q8_b + adam_b <= budget_bytes || (r_eh <= 8 && r_lo <= 4) {
+            return (r_eh, r_lo);
+        }
+        if r_eh > 8 { r_eh = (r_eh / 2).max(8); }
+        if r_lo > 4 { r_lo = (r_lo / 2).max(4); }
+    }
+}
+
+struct Q8LoraAdapter {
+    slot_idx: usize,
+    cols: usize,
+    rows: usize,
+    q8_bytes: Vec<u8>,
+    d_w_q8: *mut c_void,
+    diag_idx: Option<usize>,
+    lora_a_idx: usize,
+    lora_b_idx: usize,
+    rank: usize,
+    lora_scale: f32,
+}
+
+unsafe impl Send for Q8LoraAdapter {}
+
+impl Q8LoraAdapter {
+    fn alloc_gpu(&mut self, dev: &dyn StreamGpuDevice) -> Result<(), String> {
+        self.free_gpu(dev);
+        if self.q8_bytes.is_empty() { return Ok(()); }
+        dev.set_device_active();
+        let ptr = dev.raw_alloc_dev(self.q8_bytes.len().max(16))?;
+        unsafe {
+            let rc = dev.raw_h2d_async(ptr, self.q8_bytes.as_ptr() as *const _, self.q8_bytes.len());
+            if rc != 0 {
+                dev.raw_free_dev(ptr);
+                return Err(format!("Q8_0 H2D failed (rc={})", rc));
+            }
+        }
+        if let Err(e) = dev.raw_stream_sync() {
+            dev.raw_free_dev(ptr);
+            return Err(e);
+        }
+        self.d_w_q8 = ptr;
+        Ok(())
+    }
+
+    fn free_gpu(&mut self, dev: &dyn StreamGpuDevice) {
+        if !self.d_w_q8.is_null() {
+            dev.set_device_active();
+            dev.raw_free_dev(self.d_w_q8);
+            self.d_w_q8 = std::ptr::null_mut();
+        }
+    }
+}
+
 struct GpuTrainKernels {
     module: *mut c_void,
     gemm_nt: *mut c_void,
     gemm_nn: *mut c_void,
     gemm_tn: *mut c_void,
+    f32_to_f16: *mut c_void,
+    q8_gemm_nt: *mut c_void,
+    q8_gemm_nn: *mut c_void,
+    diag4_fwd: *mut c_void,
+    diag4_bwd: *mut c_void,
     adamw: *mut c_void,
     #[allow(dead_code)]
     rms_fwd: *mut c_void,
@@ -1147,13 +1462,10 @@ fn residency_plan(sizes: &[usize], budget: usize) -> Vec<bool> {
 }
 
 impl GpuTrainKernels {
-    fn compile(dev: &dyn StreamGpuDevice, max_dim: usize, micro_batch: usize) -> Result<Self, String> {
+    fn compile(dev: &dyn StreamGpuDevice, max_dim: usize, micro_batch: usize, need_stream_buf: bool) -> Result<Self, String> {
         dev.set_device_active();
         let module = dev.compile_module_from_src(AUTO_MTP_TRAIN_SRC, "ferrum_auto_mtp_train")?;
         let get = |nm: &str| dev.module_get_fn(module, nm);
-        // Scratch must hold a full micro-batch: the widest operand is
-        // eh_proj input (rows x 4d) in backward, i.e. micro_batch*4*max_dim
-        // elements. 16 rows minimum preserves the pre-batching sizing.
         let buf_elems = (max_dim * 4 * micro_batch.max(16)).max(65_536);
         let sz = buf_elems * 4;
         let d_buf_a = dev.raw_alloc_dev(sz)?;
@@ -1161,30 +1473,33 @@ impl GpuTrainKernels {
         let d_buf_c = dev.raw_alloc_dev(sz)?;
         let d_buf_d = dev.raw_alloc_dev(sz)?;
         let d_buf_e = dev.raw_alloc_dev(sz)?;
-        // Weight-streaming scratch: 64MiB default, halving down to 4MiB.
-        // Failure is not fatal here; residency planning decides whether
-        // streaming is needed, and a null buffer only forces CPU fallback
-        // when no mirror fits either.
-        let stream_mb = std::env::var("FERRUM_AUTO_MTP_STREAM_MB")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(64);
         let mut d_w_stream = std::ptr::null_mut();
         let mut w_stream_elems = 0usize;
-        let mut try_mb = stream_mb;
-        while try_mb >= 4 {
-            if let Ok(ptr) = dev.raw_alloc_dev(try_mb * 1024 * 1024) {
-                d_w_stream = ptr;
-                w_stream_elems = try_mb * 1024 * 1024 / 2;
-                break;
+        if need_stream_buf {
+            let stream_mb = std::env::var("FERRUM_AUTO_MTP_STREAM_MB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(64);
+            let mut try_mb = stream_mb;
+            while try_mb >= 4 {
+                if let Ok(ptr) = dev.raw_alloc_dev(try_mb * 1024 * 1024) {
+                    d_w_stream = ptr;
+                    w_stream_elems = try_mb * 1024 * 1024 / 2;
+                    break;
+                }
+                try_mb /= 2;
             }
-            try_mb /= 2;
         }
         Ok(Self {
             module,
             gemm_nt: get("amtp_f16_gemm_nt_k")?,
             gemm_nn: get("amtp_f16_gemm_nn_k")?,
             gemm_tn: get("amtp_f16_gemm_tn_k")?,
+            f32_to_f16: get("amtp_f32_to_f16_vec_k")?,
+            q8_gemm_nt: get("amtp_q8_gemm_nt_k")?,
+            q8_gemm_nn: get("amtp_q8_gemm_nn_k")?,
+            diag4_fwd: get("amtp_diag4_fwd_k")?,
+            diag4_bwd: get("amtp_diag4_bwd_k")?,
             adamw: get("amtp_adamw_k")?,
             rms_fwd: get("amtp_rmsnorm_fwd_k")?,
             rms_bwd: get("amtp_rmsnorm_bwd_k")?,
@@ -1198,6 +1513,173 @@ impl GpuTrainKernels {
             d_w_stream,
             w_stream_elems,
         })
+    }
+
+    unsafe fn launch_f32_to_f16(&self, dev: &dyn StreamGpuDevice, src: *mut c_void, dst: *mut c_void, total: usize) {
+        if total == 0 { return; }
+        let mut sp = src;
+        let mut dp = dst;
+        let mut ti = total as i32;
+        let mut ps: [*mut c_void; 3] = [&mut sp as *mut _ as *mut _, &mut dp as *mut _ as *mut _, &mut ti as *mut _ as *mut _];
+        let _ = dev.raw_launch(self.f32_to_f16, ((total as u32) + 255) / 256, 1, 1, 256, 1, 1, 0, &mut ps);
+    }
+
+    unsafe fn linear_fwd_adapted(&self, dev: &dyn StreamGpuDevice, x: &[f32], ad: &Q8LoraAdapter, params: &[ParamOptBuf], m: usize) -> Result<Vec<f32>, String> {
+        let (k, n, r) = (ad.cols, ad.rows, ad.rank);
+        if m * k > self.buf_elems || m * n > self.buf_elems || m * r > self.buf_elems {
+            return Err("scratch overflow".to_string());
+        }
+        if !ad.q8_bytes.is_empty() && ad.d_w_q8.is_null() { return Err("missing GPU Q8_0 base".to_string()); }
+        let (pa, pb) = (&params[ad.lora_a_idx], &params[ad.lora_b_idx]);
+        if pa.d_w_f16.is_null() || pb.d_w_f16.is_null() { return Err("missing GPU LoRA mirror".to_string()); }
+        if let Some(di) = ad.diag_idx {
+            if params[di].d_w_f16.is_null() { return Err("missing GPU diag4 mirror".to_string()); }
+        }
+        dev.set_device_active();
+        let _ = dev.raw_h2d_async(self.d_buf_a, x.as_ptr() as *const _, m * k * 4);
+        self.launch_f32_to_f16(dev, self.d_buf_a, self.d_buf_c, m * k);
+        let mut y_init = false;
+        if !ad.d_w_q8.is_null() {
+            let (mut ap, mut bp, mut cp) = (self.d_buf_c, ad.d_w_q8, self.d_buf_b);
+            let (mut mi, mut ni, mut ki, mut acc) = (m as i32, n as i32, k as i32, 0i32);
+            let mut ps: [*mut c_void; 7] = [
+                &mut ap as *mut _ as *mut _, &mut bp as *mut _ as *mut _, &mut cp as *mut _ as *mut _,
+                &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+                &mut acc as *mut _ as *mut _,
+            ];
+            let _ = dev.raw_launch(self.q8_gemm_nt, ((n as u32) + 3) / 4, ((m as u32) + 15) / 16, 1, 128, 1, 1, 0, &mut ps);
+            y_init = true;
+        }
+        if let Some(di) = ad.diag_idx {
+            let (mut xp, mut dp, mut yp) = (self.d_buf_a, params[di].d_w_f16, self.d_buf_b);
+            let (mut mi, mut dim_i, mut acc) = (m as i32, n as i32, i32::from(y_init));
+            let mut ps: [*mut c_void; 6] = [
+                &mut xp as *mut _ as *mut _, &mut dp as *mut _ as *mut _, &mut yp as *mut _ as *mut _,
+                &mut mi as *mut _ as *mut _, &mut dim_i as *mut _ as *mut _, &mut acc as *mut _ as *mut _,
+            ];
+            let _ = dev.raw_launch(self.diag4_fwd, ((m * n) as u32 + 255) / 256, 1, 1, 256, 1, 1, 0, &mut ps);
+            y_init = true;
+        }
+        {
+            let (mut ap, mut bp, mut cp) = (self.d_buf_c, pa.d_w_f16, self.d_buf_d);
+            let (mut mi, mut ri, mut ki, mut sc1, mut acc0) = (m as i32, r as i32, k as i32, 1.0f32, 0i32);
+            let mut ps_a: [*mut c_void; 8] = [
+                &mut ap as *mut _ as *mut _, &mut bp as *mut _ as *mut _, &mut cp as *mut _ as *mut _,
+                &mut mi as *mut _ as *mut _, &mut ri as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+                &mut sc1 as *mut _ as *mut _, &mut acc0 as *mut _ as *mut _,
+            ];
+            let _ = dev.raw_launch(self.gemm_nt, ((r as u32) + 3) / 4, ((m as u32) + 15) / 16, 1, 128, 1, 1, 0, &mut ps_a);
+            self.launch_f32_to_f16(dev, self.d_buf_d, self.d_buf_e, m * r);
+
+            let (mut zp, mut bbp, mut yp) = (self.d_buf_e, pb.d_w_f16, self.d_buf_b);
+            let (mut ni, mut scb, mut acc_y) = (n as i32, ad.lora_scale, i32::from(y_init));
+            let mut ps_b: [*mut c_void; 8] = [
+                &mut zp as *mut _ as *mut _, &mut bbp as *mut _ as *mut _, &mut yp as *mut _ as *mut _,
+                &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ri as *mut _ as *mut _,
+                &mut scb as *mut _ as *mut _, &mut acc_y as *mut _ as *mut _,
+            ];
+            let _ = dev.raw_launch(self.gemm_nt, ((n as u32) + 3) / 4, ((m as u32) + 15) / 16, 1, 128, 1, 1, 0, &mut ps_b);
+        }
+        let mut out = vec![0.0f32; m * n];
+        let _ = dev.raw_d2h_async(out.as_mut_ptr() as *mut _, self.d_buf_b, m * n * 4);
+        dev.raw_stream_sync()?;
+        Ok(out)
+    }
+
+    unsafe fn linear_bwd_adapted(&self, dev: &dyn StreamGpuDevice, x: &[f32], dy: &[f32], ad: &Q8LoraAdapter, params: &[ParamOptBuf], m: usize, compute_dw: bool) -> Result<Vec<f32>, String> {
+        let (k, n, r) = (ad.cols, ad.rows, ad.rank);
+        if m * k > self.buf_elems || m * n > self.buf_elems || m * r > self.buf_elems {
+            return Err("scratch overflow".to_string());
+        }
+        if !ad.q8_bytes.is_empty() && ad.d_w_q8.is_null() { return Err("missing GPU Q8_0 base".to_string()); }
+        let (pa, pb) = (&params[ad.lora_a_idx], &params[ad.lora_b_idx]);
+        if pa.d_w_f16.is_null() || pb.d_w_f16.is_null() { return Err("missing GPU LoRA mirror".to_string()); }
+        if compute_dw && (pa.d_dw_f32.is_null() || pb.d_dw_f32.is_null()) { return Err("missing GPU LoRA grad".to_string()); }
+        if let Some(di) = ad.diag_idx {
+            if params[di].d_w_f16.is_null() || (compute_dw && params[di].d_dw_f32.is_null()) {
+                return Err("missing GPU diag4 mirror/grad".to_string());
+            }
+        }
+        dev.set_device_active();
+        let _ = dev.raw_h2d_async(self.d_buf_a, x.as_ptr() as *const _, m * k * 4);
+        let _ = dev.raw_h2d_async(self.d_buf_b, dy.as_ptr() as *const _, m * n * 4);
+        let mut dx_init = false;
+        if !ad.d_w_q8.is_null() {
+            let (mut dyp, mut wp, mut dxp) = (self.d_buf_b, ad.d_w_q8, self.d_buf_c);
+            let (mut mi, mut ni, mut ki, mut acc) = (m as i32, n as i32, k as i32, 0i32);
+            let mut ps: [*mut c_void; 7] = [
+                &mut dyp as *mut _ as *mut _, &mut wp as *mut _ as *mut _, &mut dxp as *mut _ as *mut _,
+                &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+                &mut acc as *mut _ as *mut _,
+            ];
+            let _ = dev.raw_launch(self.q8_gemm_nn, ((k as u32) + 255) / 256, ((m as u32) + 15) / 16, 1, 256, 1, 1, 0, &mut ps);
+            dx_init = true;
+        }
+        if let Some(di) = ad.diag_idx {
+            let (mut dyp, mut xp, mut ap, mut dap, mut dxp) = (self.d_buf_b, self.d_buf_a, params[di].d_w_f16, params[di].d_dw_f32, self.d_buf_c);
+            let (mut mi, mut dim_i, mut cdw, mut adx) = (m as i32, n as i32, i32::from(compute_dw), i32::from(dx_init));
+            let mut ps: [*mut c_void; 9] = [
+                &mut dyp as *mut _ as *mut _, &mut xp as *mut _ as *mut _, &mut ap as *mut _ as *mut _,
+                &mut dap as *mut _ as *mut _, &mut dxp as *mut _ as *mut _, &mut mi as *mut _ as *mut _,
+                &mut dim_i as *mut _ as *mut _, &mut cdw as *mut _ as *mut _, &mut adx as *mut _ as *mut _,
+            ];
+            let _ = dev.raw_launch(self.diag4_bwd, ((n as u32) + 255) / 256, 1, 1, 256, 1, 1, 0, &mut ps);
+            dx_init = true;
+        }
+        if compute_dw {
+            self.launch_f32_to_f16(dev, self.d_buf_a, self.d_buf_e, m * k);
+            let (mut xfp, mut awp, mut zp) = (self.d_buf_e, pa.d_w_f16, self.d_buf_d);
+            let (mut mi, mut ri, mut ki, mut sc1, mut acc0) = (m as i32, r as i32, k as i32, 1.0f32, 0i32);
+            let mut ps_z: [*mut c_void; 8] = [
+                &mut xfp as *mut _ as *mut _, &mut awp as *mut _ as *mut _, &mut zp as *mut _ as *mut _,
+                &mut mi as *mut _ as *mut _, &mut ri as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+                &mut sc1 as *mut _ as *mut _, &mut acc0 as *mut _ as *mut _,
+            ];
+            let _ = dev.raw_launch(self.gemm_nt, ((r as u32) + 3) / 4, ((m as u32) + 15) / 16, 1, 128, 1, 1, 0, &mut ps_z);
+
+            let (mut dyp, mut zp2, mut dbp) = (self.d_buf_b, self.d_buf_d, pb.d_dw_f32);
+            let (mut ni, mut scb, mut acc1) = (n as i32, ad.lora_scale, 1i32);
+            let mut ps_db: [*mut c_void; 8] = [
+                &mut dyp as *mut _ as *mut _, &mut zp2 as *mut _ as *mut _, &mut dbp as *mut _ as *mut _,
+                &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ri as *mut _ as *mut _,
+                &mut scb as *mut _ as *mut _, &mut acc1 as *mut _ as *mut _,
+            ];
+            let _ = dev.raw_launch(self.gemm_tn, ((r as u32) + 255) / 256, n as u32, 1, 256, 1, 1, 0, &mut ps_db);
+        }
+        {
+            let (mut dyp, mut bwp, mut dzp) = (self.d_buf_b, pb.d_w_f16, self.d_buf_e);
+            let (mut mi, mut ni, mut ri, mut scb, mut acc0) = (m as i32, n as i32, r as i32, ad.lora_scale, 0i32);
+            let mut ps_dz: [*mut c_void; 8] = [
+                &mut dyp as *mut _ as *mut _, &mut bwp as *mut _ as *mut _, &mut dzp as *mut _ as *mut _,
+                &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ri as *mut _ as *mut _,
+                &mut scb as *mut _ as *mut _, &mut acc0 as *mut _ as *mut _,
+            ];
+            let _ = dev.raw_launch(self.gemm_nn, ((r as u32) + 255) / 256, ((m as u32) + 15) / 16, 1, 256, 1, 1, 0, &mut ps_dz);
+        }
+        if compute_dw {
+            let (mut dzp, mut xp, mut dap) = (self.d_buf_e, self.d_buf_a, pa.d_dw_f32);
+            let (mut mi, mut ri, mut ki, mut sc1, mut acc1) = (m as i32, r as i32, k as i32, 1.0f32, 1i32);
+            let mut ps_da: [*mut c_void; 8] = [
+                &mut dzp as *mut _ as *mut _, &mut xp as *mut _ as *mut _, &mut dap as *mut _ as *mut _,
+                &mut mi as *mut _ as *mut _, &mut ri as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+                &mut sc1 as *mut _ as *mut _, &mut acc1 as *mut _ as *mut _,
+            ];
+            let _ = dev.raw_launch(self.gemm_tn, ((k as u32) + 255) / 256, r as u32, 1, 256, 1, 1, 0, &mut ps_da);
+        }
+        {
+            let (mut dzp, mut awp, mut dxp) = (self.d_buf_e, pa.d_w_f16, self.d_buf_c);
+            let (mut mi, mut ri, mut ki, mut sc1, mut adx) = (m as i32, r as i32, k as i32, 1.0f32, i32::from(dx_init));
+            let mut ps_dx: [*mut c_void; 8] = [
+                &mut dzp as *mut _ as *mut _, &mut awp as *mut _ as *mut _, &mut dxp as *mut _ as *mut _,
+                &mut mi as *mut _ as *mut _, &mut ri as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+                &mut sc1 as *mut _ as *mut _, &mut adx as *mut _ as *mut _,
+            ];
+            let _ = dev.raw_launch(self.gemm_nn, ((k as u32) + 255) / 256, ((m as u32) + 15) / 16, 1, 256, 1, 1, 0, &mut ps_dx);
+        }
+        let mut dx = vec![0.0f32; m * k];
+        let _ = dev.raw_d2h_async(dx.as_mut_ptr() as *mut _, self.d_buf_c, m * k * 4);
+        dev.raw_stream_sync()?;
+        Ok(dx)
     }
 
     unsafe fn linear_fwd(&self, dev: &dyn StreamGpuDevice, x: &[f32], p: &ParamOptBuf, m: usize) -> Result<Vec<f32>, String> {
@@ -1235,9 +1717,11 @@ impl GpuTrainKernels {
                 let mut mi = m as i32;
                 let mut ni = cn as i32;
                 let mut ki = k as i32;
-                let mut ps: [*mut c_void; 6] = [
+                let (mut sc1, mut acc0) = (1.0f32, 0i32);
+                let mut ps: [*mut c_void; 8] = [
                     &mut ap as *mut _ as *mut _, &mut bp as *mut _ as *mut _, &mut cp as *mut _ as *mut _,
                     &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+                    &mut sc1 as *mut _ as *mut _, &mut acc0 as *mut _ as *mut _,
                 ];
                 let _ = dev.raw_launch(self.gemm_nt, ((cn as u32) + 3) / 4, ((m as u32) + 15) / 16, 1, 128, 1, 1, 0, &mut ps);
                 for i in 0..m {
@@ -1258,9 +1742,11 @@ impl GpuTrainKernels {
         let mut mi = m as i32;
         let mut ni = n as i32;
         let mut ki = k as i32;
-        let mut ps: [*mut c_void; 6] = [
+        let (mut sc1, mut acc0) = (1.0f32, 0i32);
+        let mut ps: [*mut c_void; 8] = [
             &mut ap as *mut _ as *mut _, &mut bp as *mut _ as *mut _, &mut cp as *mut _ as *mut _,
             &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+            &mut sc1 as *mut _ as *mut _, &mut acc0 as *mut _ as *mut _,
         ];
         let _ = dev.raw_launch(self.gemm_nt, ((n as u32) + 3) / 4, ((m as u32) + 15) / 16, 1, 128, 1, 1, 0, &mut ps);
         let mut out = vec![0.0f32; m * n];
@@ -1335,22 +1821,23 @@ impl GpuTrainKernels {
                 let mut mi = m as i32;
                 let mut ni = cn as i32;
                 let mut ki = k as i32;
+                let mut sc1 = 1.0f32;
                 let mut acc_dx = i32::from(ci > 0);
-                let mut ps1: [*mut c_void; 7] = [
+                let mut ps1: [*mut c_void; 8] = [
                     &mut dyp as *mut _ as *mut _, &mut wp as *mut _ as *mut _, &mut dxp as *mut _ as *mut _,
                     &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
-                    &mut acc_dx as *mut _ as *mut _,
+                    &mut sc1 as *mut _ as *mut _, &mut acc_dx as *mut _ as *mut _,
                 ];
-                let _ = dev.raw_launch(self.gemm_nn, ((k as u32) + 255) / 256, m as u32, 1, 256, 1, 1, 0, &mut ps1);
+                let _ = dev.raw_launch(self.gemm_nn, ((k as u32) + 255) / 256, ((m as u32) + 15) / 16, 1, 256, 1, 1, 0, &mut ps1);
                 if let Some(dw) = host_dw.as_mut() {
                     let d_dw = self.d_buf_d;
                     let mut xp = d_x;
                     let mut dwp = d_dw;
                     let mut acc_dw = 0i32;
-                    let mut ps2: [*mut c_void; 7] = [
+                    let mut ps2: [*mut c_void; 8] = [
                         &mut dyp as *mut _ as *mut _, &mut xp as *mut _ as *mut _, &mut dwp as *mut _ as *mut _,
                         &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
-                        &mut acc_dw as *mut _ as *mut _,
+                        &mut sc1 as *mut _ as *mut _, &mut acc_dw as *mut _ as *mut _,
                     ];
                     let _ = dev.raw_launch(self.gemm_tn, ((k as u32) + 255) / 256, cn as u32, 1, 256, 1, 1, 0, &mut ps2);
                     let _ = dev.raw_d2h_async(
@@ -1376,22 +1863,23 @@ impl GpuTrainKernels {
         let mut mi = m as i32;
         let mut ni = n as i32;
         let mut ki = k as i32;
+        let mut sc1 = 1.0f32;
         let mut acc_dx = 0i32;
-        let mut ps1: [*mut c_void; 7] = [
+        let mut ps1: [*mut c_void; 8] = [
             &mut dyp as *mut _ as *mut _, &mut wp as *mut _ as *mut _, &mut dxp as *mut _ as *mut _,
             &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
-            &mut acc_dx as *mut _ as *mut _,
+            &mut sc1 as *mut _ as *mut _, &mut acc_dx as *mut _ as *mut _,
         ];
-        let _ = dev.raw_launch(self.gemm_nn, ((k as u32) + 255) / 256, m as u32, 1, 256, 1, 1, 0, &mut ps1);
+        let _ = dev.raw_launch(self.gemm_nn, ((k as u32) + 255) / 256, ((m as u32) + 15) / 16, 1, 256, 1, 1, 0, &mut ps1);
 
         if compute_dw {
             let mut xp = d_x;
             let mut dwp = p.d_dw_f32;
             let mut acc_dw = 1i32;
-            let mut ps2: [*mut c_void; 7] = [
+            let mut ps2: [*mut c_void; 8] = [
                 &mut dyp as *mut _ as *mut _, &mut xp as *mut _ as *mut _, &mut dwp as *mut _ as *mut _,
                 &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
-                &mut acc_dw as *mut _ as *mut _,
+                &mut sc1 as *mut _ as *mut _, &mut acc_dw as *mut _ as *mut _,
             ];
             let _ = dev.raw_launch(self.gemm_tn, ((k as u32) + 255) / 256, n as u32, 1, 256, 1, 1, 0, &mut ps2);
         }
@@ -1690,6 +2178,256 @@ fn mat_bwd_cpu(x: &[f32], dy: &[f32], w: &[f32], dw: &mut [f32], m: usize, n: us
     dx
 }
 
+fn q8_mat_fwd_cpu(x: &[f32], q8_bytes: &[u8], m: usize, rows: usize, cols: usize) -> Vec<f32> {
+    let mut y = vec![0.0f32; m * rows];
+    if m == 0 || rows == 0 || cols == 0 || q8_bytes.is_empty() {
+        return y;
+    }
+    let nb = cols / 32;
+    let row_b = nb * 34;
+    let n_thr = trainer_threads(m * rows * cols);
+    let dot_row = |xr: &[f32], wr: &[u8]| -> f32 {
+        let mut acc = 0.0f32;
+        for b in 0..nb {
+            let blk = &wr[b * 34..b * 34 + 34];
+            let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+            let xb = &xr[b * 32..b * 32 + 32];
+            let mut bsum = 0.0f32;
+            for j in 0..32 {
+                bsum += xb[j] * ((blk[2 + j] as i8) as f32);
+            }
+            acc += bsum * d;
+        }
+        acc
+    };
+    if n_thr <= 1 || rows < n_thr * 2 {
+        for mi in 0..m {
+            let xr = &x[mi * cols..(mi + 1) * cols];
+            for r in 0..rows {
+                y[mi * rows + r] = dot_row(xr, &q8_bytes[r * row_b..(r + 1) * row_b]);
+            }
+        }
+        return y;
+    }
+    if m == 1 {
+        let chunk = rows.div_ceil(n_thr);
+        std::thread::scope(|sc| {
+            for (ci, yc) in y.chunks_mut(chunk).enumerate() {
+                let r0 = ci * chunk;
+                sc.spawn(move || {
+                    for (off, dst) in yc.iter_mut().enumerate() {
+                        let r = r0 + off;
+                        *dst = dot_row(x, &q8_bytes[r * row_b..(r + 1) * row_b]);
+                    }
+                });
+            }
+        });
+    } else {
+        let chunk_r = rows.div_ceil(n_thr);
+        let y_ptr = y.as_mut_ptr() as usize;
+        std::thread::scope(|sc| {
+            for ti in 0..n_thr {
+                let r0 = ti * chunk_r;
+                let r1 = (r0 + chunk_r).min(rows);
+                if r0 >= r1 { continue; }
+                sc.spawn(move || {
+                    for mi in 0..m {
+                        let xr = &x[mi * cols..(mi + 1) * cols];
+                        for r in r0..r1 {
+                            let val = dot_row(xr, &q8_bytes[r * row_b..(r + 1) * row_b]);
+                            unsafe { *(y_ptr as *mut f32).add(mi * rows + r) = val; }
+                        }
+                    }
+                });
+            }
+        });
+    }
+    y
+}
+
+fn q8_mat_bwd_dx_cpu(dy: &[f32], q8_bytes: &[u8], m: usize, rows: usize, cols: usize) -> Vec<f32> {
+    let mut dx = vec![0.0f32; m * cols];
+    if m == 0 || rows == 0 || cols == 0 || q8_bytes.is_empty() {
+        return dx;
+    }
+    let nb = cols / 32;
+    let row_b = nb * 34;
+    let n_thr = trainer_threads(m * rows * cols).min(nb.max(1));
+    if n_thr <= 1 {
+        for mi in 0..m {
+            let dyr = &dy[mi * rows..(mi + 1) * rows];
+            let dxr = &mut dx[mi * cols..(mi + 1) * cols];
+            for r in 0..rows {
+                let dy_v = dyr[r];
+                if dy_v == 0.0 { continue; }
+                let wr = &q8_bytes[r * row_b..(r + 1) * row_b];
+                for b in 0..nb {
+                    let blk = &wr[b * 34..b * 34 + 34];
+                    let sc = dy_v * f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                    let dst = &mut dxr[b * 32..b * 32 + 32];
+                    for j in 0..32 {
+                        dst[j] += sc * ((blk[2 + j] as i8) as f32);
+                    }
+                }
+            }
+        }
+        return dx;
+    }
+    let chunk_b = nb.div_ceil(n_thr);
+    let dx_ptr = dx.as_mut_ptr() as usize;
+    std::thread::scope(|sc| {
+        for ti in 0..n_thr {
+            let b0 = ti * chunk_b;
+            let b1 = (b0 + chunk_b).min(nb);
+            if b0 >= b1 { continue; }
+            sc.spawn(move || {
+                for mi in 0..m {
+                    let dyr = &dy[mi * rows..(mi + 1) * rows];
+                    for r in 0..rows {
+                        let dy_v = dyr[r];
+                        if dy_v == 0.0 { continue; }
+                        let wr = &q8_bytes[r * row_b..(r + 1) * row_b];
+                        for b in b0..b1 {
+                            let blk = &wr[b * 34..b * 34 + 34];
+                            let s_val = dy_v * f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                            unsafe {
+                                let dst = (dx_ptr as *mut f32).add(mi * cols + b * 32);
+                                for j in 0..32 {
+                                    *dst.add(j) += s_val * ((blk[2 + j] as i8) as f32);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    dx
+}
+
+fn kaiming_lora_a(rank: usize, cols: usize, seed: u64) -> Vec<f32> {
+    let bound = 1.0 / (cols.max(1) as f32).sqrt();
+    let mut st = seed ^ 0x9e37_79b9_7f4a_7c15u64;
+    if st == 0 { st = 0x2545_f491_4f6c_dd1d; }
+    let mut out = Vec::with_capacity(rank * cols);
+    for _ in 0..(rank * cols) {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        let u = ((st >> 40) as f32) / ((1u32 << 24) as f32);
+        out.push((2.0 * u - 1.0) * bound);
+    }
+    out
+}
+
+fn orthonormalize_rows_mgs(mat: &mut [f32], r: usize, dim: usize) {
+    for i in 0..r {
+        for j in 0..i {
+            let mut dot = 0.0f64;
+            for k in 0..dim {
+                dot += (mat[i * dim + k] as f64) * (mat[j * dim + k] as f64);
+            }
+            let d32 = dot as f32;
+            for k in 0..dim {
+                mat[i * dim + k] -= d32 * mat[j * dim + k];
+            }
+        }
+        let mut n2 = 0.0f64;
+        for k in 0..dim {
+            let v = mat[i * dim + k] as f64;
+            n2 += v * v;
+        }
+        let norm = n2.sqrt();
+        if norm > 1e-12 {
+            let inv = (1.0 / norm) as f32;
+            for k in 0..dim { mat[i * dim + k] *= inv; }
+        } else {
+            for k in 0..dim { mat[i * dim + k] = if k == (i % dim.max(1)) { 1.0 } else { 0.0 }; }
+        }
+    }
+}
+
+fn factorize_low_rank_warmstart(residual: &[f32], rows: usize, cols: usize, rank: usize, lora_scale: f32) -> (Vec<f32>, Vec<f32>) {
+    let r = rank.min(rows).min(cols);
+    if r == 0 || rows == 0 || cols == 0 {
+        return (vec![0.0; rank * cols], vec![0.0; rows * rank]);
+    }
+    let mut q = kaiming_lora_a(r, rows, 0x5eed_cafe_1234_5678);
+    orthonormalize_rows_mgs(&mut q, r, rows);
+    let mut u = vec![0.0f32; r * cols];
+    let mut s_mat = vec![0.0f32; rows * r];
+    for it in 0..2 {
+        u.fill(0.0);
+        for qi in 0..r {
+            let qr = &q[qi * rows..(qi + 1) * rows];
+            let ur = &mut u[qi * cols..(qi + 1) * cols];
+            for row in 0..rows {
+                let qv = qr[row];
+                if qv == 0.0 { continue; }
+                let rr = &residual[row * cols..(row + 1) * cols];
+                for c in 0..cols { ur[c] += qv * rr[c]; }
+            }
+        }
+        orthonormalize_rows_mgs(&mut u, r, cols);
+        s_mat = mat_fwd_cpu(residual, &u, rows, r, cols);
+        if it == 0 {
+            for qi in 0..r {
+                for row in 0..rows { q[qi * rows + row] = s_mat[row * r + qi]; }
+            }
+            orthonormalize_rows_mgs(&mut q, r, rows);
+        }
+    }
+    let sc = lora_scale.abs().max(1e-6);
+    let mut a_out = vec![0.0f32; rank * cols];
+    let mut b_out = vec![0.0f32; rows * rank];
+    for i in 0..r {
+        let mut n2 = 0.0f64;
+        for row in 0..rows {
+            let v = s_mat[row * r + i] as f64;
+            n2 += v * v;
+        }
+        let sigma = n2.sqrt() as f32;
+        if sigma > 1e-8 {
+            let a_mul = (sigma / sc).sqrt();
+            let b_mul = 1.0 / (sigma * sc).sqrt();
+            for c in 0..cols { a_out[i * cols + c] = u[i * cols + c] * a_mul; }
+            for row in 0..rows { b_out[row * rank + i] = s_mat[row * r + i] * b_mul; }
+        } else {
+            let fb = kaiming_lora_a(1, cols, 0x7777_0000 + i as u64);
+            a_out[i * cols..(i + 1) * cols].copy_from_slice(&fb);
+        }
+    }
+    for i in r..rank {
+        let fb = kaiming_lora_a(1, cols, 0x8888_0000 + i as u64);
+        a_out[i * cols..(i + 1) * cols].copy_from_slice(&fb);
+    }
+    (a_out, b_out)
+}
+
+pub fn estimate_no_tail_lse(top32_logits: &[f32; FRMT_TOP_K], n_tail: usize) -> Option<f32> {
+    if n_tail == 0 { return None; }
+    let mut z_top = f32::NEG_INFINITY;
+    let mut z_bot = f32::INFINITY;
+    let mut valid = 0usize;
+    for &z in top32_logits {
+        if z.is_finite() && z > -1.0e8 {
+            if z > z_top { z_top = z; }
+            if z < z_bot { z_bot = z; }
+            valid += 1;
+        }
+    }
+    if valid == 0 { return None; }
+    let span = ((z_top - z_bot).max(0.0)) as f64;
+    let k_ref = (valid.max(2) as f64).ln();
+    let beta = (1.0 + span / k_ref).clamp(1.25, 6.0);
+    let k0 = FRMT_TOP_K as f64;
+    let r_start = k0 + 0.5;
+    let r_end = k0 + 0.5 + (n_tail as f64);
+    let c_tail = (k0 / (beta - 1.0)) * ((k0 / r_start).powf(beta - 1.0) - (k0 / r_end).powf(beta - 1.0));
+    let c_clamped = c_tail.clamp(1.0e-4, n_tail as f64);
+    Some(((z_bot as f64) + c_clamped.ln()) as f32)
+}
+
 #[derive(Clone, Debug)]
 pub struct TrainMetrics {
     pub steps_done: usize,
@@ -1698,13 +2436,14 @@ pub struct TrainMetrics {
     pub val_kl: f32,
     pub tau_sim: f32,
     pub elapsed_s: f64,
-    /// Wall time in optimizer steps only (excludes the two val evals,
-    /// which otherwise inflate per-step time on short cycles).
     pub train_s: f64,
     pub eval_s: f64,
     pub preempted: bool,
     pub used_gpu: bool,
     pub gpu_adamw: bool,
+    pub q8_lora: bool,
+    pub trainable_params: usize,
+    pub frozen_q8_bytes: usize,
     pub micro_batch: usize,
 }
 
@@ -1814,6 +2553,7 @@ impl BlockCache {
 pub struct HybridCpuGpuTrainer {
     pub cfg: AutoMtpConfig,
     pub arch_str: String,
+    #[allow(dead_code)]
     pub cpu_pool: Arc<CpuPool>,
     params: Vec<ParamOptBuf>,
     // Index map into `params`:
@@ -1825,6 +2565,8 @@ pub struct HybridCpuGpuTrainer {
     idx_kn: Option<usize>,
     idx_pan: Option<usize>,
     idx_pfn: Option<usize>,
+    q8_adapters: Vec<Q8LoraAdapter>,
+    pub q8_lora_active: bool,
     base_gguf: Arc<GgufModelFile>,
     vocab_size: usize,
     out_tensor_name: String,
@@ -1833,20 +2575,44 @@ pub struct HybridCpuGpuTrainer {
     gpu_k: Option<GpuTrainKernels>,
     force_cpu: bool,
     pub use_gpu: bool,
-    /// True when every linear param has resident optimizer buffers and
-    /// the GPU AdamW path is active. False = CPU optimizer fallback.
     pub gpu_adamw: bool,
-    /// Host linear weights are stale vs the resident GPU master weights.
     resident_dirty: bool,
     micro_batch: usize,
 }
 
 impl HybridCpuGpuTrainer {
-    fn gpu_linear_param_indices(&self) -> Vec<usize> {
-        let mut idxs = vec![2usize, 4, 5, 6, 7, 9, 10, 11];
-        if let Some(ig) = self.idx_ag {
-            idxs.push(ig);
+    fn find_adapter_idx(&self, slot_idx: usize) -> Option<usize> {
+        self.q8_adapters.iter().position(|a| a.slot_idx == slot_idx)
+    }
+
+    fn linear_shape(&self, p_idx: usize) -> (usize, usize) {
+        if let Some(ai) = self.find_adapter_idx(p_idx) {
+            (self.q8_adapters[ai].cols, self.q8_adapters[ai].rows)
+        } else {
+            (self.params[p_idx].cols, self.params[p_idx].rows)
         }
+    }
+
+    pub fn trainable_param_count(&self) -> usize {
+        self.params.iter().map(|p| p.w.len()).sum()
+    }
+
+    pub fn frozen_q8_bytes(&self) -> usize {
+        self.q8_adapters.iter().map(|a| a.q8_bytes.len()).sum()
+    }
+
+    fn gpu_linear_param_indices(&self) -> Vec<usize> {
+        if !self.q8_adapters.is_empty() {
+            let mut idxs = vec![5usize, 6];
+            for ad in &self.q8_adapters {
+                if let Some(di) = ad.diag_idx { idxs.push(di); }
+                idxs.push(ad.lora_a_idx);
+                idxs.push(ad.lora_b_idx);
+            }
+            return idxs;
+        }
+        let mut idxs = vec![2usize, 4, 5, 6, 7, 9, 10, 11];
+        if let Some(ig) = self.idx_ag { idxs.push(ig); }
         idxs
     }
 
@@ -1877,6 +2643,16 @@ impl HybridCpuGpuTrainer {
         force_cpu: bool,
         n_threads: usize,
     ) -> Result<Self, String> {
+        Self::from_model_with_q8_lora(model, init_sidecar_path, force_cpu, n_threads, None)
+    }
+
+    pub fn from_model_with_q8_lora(
+        model: &Model,
+        init_sidecar_path: &Path,
+        force_cpu: bool,
+        n_threads: usize,
+        q8_lora_override: Option<Q8LoraConfig>,
+    ) -> Result<Self, String> {
         let g_side = GgufModelFile::open(init_sidecar_path)?;
         let cfg = AutoMtpConfig::from_base_and_sidecar(&model.cfg, &g_side)?;
         let w = AutoMtpWeights::from_gguf(&g_side, &cfg)?;
@@ -1884,233 +2660,286 @@ impl HybridCpuGpuTrainer {
         let q_dim = cfg.q_dim();
         let kv_dim = cfg.kv_dim();
         let ff = cfg.ffn_dim;
+        let mb = micro_batch_rows();
+        let max_dim = d.max(ff).max(q_dim).max(16);
+        let buf_elems_est = (max_dim * 4 * mb.max(16)).max(65_536);
+        let base_scratch_est = 5 * buf_elems_est * 4;
 
-        let mut params = vec![
-            ParamOptBuf::new("tap_norms", true, 3 * d, 1, w.tap_norms),
-            ParamOptBuf::new("enorm", true, d, 1, w.enorm),
-            ParamOptBuf::new("eh_proj", true, 4 * d, d, w.eh_proj),
-            ParamOptBuf::new("attn_norm", false, d, 1, w.attn_norm),
-            ParamOptBuf::new("wq", false, d, q_dim, w.wq),
-            ParamOptBuf::new("wk", false, d, kv_dim, w.wk),
-            ParamOptBuf::new("wv", false, d, kv_dim, w.wv),
-            ParamOptBuf::new("wo", false, q_dim, d, w.wo),
-            ParamOptBuf::new("ffn_norm", false, d, 1, w.ffn_norm),
-            ParamOptBuf::new("w_gate", false, d, ff, w.w_gate),
-            ParamOptBuf::new("w_up", false, d, ff, w.w_up),
-            ParamOptBuf::new("w_down", false, ff, d, w.w_down),
-            ParamOptBuf::new("head_norm", true, d, 1, w.head_norm),
-        ];
-        let idx_ag = w.w_attn_gate.map(|v| {
-            let i = params.len();
-            params.push(ParamOptBuf::new("w_attn_gate", false, d, q_dim, v));
-            i
+        let dev_opt = if !force_cpu {
+            model.engine.gpu.as_ref().and_then(|g| g.as_stream_device())
+        } else {
+            None
+        };
+
+        let eligible = q8_lora_eligible(&cfg);
+        let full_linear_elems = 4 * d * d + q_dim * d + 2 * kv_dim * d + d * q_dim + 3 * ff * d
+            + w.w_attn_gate.as_ref().map(|v| v.len()).unwrap_or(0);
+        let full_resident_need = full_linear_elems * 20;
+        let reserve_q8 = 192usize * 1024 * 1024;
+        let reserve_full = 256usize * 1024 * 1024;
+        let avail_budget_q8 = dev_opt
+            .map(|dv| {
+                std::env::var("FERRUM_AUTO_MTP_RESIDENT_MB")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .map(|mb| (mb * 1024 * 1024).saturating_sub(base_scratch_est))
+                    .unwrap_or_else(|| (dv.free_vram() as usize).saturating_sub(reserve_q8 + base_scratch_est))
+            })
+            .unwrap_or(usize::MAX);
+        let avail_budget_full = dev_opt
+            .map(|dv| {
+                std::env::var("FERRUM_AUTO_MTP_RESIDENT_MB")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .map(|mb| (mb * 1024 * 1024).saturating_sub(base_scratch_est + 64 * 1024 * 1024))
+                    .unwrap_or_else(|| (dv.free_vram() as usize).saturating_sub(reserve_full))
+            })
+            .unwrap_or(usize::MAX);
+
+        let env_mode = std::env::var("FERRUM_AUTO_MTP_Q8_LORA").ok();
+        let mut qcfg = q8_lora_override.unwrap_or_else(|| {
+            let mut c = Q8LoraConfig::from_env_defaults();
+            c.enabled = match env_mode.as_deref() {
+                Some("1") | Some("true") | Some("TRUE") | Some("on") | Some("force") => true,
+                Some("0") | Some("false") | Some("FALSE") | Some("off") => false,
+                _ => dev_opt.is_some() && full_resident_need > avail_budget_full,
+            };
+            c
         });
-        let idx_qn = w.q_norm.map(|v| {
-            let i = params.len();
-            params.push(ParamOptBuf::new("q_norm", false, cfg.head_dim, 1, v));
-            i
-        });
-        let idx_kn = w.k_norm.map(|v| {
-            let i = params.len();
-            params.push(ParamOptBuf::new("k_norm", false, cfg.head_dim, 1, v));
-            i
-        });
-        let idx_pan = w.post_attn_norm.map(|v| {
-            let i = params.len();
-            params.push(ParamOptBuf::new("post_attn_norm", false, d, 1, v));
-            i
-        });
-        let idx_pfn = w.post_ffn_norm.map(|v| {
-            let i = params.len();
-            params.push(ParamOptBuf::new("post_ffn_norm", false, d, 1, v));
-            i
-        });
+        if !eligible { qcfg.enabled = false; }
+
+        let raw_q8_or_encode = |suffix: &str, f32_data: &[f32], cols: usize, rows: usize| -> Vec<u8> {
+            let nm = format!("blk.{}.{}", cfg.base_layers, suffix);
+            if let Some(ti) = g_side.tensors.get(&nm) {
+                if ti.qtype == GgmlType::Q8_0 && ti.n_elements() == rows * cols {
+                    let raw = g_side.tensor_bytes(ti);
+                    if raw.len() == rows * (cols / 32) * 34 {
+                        return raw.to_vec();
+                    }
+                }
+            }
+            encode_q8_0_matrix(f32_data, cols, rows)
+        };
+
+        let mut params: Vec<ParamOptBuf>;
+        let idx_ag: Option<usize>;
+        let idx_qn: Option<usize>;
+        let idx_kn: Option<usize>;
+        let idx_pan: Option<usize>;
+        let idx_pfn: Option<usize>;
+        let mut q8_adapters: Vec<Q8LoraAdapter> = Vec::new();
+
+        if qcfg.enabled {
+            let mut eh_diag = vec![0.0f32; 4 * d];
+            let mut eh_res = w.eh_proj;
+            for t in 0..4 {
+                for r in 0..d {
+                    let idx = r * (4 * d) + t * d + r;
+                    eh_diag[t * d + r] = eh_res[idx];
+                    eh_res[idx] = 0.0;
+                }
+            }
+            let has_offdiag = eh_res.iter().fold(0.0f32, |mx, &v| mx.max(v.abs())) > 1.0e-6;
+            let has_ag = w.w_attn_gate.is_some();
+            let (q8_with_eh, _, adam_with_eh) = q8_lora_footprint(
+                &cfg, has_ag, true, w.q_norm.is_some(), w.k_norm.is_some(),
+                w.post_attn_norm.is_some(), w.post_ffn_norm.is_some(), qcfg.eh_rank, qcfg.lora_rank,
+            );
+            let keep_eh_q8 = has_offdiag && (q8_with_eh + adam_with_eh <= avail_budget_q8);
+            let (eh_rank, lora_rank) = if dev_opt.is_some() {
+                fit_q8_lora_ranks_to_budget(&cfg, has_ag, keep_eh_q8, qcfg.eh_rank, qcfg.lora_rank, avail_budget_q8)
+            } else {
+                (qcfg.eh_rank.min(d), qcfg.lora_rank.min(d.min(ff).min(q_dim)))
+            };
+
+            params = vec![
+                ParamOptBuf::new("tap_norms", true, 3 * d, 1, w.tap_norms),
+                ParamOptBuf::new("enorm", true, d, 1, w.enorm),
+                ParamOptBuf::placeholder("eh_proj", true),
+                ParamOptBuf::new("attn_norm", false, d, 1, w.attn_norm),
+                ParamOptBuf::placeholder("wq", false),
+                ParamOptBuf::new("wk", false, d, kv_dim, w.wk),
+                ParamOptBuf::new("wv", false, d, kv_dim, w.wv),
+                ParamOptBuf::placeholder("wo", false),
+                ParamOptBuf::new("ffn_norm", false, d, 1, w.ffn_norm),
+                ParamOptBuf::placeholder("w_gate", false),
+                ParamOptBuf::placeholder("w_up", false),
+                ParamOptBuf::placeholder("w_down", false),
+                ParamOptBuf::new("head_norm", true, d, 1, w.head_norm),
+            ];
+            let ag_vec = w.w_attn_gate;
+            idx_ag = ag_vec.as_ref().map(|_| {
+                let i = params.len();
+                params.push(ParamOptBuf::placeholder("w_attn_gate", false));
+                i
+            });
+            idx_qn = w.q_norm.map(|v| { let i = params.len(); params.push(ParamOptBuf::new("q_norm", false, cfg.head_dim, 1, v)); i });
+            idx_kn = w.k_norm.map(|v| { let i = params.len(); params.push(ParamOptBuf::new("k_norm", false, cfg.head_dim, 1, v)); i });
+            idx_pan = w.post_attn_norm.map(|v| { let i = params.len(); params.push(ParamOptBuf::new("post_attn_norm", false, d, 1, v)); i });
+            idx_pfn = w.post_ffn_norm.map(|v| { let i = params.len(); params.push(ParamOptBuf::new("post_ffn_norm", false, d, 1, v)); i });
+
+            let lora_scale = 1.0f32;
+            let diag_idx = params.len();
+            params.push(ParamOptBuf::new_with_lr("eh_diag", true, 1.0, 4 * d, 1, eh_diag));
+            let (eh_q8, eh_a_init, eh_b_init) = if keep_eh_q8 {
+                (encode_q8_0_matrix(&eh_res, 4 * d, d), kaiming_lora_a(eh_rank, 4 * d, 0x1002), vec![0.0f32; d * eh_rank])
+            } else if has_offdiag {
+                let (a_ws, b_ws) = factorize_low_rank_warmstart(&eh_res, d, 4 * d, eh_rank, lora_scale);
+                (Vec::new(), a_ws, b_ws)
+            } else {
+                (Vec::new(), kaiming_lora_a(eh_rank, 4 * d, 0x1002), vec![0.0f32; d * eh_rank])
+            };
+            let eh_a_idx = params.len();
+            params.push(ParamOptBuf::new_with_lr("eh_lora_a", true, 1.0, 4 * d, eh_rank, eh_a_init));
+            let eh_b_idx = params.len();
+            params.push(ParamOptBuf::new_with_lr("eh_lora_b", true, 1.0, eh_rank, d, eh_b_init));
+            q8_adapters.push(Q8LoraAdapter {
+                slot_idx: 2, cols: 4 * d, rows: d, q8_bytes: eh_q8, d_w_q8: std::ptr::null_mut(),
+                diag_idx: Some(diag_idx), lora_a_idx: eh_a_idx, lora_b_idx: eh_b_idx, rank: eh_rank, lora_scale,
+            });
+
+            let mut add_donor_lora = |slot: usize, tag: &str, suffix: &str, cols: usize, rows: usize, f32_w: &[f32], seed: u64| {
+                let q8 = raw_q8_or_encode(suffix, f32_w, cols, rows);
+                let ia = params.len();
+                params.push(ParamOptBuf::new_with_lr(&format!("{}_lora_a", tag), false, 0.5, cols, lora_rank, kaiming_lora_a(lora_rank, cols, seed)));
+                let ib = params.len();
+                params.push(ParamOptBuf::new_with_lr(&format!("{}_lora_b", tag), false, 0.5, lora_rank, rows, vec![0.0f32; rows * lora_rank]));
+                q8_adapters.push(Q8LoraAdapter {
+                    slot_idx: slot, cols, rows, q8_bytes: q8, d_w_q8: std::ptr::null_mut(),
+                    diag_idx: None, lora_a_idx: ia, lora_b_idx: ib, rank: lora_rank, lora_scale,
+                });
+            };
+            add_donor_lora(4, "wq", "attn_q.weight", d, q_dim, &w.wq, 0x1004);
+            add_donor_lora(7, "wo", "attn_output.weight", q_dim, d, &w.wo, 0x1007);
+            add_donor_lora(9, "w_gate", "ffn_gate.weight", d, ff, &w.w_gate, 0x1009);
+            add_donor_lora(10, "w_up", "ffn_up.weight", d, ff, &w.w_up, 0x1010);
+            add_donor_lora(11, "w_down", "ffn_down.weight", ff, d, &w.w_down, 0x1011);
+            if let (Some(ig), Some(ref ag_w)) = (idx_ag, &ag_vec) {
+                add_donor_lora(ig, "w_attn_gate", "attn_gate.weight", d, q_dim, ag_w, 0x1013);
+            }
+        } else {
+            params = vec![
+                ParamOptBuf::new("tap_norms", true, 3 * d, 1, w.tap_norms),
+                ParamOptBuf::new("enorm", true, d, 1, w.enorm),
+                ParamOptBuf::new("eh_proj", true, 4 * d, d, w.eh_proj),
+                ParamOptBuf::new("attn_norm", false, d, 1, w.attn_norm),
+                ParamOptBuf::new("wq", false, d, q_dim, w.wq),
+                ParamOptBuf::new("wk", false, d, kv_dim, w.wk),
+                ParamOptBuf::new("wv", false, d, kv_dim, w.wv),
+                ParamOptBuf::new("wo", false, q_dim, d, w.wo),
+                ParamOptBuf::new("ffn_norm", false, d, 1, w.ffn_norm),
+                ParamOptBuf::new("w_gate", false, d, ff, w.w_gate),
+                ParamOptBuf::new("w_up", false, d, ff, w.w_up),
+                ParamOptBuf::new("w_down", false, ff, d, w.w_down),
+                ParamOptBuf::new("head_norm", true, d, 1, w.head_norm),
+            ];
+            idx_ag = w.w_attn_gate.map(|v| { let i = params.len(); params.push(ParamOptBuf::new("w_attn_gate", false, d, q_dim, v)); i });
+            idx_qn = w.q_norm.map(|v| { let i = params.len(); params.push(ParamOptBuf::new("q_norm", false, cfg.head_dim, 1, v)); i });
+            idx_kn = w.k_norm.map(|v| { let i = params.len(); params.push(ParamOptBuf::new("k_norm", false, cfg.head_dim, 1, v)); i });
+            idx_pan = w.post_attn_norm.map(|v| { let i = params.len(); params.push(ParamOptBuf::new("post_attn_norm", false, d, 1, v)); i });
+            idx_pfn = w.post_ffn_norm.map(|v| { let i = params.len(); params.push(ParamOptBuf::new("post_ffn_norm", false, d, 1, v)); i });
+        }
 
         let out_tensor_name = if model.gguf.tensors.contains_key("output.weight") {
             "output.weight".to_string()
         } else {
             "token_embd.weight".to_string()
         };
-
-        let mut gpu_k = None;
-        let mut use_gpu = false;
-        let mut gpu_adamw = false;
-        if !force_cpu {
-            if let Some(dev) = model.engine.gpu.as_ref().and_then(|g| g.as_stream_device()) {
-                let max_dim = cfg.n_embd.max(cfg.ffn_dim).max(cfg.q_dim()).max(16);
-                match GpuTrainKernels::compile(dev, max_dim, micro_batch_rows()) {
-                    Ok(k) => {
-                        let mut gpu_idxs = vec![2usize, 4, 5, 6, 7, 9, 10, 11];
-                        if let Some(ig) = idx_ag {
-                            gpu_idxs.push(ig);
-                        }
-                        // Budget-bounded degradation, never all-or-nothing:
-                        // a Glimmer-scale sidecar (~410M linear params)
-                        // needs ~820MiB of FP16 mirrors + ~1.6GiB of FP32
-                        // grads, which cannot fit next to the base model
-                        // (~0.7GiB free per GPU at TP=2). Mirrors that fit
-                        // the free-VRAM budget stay resident (largest
-                        // first); the rest stream through the bounded
-                        // scratch buffer. Resident AdamW (grad + master +
-                        // m/v + anchor, ~18B/param beyond the mirror) is
-                        // allocated only from what budget remains.
-                        let reserve = 256usize * 1024 * 1024;
-                        let scratch_bytes = 5 * k.buf_elems * 4 + k.w_stream_elems * 2;
-                        let mut budget = std::env::var("FERRUM_AUTO_MTP_RESIDENT_MB")
-                            .ok()
-                            .and_then(|v| v.parse::<usize>().ok())
-                            .map(|mb| (mb * 1024 * 1024).saturating_sub(scratch_bytes))
-                            .unwrap_or_else(|| {
-                                (dev.free_vram() as usize).saturating_sub(reserve)
-                            });
-                        let mirror_sizes: Vec<usize> =
-                            gpu_idxs.iter().map(|&pi| params[pi].gpu_mirror_bytes()).collect();
-                        let mirror_plan = residency_plan(&mirror_sizes, budget);
-                        let mut mirror_n = 0usize;
-                        for (j, &pi) in gpu_idxs.iter().enumerate() {
-                            if mirror_plan[j] && params[pi].alloc_gpu_mirror(dev).is_ok() {
-                                budget = budget.saturating_sub(mirror_sizes[j]);
-                                mirror_n += 1;
-                            }
-                        }
-                        if gpu_adamw_enabled() {
-                            let mut by_size: Vec<usize> = gpu_idxs
-                                .iter()
-                                .copied()
-                                .filter(|&pi| !params[pi].d_w_f16.is_null())
-                                .collect();
-                            by_size.sort_by_key(|&pi| std::cmp::Reverse(params[pi].w.len()));
-                            let mut resident_n = 0usize;
-                            for &pi in &by_size {
-                                let need = params[pi].resident_bytes();
-                                if need > budget {
-                                    continue;
-                                }
-                                if params[pi].alloc_gpu_grad(dev).is_ok()
-                                    && params[pi].alloc_gpu_resident(dev).is_ok()
-                                {
-                                    budget -= need;
-                                    resident_n += 1;
-                                } else {
-                                    // Partial failure: drop grad/resident,
-                                    // keep the mirror (host-grad path).
-                                    params[pi].free_gpu_resident(dev);
-                                    if !params[pi].d_dw_f32.is_null() {
-                                        dev.set_device_active();
-                                        dev.raw_free_dev(params[pi].d_dw_f32);
-                                        params[pi].d_dw_f32 = std::ptr::null_mut();
-                                    }
-                                }
-                            }
-                            gpu_adamw = resident_n > 0;
-                            if resident_n > 0 {
-                                eprintln!(
-                                    "auto-mtp trainer: GPU-resident AdamW {}/{} linear params",
-                                    resident_n,
-                                    gpu_idxs.len()
-                                );
-                            }
-                        }
-                        let streaming_n = gpu_idxs.len() - mirror_n;
-                        if mirror_n > 0 || !k.d_w_stream.is_null() {
-                            eprintln!(
-                                "auto-mtp trainer: GPU fwd/bwd active, {}/{} mirrors resident, {} streaming ({} MiB stream scratch)",
-                                mirror_n,
-                                gpu_idxs.len(),
-                                streaming_n,
-                                k.w_stream_elems * 2 / 1048576
-                            );
-                            gpu_k = Some(k);
-                            use_gpu = true;
-                        } else {
-                            eprintln!("auto-mtp trainer: no mirror fits and no stream buffer; falling back to CPU");
-                            for p in &mut params {
-                                p.free_gpu(dev);
-                            }
-                            k.unload(dev);
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("auto-mtp trainer: GPU kernel compile failed ({}); falling back to CPU", e);
-                    }
-                }
-            }
-        }
-
-        Ok(Self {
-            cfg,
-            arch_str: model.cfg.arch_str.clone(),
-            cpu_pool: Arc::new(CpuPool::new(n_threads.max(1))),
-            params,
-            idx_ag,
-            idx_qn,
-            idx_kn,
-            idx_pan,
-            idx_pfn,
-            base_gguf: Arc::clone(&model.gguf),
-            vocab_size: model.cfg.vocab_size,
-            out_tensor_name,
-            neg_pool: Vec::new(),
-            step_count: 0,
-            gpu_k,
-            force_cpu,
-            use_gpu,
-            gpu_adamw,
-            resident_dirty: false,
-            micro_batch: micro_batch_rows(),
-        })
+        let q8_lora_active = !q8_adapters.is_empty();
+        let mut trainer = Self {
+            cfg, arch_str: model.cfg.arch_str.clone(), cpu_pool: Arc::new(CpuPool::new(n_threads.max(1))),
+            params, idx_ag, idx_qn, idx_kn, idx_pan, idx_pfn, q8_adapters, q8_lora_active,
+            base_gguf: Arc::clone(&model.gguf), vocab_size: model.cfg.vocab_size, out_tensor_name,
+            neg_pool: Vec::new(), step_count: 0, gpu_k: None, force_cpu, use_gpu: false, gpu_adamw: false,
+            resident_dirty: false, micro_batch: mb,
+        };
+        if !force_cpu { trainer.init_or_reacquire_gpu(dev_opt, true); }
+        Ok(trainer)
     }
 
-    /// Pull resident master weights (and optimizer state when asked) to
-    /// host. No-op on the CPU optimizer path.
     pub fn sync_resident_to_host(&mut self, dev: Option<&dyn StreamGpuDevice>, include_opt: bool) {
-        if !self.gpu_adamw {
-            return;
-        }
+        if !self.gpu_adamw { return; }
         if dev.is_none() && self.resident_dirty {
-            eprintln!(
-                "auto-mtp trainer: WARNING resident weights are newer than host but no device handle to pull them"
-            );
+            eprintln!("auto-mtp trainer: WARNING resident weights are newer than host but no device handle to pull them");
         }
         if let Some(d) = dev {
-            for pi in self.gpu_linear_param_indices() {
-                self.params[pi].pull_gpu_resident(d, include_opt);
-            }
+            for pi in self.gpu_linear_param_indices() { self.params[pi].pull_gpu_resident(d, include_opt); }
             self.resident_dirty = false;
         }
     }
 
     pub fn release_gpu(&mut self, dev: Option<&dyn StreamGpuDevice>) {
         if let Some(d) = dev {
-            // Preserve weights + optimizer state on host before freeing,
-            // so a later CPU continuation, GPU re-acquire, or export is identical.
             self.sync_resident_to_host(Some(d), true);
-            for p in &mut self.params {
-                p.free_gpu(d);
-            }
-            if let Some(k) = self.gpu_k.take() {
-                k.unload(d);
-            }
+            for p in &mut self.params { p.free_gpu(d); }
+            for ad in &mut self.q8_adapters { ad.free_gpu(d); }
+            if let Some(k) = self.gpu_k.take() { k.unload(d); }
         }
         self.use_gpu = false;
         self.gpu_adamw = false;
         self.resident_dirty = false;
     }
 
-    /// Re-acquire GPU kernels, mirrors, and resident optimizer state from
-    /// preserved host weights and `m`/`v` after a pre-gate `release_gpu`.
     pub fn reacquire_gpu(&mut self, dev: Option<&dyn StreamGpuDevice>) {
-        if self.use_gpu || self.force_cpu {
-            return;
-        }
-        let Some(dev) = dev else {
-            return;
-        };
+        self.init_or_reacquire_gpu(dev, false);
+    }
+
+    fn init_or_reacquire_gpu(&mut self, dev: Option<&dyn StreamGpuDevice>, verbose: bool) {
+        if self.use_gpu || self.force_cpu { return; }
+        let Some(dev) = dev else { return; };
         let max_dim = self.cfg.n_embd.max(self.cfg.ffn_dim).max(self.cfg.q_dim()).max(16);
-        let Ok(k) = GpuTrainKernels::compile(dev, max_dim, self.micro_batch) else {
-            return;
+        let k = match GpuTrainKernels::compile(dev, max_dim, self.micro_batch, !self.q8_lora_active) {
+            Ok(k) => k,
+            Err(e) => {
+                if verbose { eprintln!("auto-mtp trainer: GPU kernel compile failed ({}); falling back to CPU", e); }
+                return;
+            }
         };
         let gpu_idxs = self.gpu_linear_param_indices();
+        if self.q8_lora_active {
+            let mut ok = true;
+            for ad in &mut self.q8_adapters {
+                if ad.alloc_gpu(dev).is_err() { ok = false; break; }
+            }
+            if ok {
+                for &pi in &gpu_idxs {
+                    if self.params[pi].alloc_gpu(dev).is_err() { ok = false; break; }
+                }
+            }
+            if !ok {
+                for p in &mut self.params { p.free_gpu(dev); }
+                for ad in &mut self.q8_adapters { ad.free_gpu(dev); }
+                k.unload(dev);
+                if verbose { eprintln!("auto-mtp trainer: Q8_0+LoRA GPU allocation failed; falling back to CPU"); }
+                return;
+            }
+            let mut resident_n = 0usize;
+            if gpu_adamw_enabled() {
+                let mut all_res = true;
+                for &pi in &gpu_idxs {
+                    if self.params[pi].alloc_gpu_resident(dev).is_ok() { resident_n += 1; }
+                    else { all_res = false; break; }
+                }
+                if !all_res {
+                    for &pi in &gpu_idxs { self.params[pi].free_gpu_resident(dev); }
+                    resident_n = 0;
+                }
+            }
+            if verbose {
+                eprintln!(
+                    "auto-mtp trainer: Phase-2 Frozen-Q8_0 ({:.1} MiB) + Diag+LoRA ({:.2}M trainable, GPU-resident AdamW {}/{})",
+                    self.frozen_q8_bytes() as f64 / 1_048_576.0,
+                    self.trainable_param_count() as f64 / 1_000_000.0,
+                    resident_n,
+                    gpu_idxs.len()
+                );
+            }
+            self.gpu_k = Some(k);
+            self.use_gpu = true;
+            self.gpu_adamw = resident_n == gpu_idxs.len() && resident_n > 0;
+            return;
+        }
+
         let reserve = 256usize * 1024 * 1024;
         let scratch_bytes = 5 * k.buf_elems * 4 + k.w_stream_elems * 2;
         let mut budget = std::env::var("FERRUM_AUTO_MTP_RESIDENT_MB")
@@ -2118,8 +2947,7 @@ impl HybridCpuGpuTrainer {
             .and_then(|v| v.parse::<usize>().ok())
             .map(|mb| (mb * 1024 * 1024).saturating_sub(scratch_bytes))
             .unwrap_or_else(|| (dev.free_vram() as usize).saturating_sub(reserve));
-        let mirror_sizes: Vec<usize> =
-            gpu_idxs.iter().map(|&pi| self.params[pi].gpu_mirror_bytes()).collect();
+        let mirror_sizes: Vec<usize> = gpu_idxs.iter().map(|&pi| self.params[pi].gpu_mirror_bytes()).collect();
         let mirror_plan = residency_plan(&mirror_sizes, budget);
         let mut mirror_n = 0usize;
         for (j, &pi) in gpu_idxs.iter().enumerate() {
@@ -2130,20 +2958,12 @@ impl HybridCpuGpuTrainer {
         }
         let mut resident_n = 0usize;
         if gpu_adamw_enabled() {
-            let mut by_size: Vec<usize> = gpu_idxs
-                .iter()
-                .copied()
-                .filter(|&pi| !self.params[pi].d_w_f16.is_null())
-                .collect();
+            let mut by_size: Vec<usize> = gpu_idxs.iter().copied().filter(|&pi| !self.params[pi].d_w_f16.is_null()).collect();
             by_size.sort_by_key(|&pi| std::cmp::Reverse(self.params[pi].w.len()));
             for &pi in &by_size {
                 let need = self.params[pi].resident_bytes();
-                if need > budget {
-                    continue;
-                }
-                if self.params[pi].alloc_gpu_grad(dev).is_ok()
-                    && self.params[pi].alloc_gpu_resident(dev).is_ok()
-                {
+                if need > budget { continue; }
+                if self.params[pi].alloc_gpu_grad(dev).is_ok() && self.params[pi].alloc_gpu_resident(dev).is_ok() {
                     budget -= need;
                     resident_n += 1;
                 } else {
@@ -2155,40 +2975,80 @@ impl HybridCpuGpuTrainer {
                     }
                 }
             }
+            if verbose && resident_n > 0 {
+                eprintln!("auto-mtp trainer: GPU-resident AdamW {}/{} linear params", resident_n, gpu_idxs.len());
+            }
         }
+        let streaming_n = gpu_idxs.len() - mirror_n;
         if mirror_n > 0 || !k.d_w_stream.is_null() {
+            if verbose {
+                eprintln!(
+                    "auto-mtp trainer: GPU fwd/bwd active, {}/{} mirrors resident, {} streaming ({} MiB stream scratch)",
+                    mirror_n, gpu_idxs.len(), streaming_n, k.w_stream_elems * 2 / 1048576
+                );
+            }
             self.gpu_k = Some(k);
             self.use_gpu = true;
             self.gpu_adamw = resident_n > 0;
         } else {
-            for p in &mut self.params {
-                p.free_gpu(dev);
-            }
+            if verbose { eprintln!("auto-mtp trainer: no mirror fits and no stream buffer; falling back to CPU"); }
+            for p in &mut self.params { p.free_gpu(dev); }
             k.unload(dev);
         }
     }
 
-    pub fn export_weights(&mut self, dev: Option<&dyn StreamGpuDevice>) -> AutoMtpWeights {
-        if self.resident_dirty {
-            self.sync_resident_to_host(dev, false);
+    fn export_slot_matrix(&self, slot_idx: usize) -> Vec<f32> {
+        let Some(ai) = self.find_adapter_idx(slot_idx) else {
+            return self.params[slot_idx].w.clone();
+        };
+        let ad = &self.q8_adapters[ai];
+        let (rows, cols) = (ad.rows, ad.cols);
+        let mut out = vec![0.0f32; rows * cols];
+        if !ad.q8_bytes.is_empty() {
+            let rb = (cols / 32) * 34;
+            for r in 0..rows {
+                dequantize_row(GgmlType::Q8_0, &ad.q8_bytes[r * rb..(r + 1) * rb], &mut out[r * cols..(r + 1) * cols]);
+            }
         }
+        if let Some(di) = ad.diag_idx {
+            let d = rows;
+            let alpha = &self.params[di].w;
+            for t in 0..4 {
+                for r in 0..d { out[r * (4 * d) + t * d + r] += alpha[t * d + r]; }
+            }
+        }
+        let (pa, pb) = (&self.params[ad.lora_a_idx], &self.params[ad.lora_b_idx]);
+        if pb.w.iter().any(|&v| v != 0.0) {
+            let mut a_t = vec![0.0f32; cols * ad.rank];
+            for r in 0..ad.rank {
+                let a_row = &pa.w[r * cols..(r + 1) * cols];
+                for c in 0..cols { a_t[c * ad.rank + r] = a_row[c]; }
+            }
+            let delta = mat_fwd_cpu(&pb.w, &a_t, rows, cols, ad.rank);
+            for (dst, &dv) in out.iter_mut().zip(delta.iter()) { *dst += ad.lora_scale * dv; }
+        }
+        out
+    }
+
+    pub fn export_weights(&mut self, dev: Option<&dyn StreamGpuDevice>) -> AutoMtpWeights {
+        if self.resident_dirty { self.sync_resident_to_host(dev, false); }
         AutoMtpWeights {
             tap_norms: self.params[0].w.clone(),
             enorm: self.params[1].w.clone(),
-            eh_proj: self.params[2].w.clone(),
+            eh_proj: self.export_slot_matrix(2),
             attn_norm: self.params[3].w.clone(),
-            wq: self.params[4].w.clone(),
-            w_attn_gate: self.idx_ag.map(|i| self.params[i].w.clone()),
-            wk: self.params[5].w.clone(),
-            wv: self.params[6].w.clone(),
-            wo: self.params[7].w.clone(),
+            wq: self.export_slot_matrix(4),
+            w_attn_gate: self.idx_ag.map(|i| self.export_slot_matrix(i)),
+            wk: self.export_slot_matrix(5),
+            wv: self.export_slot_matrix(6),
+            wo: self.export_slot_matrix(7),
             q_norm: self.idx_qn.map(|i| self.params[i].w.clone()),
             k_norm: self.idx_kn.map(|i| self.params[i].w.clone()),
             post_attn_norm: self.idx_pan.map(|i| self.params[i].w.clone()),
             ffn_norm: self.params[8].w.clone(),
-            w_gate: self.params[9].w.clone(),
-            w_up: self.params[10].w.clone(),
-            w_down: self.params[11].w.clone(),
+            w_gate: self.export_slot_matrix(9),
+            w_up: self.export_slot_matrix(10),
+            w_down: self.export_slot_matrix(11),
             post_ffn_norm: self.idx_pfn.map(|i| self.params[i].w.clone()),
             head_norm: self.params[12].w.clone(),
         }
@@ -2237,22 +3097,109 @@ impl HybridCpuGpuTrainer {
         dequantize_row(ti.qtype, &raw[row_idx * rb..(row_idx + 1) * rb], &mut out[..n]);
     }
 
-    fn linear_fwd(&mut self, dev: Option<&dyn StreamGpuDevice>, p_idx: usize, x: &[f32], m: usize) -> Vec<f32> {
-        if m == 0 {
-            return Vec::new();
-        }
-        if self.use_gpu {
-            if let (Some(d), Some(k)) = (dev, self.gpu_k.as_ref()) {
-                if let Ok(y) = unsafe { k.linear_fwd(d, x, &self.params[p_idx], m) } {
-                    return y;
+    fn linear_fwd_adapted_cpu(&self, ai: usize, x: &[f32], m: usize) -> Vec<f32> {
+        let ad = &self.q8_adapters[ai];
+        let (rows, cols) = (ad.rows, ad.cols);
+        let mut y = if !ad.q8_bytes.is_empty() {
+            q8_mat_fwd_cpu(x, &ad.q8_bytes, m, rows, cols)
+        } else {
+            vec![0.0f32; m * rows]
+        };
+        if let Some(di) = ad.diag_idx {
+            let d = rows;
+            let alpha = &self.params[di].w;
+            for mi in 0..m {
+                let xr = &x[mi * (4 * d)..(mi + 1) * (4 * d)];
+                let yr = &mut y[mi * d..(mi + 1) * d];
+                for t in 0..4 {
+                    for j in 0..d { yr[j] += alpha[t * d + j] * xr[t * d + j]; }
                 }
             }
         }
-        // CPU fallback must not read stale host weights while the
-        // resident GPU master copy is newer.
-        if self.resident_dirty {
-            self.sync_resident_to_host(dev, false);
+        let (pa, pb) = (&self.params[ad.lora_a_idx], &self.params[ad.lora_b_idx]);
+        let z = mat_fwd_cpu(x, &pa.w, m, ad.rank, cols);
+        let yl = mat_fwd_cpu(&z, &pb.w, m, rows, ad.rank);
+        for (dst, &v) in y.iter_mut().zip(yl.iter()) { *dst += ad.lora_scale * v; }
+        y
+    }
+
+    fn linear_bwd_adapted_cpu(&mut self, ai: usize, x: &[f32], dy: &[f32], m: usize, compute_dw: bool) -> Vec<f32> {
+        let (cols, rows, rank, sc) = (
+            self.q8_adapters[ai].cols,
+            self.q8_adapters[ai].rows,
+            self.q8_adapters[ai].rank,
+            self.q8_adapters[ai].lora_scale,
+        );
+        let (diag_idx, ia, ib) = (
+            self.q8_adapters[ai].diag_idx,
+            self.q8_adapters[ai].lora_a_idx,
+            self.q8_adapters[ai].lora_b_idx,
+        );
+        let mut dx = if !self.q8_adapters[ai].q8_bytes.is_empty() {
+            q8_mat_bwd_dx_cpu(dy, &self.q8_adapters[ai].q8_bytes, m, rows, cols)
+        } else {
+            vec![0.0f32; m * cols]
+        };
+        if let Some(di) = diag_idx {
+            let d = rows;
+            let p_diag = &mut self.params[di];
+            for mi in 0..m {
+                let dyr = &dy[mi * d..(mi + 1) * d];
+                let xr = &x[mi * (4 * d)..(mi + 1) * (4 * d)];
+                let dxr = &mut dx[mi * (4 * d)..(mi + 1) * (4 * d)];
+                for t in 0..4 {
+                    for j in 0..d {
+                        dxr[t * d + j] += dyr[j] * p_diag.w[t * d + j];
+                        if compute_dw { p_diag.g[t * d + j] += dyr[j] * xr[t * d + j]; }
+                    }
+                }
+            }
         }
+        let z = mat_fwd_cpu(x, &self.params[ia].w, m, rank, cols);
+        let dy_scaled: Vec<f32>;
+        let dy_ref: &[f32] = if (sc - 1.0).abs() < 1e-7 {
+            dy
+        } else {
+            dy_scaled = dy.iter().map(|&v| v * sc).collect();
+            &dy_scaled
+        };
+        let dz = if compute_dw {
+            let pb = &mut self.params[ib];
+            mat_bwd_cpu(&z, dy_ref, &pb.w, &mut pb.g, m, rows, rank)
+        } else {
+            let mut dummy = vec![0.0f32; rows * rank];
+            mat_bwd_cpu(&z, dy_ref, &self.params[ib].w, &mut dummy, m, rows, rank)
+        };
+        let dx_lora = if compute_dw {
+            let pa = &mut self.params[ia];
+            mat_bwd_cpu(x, &dz, &pa.w, &mut pa.g, m, rank, cols)
+        } else {
+            let mut dummy = vec![0.0f32; rank * cols];
+            mat_bwd_cpu(x, &dz, &self.params[ia].w, &mut dummy, m, rank, cols)
+        };
+        for (dst, &v) in dx.iter_mut().zip(dx_lora.iter()) { *dst += v; }
+        dx
+    }
+
+    fn linear_fwd(&mut self, dev: Option<&dyn StreamGpuDevice>, p_idx: usize, x: &[f32], m: usize) -> Vec<f32> {
+        if m == 0 { return Vec::new(); }
+        if let Some(ai) = self.find_adapter_idx(p_idx) {
+            if self.use_gpu {
+                if let (Some(d), Some(k)) = (dev, self.gpu_k.as_ref()) {
+                    if let Ok(y) = unsafe { k.linear_fwd_adapted(d, x, &self.q8_adapters[ai], &self.params, m) } {
+                        return y;
+                    }
+                }
+            }
+            if self.resident_dirty { self.sync_resident_to_host(dev, false); }
+            return self.linear_fwd_adapted_cpu(ai, x, m);
+        }
+        if self.use_gpu {
+            if let (Some(d), Some(k)) = (dev, self.gpu_k.as_ref()) {
+                if let Ok(y) = unsafe { k.linear_fwd(d, x, &self.params[p_idx], m) } { return y; }
+            }
+        }
+        if self.resident_dirty { self.sync_resident_to_host(dev, false); }
         let p = &self.params[p_idx];
         mat_fwd_cpu(x, &p.w, m, p.rows, p.cols)
     }
@@ -2283,7 +3230,7 @@ impl HybridCpuGpuTrainer {
         p_idx: usize,
         rows: &[Vec<f32>],
     ) -> Vec<Vec<f32>> {
-        let (cols, out_rows) = (self.params[p_idx].cols, self.params[p_idx].rows);
+        let (cols, out_rows) = self.linear_shape(p_idx);
         let mut out: Vec<Vec<f32>> = Vec::with_capacity(rows.len());
         for (a, b) in chunk_ranges(rows.len(), self.micro_batch) {
             let mut flat = Vec::with_capacity((b - a) * cols);
@@ -2309,7 +3256,7 @@ impl HybridCpuGpuTrainer {
         dys: &[Vec<f32>],
         compute_dw: bool,
     ) -> Vec<Vec<f32>> {
-        let (cols, out_rows) = (self.params[p_idx].cols, self.params[p_idx].rows);
+        let (cols, out_rows) = self.linear_shape(p_idx);
         let mut out: Vec<Vec<f32>> = Vec::with_capacity(xs.len());
         for (a, b) in chunk_ranges(xs.len(), self.micro_batch) {
             let mut xf = Vec::with_capacity((b - a) * cols);
@@ -2455,6 +3402,26 @@ impl HybridCpuGpuTrainer {
     ) -> Vec<f32> {
         if m == 0 {
             return Vec::new();
+        }
+        if let Some(ai) = self.find_adapter_idx(p_idx) {
+            if self.use_gpu {
+                if let (Some(d), Some(k)) = (dev, self.gpu_k.as_ref()) {
+                    if let Ok(dx) = unsafe { k.linear_bwd_adapted(d, x, dy, &self.q8_adapters[ai], &self.params, m, compute_dw) } {
+                        return dx;
+                    }
+                }
+                if let Some(d) = dev {
+                    if self.gpu_adamw {
+                        self.disable_resident(d);
+                    } else {
+                        self.sync_gpu_grads_to_host(d, false);
+                        if self.resident_dirty { self.sync_resident_to_host(Some(d), false); }
+                    }
+                }
+                self.use_gpu = false;
+                self.gpu_adamw = false;
+            }
+            return self.linear_bwd_adapted_cpu(ai, x, dy, m, compute_dw);
         }
         if self.use_gpu {
             if let (Some(d), Some(k)) = (dev, self.gpu_k.as_ref()) {
@@ -3488,7 +4455,17 @@ impl HybridCpuGpuTrainer {
         let lscale = if self.cfg.logit_scale > 0.0 { self.cfg.logit_scale } else { 1.0 };
         let cap = self.cfg.final_logit_softcap;
         let n_tail = self.vocab_size.saturating_sub(FRMT_TOP_K);
-        let has_tail = n_tail > 0 && sample.tail_lse > -1.0e8;
+        let exact_tail = (sample.flags & crate::auto_mtp_daemon::FRMT_FLAG_NO_TAIL) == 0
+            && sample.tail_lse.is_finite()
+            && sample.tail_lse > -1.0e8;
+        let eff_tail_lse = if n_tail == 0 {
+            None
+        } else if exact_tail {
+            Some(sample.tail_lse)
+        } else {
+            estimate_no_tail_lse(&sample.top32_logits, n_tail)
+        };
+        let has_tail = eff_tail_lse.is_some();
 
         let mut rows = vec![0.0f32; FRMT_TOP_K * d];
         let mut s_logits = [0.0f32; FRMT_TOP_K];
@@ -3580,7 +4557,8 @@ impl HybridCpuGpuTrainer {
             }
         }
 
-        let mut t_max = if use_neg { sample.tail_lse as f64 } else { f64::NEG_INFINITY };
+        let tail_lse_val = eff_tail_lse.unwrap_or(-1.0e9) as f64;
+        let mut t_max = if use_neg { tail_lse_val } else { f64::NEG_INFINITY };
         for &v in &sample.top32_logits {
             if (v as f64) > t_max {
                 t_max = v as f64;
@@ -3592,7 +4570,7 @@ impl HybridCpuGpuTrainer {
             p[k] = ((sample.top32_logits[k] as f64) - t_max).exp();
             t_sum += p[k];
         }
-        let p_tail_raw = if use_neg { ((sample.tail_lse as f64) - t_max).exp() } else { 0.0 };
+        let p_tail_raw = if use_neg { (tail_lse_val - t_max).exp() } else { 0.0 };
         t_sum += p_tail_raw;
         let inv_t = 1.0 / t_sum.max(1e-30);
         for v in &mut p {
@@ -3922,7 +4900,7 @@ impl HybridCpuGpuTrainer {
                     }
                     let freeze = in_warmup && !p.is_eh_or_norm;
                     let la = if freeze { 0.0 } else { l2_anchor };
-                    let p_lr = if p.is_eh_or_norm { lr } else { lr * 0.1 };
+                    let p_lr = lr * p.lr_mult;
                     p.apply_adamw(p_lr, 0.9, 0.95, 1e-8, la, step_n, freeze, self.use_gpu);
                 }
                 // Resident linear params: one kernel per parameter, no
@@ -3936,7 +4914,7 @@ impl HybridCpuGpuTrainer {
                         continue;
                     }
                     if p.gpu_resident() {
-                        let p_lr = if p.is_eh_or_norm { lr } else { lr * 0.1 };
+                        let p_lr = lr * p.lr_mult;
                         unsafe {
                             k.launch_adamw(d_gpu, p, p_lr, 0.9, 0.95, 1e-8, l2_anchor, step_n);
                         }
@@ -3960,7 +4938,7 @@ impl HybridCpuGpuTrainer {
         for p in &mut self.params {
             let freeze = in_warmup && !p.is_eh_or_norm;
             let la = if freeze { 0.0 } else { l2_anchor };
-            let p_lr = if p.is_eh_or_norm { lr } else { lr * 0.1 };
+            let p_lr = lr * p.lr_mult;
             p.apply_adamw(p_lr, 0.9, 0.95, 1e-8, la, step_n, freeze, self.use_gpu);
         }
         if self.use_gpu {
@@ -4008,6 +4986,9 @@ impl HybridCpuGpuTrainer {
                 preempted: false,
                 used_gpu: self.use_gpu,
                 gpu_adamw: self.gpu_adamw,
+                q8_lora: self.q8_lora_active,
+                trainable_params: self.trainable_param_count(),
+                frozen_q8_bytes: self.frozen_q8_bytes(),
                 micro_batch: self.micro_batch,
             };
         }
@@ -4079,6 +5060,9 @@ impl HybridCpuGpuTrainer {
             preempted,
             used_gpu: self.use_gpu,
             gpu_adamw: self.gpu_adamw,
+            q8_lora: self.q8_lora_active,
+            trainable_params: self.trainable_param_count(),
+            frozen_q8_bytes: self.frozen_q8_bytes(),
             micro_batch: self.micro_batch,
         }
     }
@@ -4261,7 +5245,7 @@ pub fn check_gpu_adamw_parity(model: &Model) -> Result<f32, String> {
         let _ = dev.raw_h2d_async(gpu.d_dw_f32, gpu.g.as_ptr() as *const _, n * 4);
     }
     dev.raw_stream_sync()?;
-    let kernels = GpuTrainKernels::compile(dev, 256, 16)?;
+    let kernels = GpuTrainKernels::compile(dev, 256, 16, false)?;
     unsafe {
         kernels.launch_adamw(dev, &gpu, 2e-4, 0.9, 0.95, 1e-8, 1e-4, 3);
     }
@@ -4281,6 +5265,129 @@ pub fn check_gpu_adamw_parity(model: &Model) -> Result<f32, String> {
         }
         assert_eq!(cpu.w_f16[i], gpu.w_f16[i], "f16 mirror mismatch at {}", i);
     }
+    Ok(max_rel)
+}
+
+/// Phase-2 Frozen-Q8_0 + 4d-Diag + LoRA + 100% GPU-resident AdamW parity &
+/// GGUF fold/reload round-trip probe (unit tests, GPU only).
+#[cfg(test)]
+pub fn check_gpu_q8_lora_parity(
+    model: &Model,
+    sidecar_path: &Path,
+    samples: &[FrmtSample],
+) -> Result<f32, String> {
+    let dev = model.engine.gpu.as_ref().and_then(|g| g.as_stream_device()).ok_or("no GPU device")?;
+    let qcfg = Q8LoraConfig { enabled: true, eh_rank: 16, lora_rank: 8 };
+    let mut tr_cpu = HybridCpuGpuTrainer::from_model_with_q8_lora(model, sidecar_path, true, 1, Some(qcfg))?;
+    let mut tr_gpu = HybridCpuGpuTrainer::from_model_with_q8_lora(model, sidecar_path, false, 1, Some(qcfg))?;
+    if !tr_cpu.q8_lora_active || !tr_gpu.q8_lora_active {
+        return Err("Q8+LoRA mode did not activate".to_string());
+    }
+    if !tr_gpu.use_gpu || !tr_gpu.gpu_adamw {
+        return Err(format!("expected 100% GPU-resident AdamW (use_gpu={}, gpu_adamw={})", tr_gpu.use_gpu, tr_gpu.gpu_adamw));
+    }
+    // Step 1 update makes LoRA B != 0 so dA is non-zero across every adapted matrix.
+    let batch0 = [0usize, 1.min(samples.len() - 1)];
+    let _ = tr_cpu.train_one_step(None, samples, &batch0, 8e-4, 0, 0.7, 1e-4);
+    let _ = tr_gpu.train_one_step(Some(dev), samples, &batch0, 8e-4, 0, 0.7, 1e-4);
+    tr_gpu.sync_resident_to_host(Some(dev), true);
+
+    let probe_idx = (1..samples.len())
+        .find(|&i| samples[i].seq_id == samples[i - 1].seq_id && samples[i].pos == samples[i - 1].pos + 1)
+        .unwrap_or(0);
+    let (k_p_cpu, v_p_cpu) = tr_cpu.compute_prefix_kv(None, samples, probe_idx);
+    let (k_p_gpu, v_p_gpu) = tr_gpu.compute_prefix_kv(Some(dev), samples, probe_idx);
+    let kh_c: Vec<&[f32]> = k_p_cpu.iter().map(|v| v.as_slice()).collect();
+    let vh_c: Vec<&[f32]> = v_p_cpu.iter().map(|v| v.as_slice()).collect();
+    let kh_g: Vec<&[f32]> = k_p_gpu.iter().map(|v| v.as_slice()).collect();
+    let vh_g: Vec<&[f32]> = v_p_gpu.iter().map(|v| v.as_slice()).collect();
+
+    tr_cpu.zero_grads();
+    tr_gpu.zero_gpu_grads(dev, false);
+    let s0 = &samples[probe_idx];
+    let d = tr_cpu.cfg.n_embd;
+    let mut emb = vec![0.0f32; d];
+    tr_cpu.embed_row(s0.cur_tok, &mut emb);
+    let taps = [&s0.taps_f32[..d], &s0.taps_f32[d..2 * d], &s0.taps_f32[2 * d..3 * d]];
+    let c_cpu = tr_cpu.forward_block(None, taps, &emb, s0.pos as usize, &[], &kh_c, &vh_c);
+    let c_gpu = tr_gpu.forward_block(Some(dev), taps, &emb, s0.pos as usize, &[], &kh_g, &vh_g);
+    let (_, dh_cpu, _) = tr_cpu.subspace_kl_and_grad(&c_cpu.h_norm, s0, 1.0);
+    let (_, dh_gpu, _) = tr_gpu.subspace_kl_and_grad(&c_gpu.h_norm, s0, 1.0);
+    let zero_e = vec![0.0f32; d];
+    tr_cpu.backward_block(None, &c_cpu, &dh_cpu, &zero_e, None, None, s0.pos as usize, &kh_c, &vh_c, false);
+    tr_gpu.backward_block(Some(dev), &c_gpu, &dh_gpu, &zero_e, None, None, s0.pos as usize, &kh_g, &vh_g, false);
+    tr_gpu.sync_gpu_grads_to_host(dev, false);
+
+    let mut max_rel = 0.0f32;
+    let mut non_zero_params = 0usize;
+    for pi in tr_cpu.gpu_linear_param_indices() {
+        let gc = &tr_cpu.params[pi].g;
+        let gg = &tr_gpu.params[pi].g;
+        let norm_c = gc.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+        let diff = gc.iter().zip(gg.iter()).map(|(&a, &b)| ((a - b) as f64).powi(2)).sum::<f64>().sqrt();
+        if norm_c > 1e-6 {
+            non_zero_params += 1;
+            let rel = (diff / norm_c) as f32;
+            if rel > max_rel { max_rel = rel; }
+        }
+    }
+    if non_zero_params < tr_cpu.gpu_linear_param_indices().len() {
+        tr_gpu.release_gpu(Some(dev));
+        return Err(format!("expected all {} Q8+LoRA params non-zero grad, got {}", tr_cpu.gpu_linear_param_indices().len(), non_zero_params));
+    }
+
+    // Multi-step training + release/reacquire + Q8_0 GGUF fold & gen-2 reload parity
+    let eval_n = samples.len().min(8);
+    let (kl_before, _) = tr_gpu.eval_samples(Some(dev), &samples[..eval_n]);
+    let _ = tr_gpu.train_loop(Some(dev), samples, 12, 4, 8e-4, 2, &|| false);
+    let (kl_after, _) = tr_gpu.eval_samples(Some(dev), &samples[..eval_n]);
+    if !(kl_after < kl_before) {
+        tr_gpu.release_gpu(Some(dev));
+        return Err(format!("Q8+LoRA GPU KL did not drop: {kl_before} -> {kl_after}"));
+    }
+    tr_gpu.release_gpu(Some(dev));
+    tr_gpu.reacquire_gpu(Some(dev));
+    if !tr_gpu.use_gpu || !tr_gpu.gpu_adamw {
+        return Err("Q8+LoRA reacquire_gpu failed".to_string());
+    }
+    let (kl_reacq, _) = tr_gpu.eval_samples(Some(dev), &samples[..eval_n]);
+    if (kl_reacq - kl_after).abs() >= 1e-4 {
+        tr_gpu.release_gpu(Some(dev));
+        return Err(format!("Q8+LoRA release/reacquire drift: {kl_after} vs {kl_reacq}"));
+    }
+    let folded_p = sidecar_path.with_extension("q8_lora_folded.gguf");
+    tr_gpu.save_sidecar(Some(dev), &folded_p, &[("ferrum.auto_mtp.val_kl", kl_after)])?;
+    tr_gpu.release_gpu(Some(dev));
+
+    // Verify folded GGUF preserves standard auto_mtp_v1 Q8_0 tensor format
+    if !crate::auto_mtp::is_auto_mtp_v1_gguf(&folded_p) {
+        let _ = std::fs::remove_file(&folded_p);
+        return Err("folded Q8+LoRA sidecar missing auto_mtp_v1 header".to_string());
+    }
+    {
+        let gf = GgufModelFile::open(&folded_p)?;
+        let pre = format!("blk.{}", tr_gpu.cfg.base_layers);
+        for suf in ["nextn.eh_proj.weight", "attn_q.weight", "attn_output.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"] {
+            let nm = format!("{}.{}", pre, suf);
+            let ti = gf.tensors.get(&nm).ok_or_else(|| format!("folded GGUF missing {}", nm))?;
+            if ti.qtype != GgmlType::Q8_0 {
+                let _ = std::fs::remove_file(&folded_p);
+                return Err(format!("expected folded {} to be Q8_0, got {:?}", nm, ti.qtype));
+            }
+        }
+    }
+    let mut tr_gen2 = HybridCpuGpuTrainer::from_model_with_q8_lora(model, &folded_p, false, 1, Some(qcfg))?;
+    let dev2 = if tr_gen2.use_gpu { Some(dev) } else { None };
+    let (kl_gen2, _) = tr_gen2.eval_samples(dev2, &samples[..eval_n]);
+    tr_gen2.release_gpu(dev2);
+    let _ = std::fs::remove_file(&folded_p);
+    if (kl_gen2 - kl_after).abs() > 1.5e-2 {
+        return Err(format!("Q8+LoRA GGUF fold -> gen2 reload KL drift: {kl_after} vs {kl_gen2}"));
+    }
+    eprintln!(
+        "q8_lora_parity_diag: max_grad_rel_err={:.6} kl_before={:.6} kl_after={:.6} kl_reacq={:.6} kl_gen2={:.6}",
+        max_rel, kl_before, kl_after, kl_reacq, kl_gen2
+    );
     Ok(max_rel)
 }
 
@@ -4420,7 +5527,22 @@ pub fn run_cli(args: &[String]) -> i32 {
                 eprintln!("auto-mtp train error: ring has only {} sample(s)", samples.len());
                 return 1;
             }
-            let mut trainer = match HybridCpuGpuTrainer::from_model(&model, Path::new(&in_p), force_cpu, thr) {
+            let q8_opt = if has_flag(rest, &["--q8-lora"]) || has_flag(rest, &["--no-q8-lora"])
+                || flag_val(rest, &["--eh-rank", "--lora-rank"]).is_some()
+            {
+                let mut qc = Q8LoraConfig::from_env_defaults();
+                qc.enabled = !has_flag(rest, &["--no-q8-lora"]);
+                if let Some(er) = flag_val(rest, &["--eh-rank"]).and_then(|v| v.parse::<usize>().ok()) {
+                    qc.eh_rank = er.clamp(4, 256);
+                }
+                if let Some(lr_r) = flag_val(rest, &["--lora-rank"]).and_then(|v| v.parse::<usize>().ok()) {
+                    qc.lora_rank = lr_r.clamp(4, 256);
+                }
+                Some(qc)
+            } else {
+                None
+            };
+            let mut trainer = match HybridCpuGpuTrainer::from_model_with_q8_lora(&model, Path::new(&in_p), force_cpu, thr, q8_opt) {
                 Ok(t) => t,
                 Err(e) => { eprintln!("auto-mtp trainer init error: {}", e); return 1; }
             };
@@ -4440,8 +5562,8 @@ pub fn run_cli(args: &[String]) -> i32 {
                 Err(e) => { eprintln!("auto-mtp save error: {}", e); return 1; }
             };
             println!(
-                "auto-mtp train: ok steps={} gpu={} gpu_adamw={} micro_batch={} init_kl={:.4} final_kl={:.4} val_kl={:.4} tau_sim={:.4} wall={:.2}s ms/step={:.1} eval_s={:.2} bytes={} out={}",
-                m.steps_done, m.used_gpu, m.gpu_adamw, m.micro_batch, m.initial_kl, m.final_kl, m.val_kl, m.tau_sim, m.elapsed_s, m.ms_per_step(), m.eval_s, saved, out_p
+                "auto-mtp train: ok steps={} gpu={} gpu_adamw={} q8_lora={} q8_mb={:.1} trainable={} micro_batch={} init_kl={:.4} final_kl={:.4} val_kl={:.4} tau_sim={:.4} wall={:.2}s ms/step={:.1} eval_s={:.2} bytes={} out={}",
+                m.steps_done, m.used_gpu, m.gpu_adamw, m.q8_lora, m.frozen_q8_bytes as f64 / 1_048_576.0, m.trainable_params, m.micro_batch, m.initial_kl, m.final_kl, m.val_kl, m.tau_sim, m.elapsed_s, m.ms_per_step(), m.eval_s, saved, out_p
             );
             0
         }
@@ -5048,6 +6170,200 @@ mod tests {
             .ln() as f32;
         assert!((tail - tail_expect).abs() < 1e-3, "tail {} vs {}", tail, tail_expect);
     }
+
+    #[test]
+    fn glimmer_30b_q8_lora_footprint_and_budget_fit() {
+        let cfg = AutoMtpConfig {
+            arch: crate::model::ModelArch::MuseGlimmer,
+            embd_norm: false,
+            base_layers: 52,
+            tap_layers: [26, 39, 51],
+            n_embd: 6656,
+            n_heads: 52,
+            n_kv_heads: 2,
+            head_dim: 128,
+            ffn_dim: 7680,
+            rms_eps: 1e-5,
+            post_norm_eps: 1e-5,
+            rope_dim: 128,
+            rope_freq_base: 10000.0,
+            rope_is_norm: false,
+            uses_rope: true,
+            sliding_window: 512,
+            attn_scale: 1.0 / (128.0f32).sqrt(),
+            ffn_use_gelu: false,
+            v_unit_norm: false,
+            embd_scale: 1.0,
+            logit_scale: 1.0,
+            final_logit_softcap: 0.0,
+        };
+        assert!(q8_lora_eligible(&cfg));
+        let (q8_64, tr_64, adam_64) =
+            q8_lora_footprint(&cfg, false, false, true, true, false, false, 64, 32);
+        assert_eq!(q8_64, 257_081_344, "exact 245.17 MiB Q8_0 base");
+        assert_eq!(tr_64, 7_839_488, "7.84M trainable params at (r_eh=64, r=32)");
+        assert!(q8_64 + adam_64 <= 400 * 1024 * 1024);
+
+        let (q8_128, tr_128, adam_128) =
+            q8_lora_footprint(&cfg, false, false, true, true, false, false, 128, 64);
+        assert_eq!(q8_128, 257_081_344);
+        assert_eq!(tr_128, 12_197_632, "12.20M trainable params at (r_eh=128, r=64)");
+        assert!(q8_128 + adam_128 <= 485 * 1024 * 1024);
+
+        let (fit_eh, fit_lo) = fit_q8_lora_ranks_to_budget(&cfg, true, false, 128, 64, 460 * 1024 * 1024);
+        let (q8_fit, _, adam_fit) =
+            q8_lora_footprint(&cfg, true, false, true, true, false, false, fit_eh, fit_lo);
+        assert!(q8_fit + adam_fit <= 460 * 1024 * 1024);
+    }
+
+    #[test]
+    fn q8_mat_fwd_bwd_cpu_match_dequantized_reference() {
+        let (m, rows, cols) = (9usize, 192usize, 256usize);
+        let w_f32 = pseudo(rows * cols, 0x4242_1337);
+        let x = pseudo(m * cols, 0x1111_9999);
+        let dy = pseudo(m * rows, 0x2222_8888);
+        let q8 = encode_q8_0_matrix(&w_f32, cols, rows);
+        let mut w_deq = vec![0.0f32; rows * cols];
+        let rb = (cols / 32) * 34;
+        for r in 0..rows {
+            dequantize_row(GgmlType::Q8_0, &q8[r * rb..(r + 1) * rb], &mut w_deq[r * cols..(r + 1) * cols]);
+        }
+        let y_q8 = q8_mat_fwd_cpu(&x, &q8, m, rows, cols);
+        let y_ref = mat_fwd_cpu(&x, &w_deq, m, rows, cols);
+        for (a, b) in y_q8.iter().zip(y_ref.iter()) {
+            assert!((a - b).abs() < 1e-3, "q8 fwd mismatch: {} vs {}", a, b);
+        }
+        let dx_q8 = q8_mat_bwd_dx_cpu(&dy, &q8, m, rows, cols);
+        let mut dummy_dw = vec![0.0f32; rows * cols];
+        let dx_ref = mat_bwd_cpu(&x, &dy, &w_deq, &mut dummy_dw, m, rows, cols);
+        for (a, b) in dx_q8.iter().zip(dx_ref.iter()) {
+            assert!((a - b).abs() < 1e-3, "q8 bwd dx mismatch: {} vs {}", a, b);
+        }
+    }
+
+    #[test]
+    fn factorize_low_rank_warmstart_recovers_exact_low_rank_residual() {
+        let (rows, cols, rank) = (64usize, 256usize, 8usize);
+        let a0 = kaiming_lora_a(rank, cols, 0xaaaa_bbbb);
+        let b0 = kaiming_lora_a(rows, rank, 0xcccc_dddd);
+        let mut a0_t = vec![0.0f32; cols * rank];
+        for r in 0..rank {
+            for c in 0..cols { a0_t[c * rank + r] = a0[r * cols + c]; }
+        }
+        let target = mat_fwd_cpu(&b0, &a0_t, rows, cols, rank);
+        let (a_rec, b_rec) = factorize_low_rank_warmstart(&target, rows, cols, rank, 1.0);
+        let mut ar_t = vec![0.0f32; cols * rank];
+        for r in 0..rank {
+            for c in 0..cols { ar_t[c * rank + r] = a_rec[r * cols + c]; }
+        }
+        let recon = mat_fwd_cpu(&b_rec, &ar_t, rows, cols, rank);
+        let norm_t: f64 = target.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+        let diff: f64 = target.iter().zip(recon.iter()).map(|(&a, &b)| ((a - b) as f64).powi(2)).sum::<f64>().sqrt();
+        assert!(diff / norm_t.max(1e-12) < 1e-4);
+    }
+
+    #[test]
+    fn no_tail_flag_preserves_64_negative_suppression_and_top1_honesty() {
+        let mut top32 = [0.0f32; FRMT_TOP_K];
+        for k in 0..FRMT_TOP_K { top32[k] = 12.0 - 0.25 * (k as f32); }
+        let n_tail = 150_000usize;
+        let est = estimate_no_tail_lse(&top32, n_tail).expect("must estimate tail_lse");
+        let upper = top32[FRMT_TOP_K - 1] + (n_tail as f32).ln();
+        assert!(est.is_finite() && est <= upper && est > top32[FRMT_TOP_K - 1]);
+        assert!(estimate_no_tail_lse(&top32, 0).is_none());
+
+        // End-to-end check on subspace_kl_and_grad with vocab=96 (n_tail=64) and FRMT_FLAG_NO_TAIL:
+        // align h_norm with a rogue tail row (id=40, outside top32=0..32) so student puts its largest
+        // logit outside Top-32. With negative-tail preservation active, top1_match MUST be false and
+        // dh_norm MUST carry positive push-down projection along the rogue tail row!
+        let (vocab, d) = (96usize, 32usize);
+        let mut out_w = vec![0.0f32; vocab * d];
+        for v in 0..FRMT_TOP_K {
+            out_w[v * d + (v % d)] = 0.2;
+        }
+        // Rogue tail token 40 points strongly along dimension 0..d uniformly
+        for j in 0..d {
+            out_w[40 * d + j] = 1.5;
+        }
+        let gbytes = crate::gguf::GgufBuilder::new()
+            .kv_str("general.architecture", "llama")
+            .tensor_f32("token_embd.weight", vec![d, vocab], &out_w)
+            .tensor_f32("output.weight", vec![d, vocab], &out_w)
+            .build();
+        let tmp_g = std::env::temp_dir().join(format!("ferrum_notail_test_{}.gguf", std::process::id()));
+        std::fs::write(&tmp_g, &gbytes).unwrap();
+        let gguf = Arc::new(GgufModelFile::open(&tmp_g).unwrap());
+        let _ = std::fs::remove_file(&tmp_g);
+        let cfg = AutoMtpConfig {
+            arch: crate::model::ModelArch::Llama,
+            base_layers: 4,
+            tap_layers: [2, 3, 3],
+            n_embd: d,
+            n_heads: 2,
+            n_kv_heads: 2,
+            head_dim: 16,
+            ffn_dim: 64,
+            rms_eps: 1e-5,
+            post_norm_eps: 1e-5,
+            embd_norm: false,
+            rope_dim: 16,
+            rope_freq_base: 10000.0,
+            rope_is_norm: false,
+            uses_rope: true,
+            sliding_window: 16,
+            attn_scale: 0.25,
+            ffn_use_gelu: false,
+            v_unit_norm: false,
+            embd_scale: 1.0,
+            logit_scale: 1.0,
+            final_logit_softcap: 0.0,
+        };
+        let tr = HybridCpuGpuTrainer {
+            cfg,
+            arch_str: "llama".to_string(),
+            cpu_pool: Arc::new(CpuPool::new(1)),
+            params: Vec::new(),
+            idx_ag: None,
+            idx_qn: None,
+            idx_kn: None,
+            idx_pan: None,
+            idx_pfn: None,
+            q8_adapters: Vec::new(),
+            q8_lora_active: false,
+            base_gguf: gguf,
+            vocab_size: vocab,
+            out_tensor_name: "output.weight".to_string(),
+            neg_pool: vec![40],
+            step_count: 0,
+            gpu_k: None,
+            force_cpu: true,
+            use_gpu: false,
+            gpu_adamw: false,
+            resident_dirty: false,
+            micro_batch: 16,
+        };
+        let mut ids = [0u32; FRMT_TOP_K];
+        for k in 0..FRMT_TOP_K { ids[k] = k as u32; }
+        let sample = FrmtSample {
+            seq_id: 1,
+            pos: 5,
+            cur_tok: 0,
+            target_tok: 0,
+            next_tok: 1,
+            tail_lse: -1.0e9,
+            priority: 1.0,
+            flags: crate::auto_mtp_daemon::FRMT_FLAG_NO_TAIL,
+            taps_f32: vec![0.0; 3 * d],
+            top32_ids: ids,
+            top32_logits: top32,
+        };
+        let h_norm = vec![1.0f32; d];
+        let (kl, dh, hit) = tr.subspace_kl_and_grad(&h_norm, &sample, 1.0);
+        assert!(kl.is_finite() && kl > 0.0);
+        assert!(!hit, "rogue tail token beating top-1 must NOT be counted as top1_match");
+        let rogue_proj: f32 = dh.iter().sum();
+        assert!(rogue_proj > 0.5, "negative tail gradient must push down rogue tail direction, got {rogue_proj}");
+    }
 }
 
 #[cfg(test)]
@@ -5056,6 +6372,141 @@ mod bench_tests {
 
     /// Manual profiling: `cargo test -- --ignored trainer_kernel_timing --nocapture`
     /// Shapes approximate a d=2560 dense sidecar (eh_proj 4d->d dominant).
+    #[test]
+    #[ignore]
+    fn phase2_vs_phase1_gpu_step_timing() {
+        let eng = crate::HybridEngine::init(crate::BackendChoice::Auto, None, 1, None);
+        let Some(dev) = eng.gpu.as_ref().and_then(|g| g.as_stream_device()) else {
+            eprintln!("no stream GPU available");
+            return;
+        };
+        let (d, ff, m, r_eh, r_lo) = (6656usize, 7680usize, 16usize, 64usize, 32usize);
+        let max_dim = d.max(ff);
+        // 1) Phase-2: 100% GPU-resident Frozen-Q8_0 (6 matrices) + 4d-Diag+LoRA + GPU AdamW
+        let k2 = GpuTrainKernels::compile(dev, max_dim, m, false).unwrap();
+        let mut p2 = vec![
+            ParamOptBuf::new("eh_diag4", true, 4 * d, 1, vec![0.25f32; 4 * d]),
+            ParamOptBuf::new("eh_a", true, 4 * d, r_eh, vec![0.01f32; r_eh * 4 * d]),
+            ParamOptBuf::new("eh_b", true, r_eh, d, vec![0.01f32; d * r_eh]),
+            ParamOptBuf::new("q_a", true, d, r_lo, vec![0.01f32; r_lo * d]),
+            ParamOptBuf::new("q_b", true, r_lo, d, vec![0.01f32; d * r_lo]),
+            ParamOptBuf::new("ff_a", true, d, r_lo, vec![0.01f32; r_lo * d]),
+            ParamOptBuf::new("ff_b", true, r_lo, ff, vec![0.01f32; ff * r_lo]),
+            ParamOptBuf::new("dn_a", true, ff, r_lo, vec![0.01f32; r_lo * ff]),
+            ParamOptBuf::new("dn_b", true, r_lo, d, vec![0.01f32; d * r_lo]),
+            ParamOptBuf::new("wk", true, d, 256, vec![0.01f32; 256 * d]),
+        ];
+        for p in &mut p2 {
+            p.alloc_gpu(dev).unwrap();
+            p.alloc_gpu_resident(dev).unwrap();
+        }
+        let mut ad_eh = Q8LoraAdapter {
+            slot_idx: 0, cols: 4 * d, rows: d, rank: r_eh, lora_scale: 2.0,
+            q8_bytes: Vec::new(), d_w_q8: std::ptr::null_mut(), diag_idx: Some(0), lora_a_idx: 1, lora_b_idx: 2,
+        };
+        let mut ad_dd = Q8LoraAdapter {
+            slot_idx: 1, cols: d, rows: d, rank: r_lo, lora_scale: 2.0,
+            q8_bytes: crate::auto_mtp::encode_q8_0_matrix(&vec![0.01f32; d * d], d, d),
+            d_w_q8: std::ptr::null_mut(), diag_idx: None, lora_a_idx: 3, lora_b_idx: 4,
+        };
+        let mut ad_fd = Q8LoraAdapter {
+            slot_idx: 2, cols: d, rows: ff, rank: r_lo, lora_scale: 2.0,
+            q8_bytes: crate::auto_mtp::encode_q8_0_matrix(&vec![0.01f32; ff * d], d, ff),
+            d_w_q8: std::ptr::null_mut(), diag_idx: None, lora_a_idx: 5, lora_b_idx: 6,
+        };
+        let mut ad_df = Q8LoraAdapter {
+            slot_idx: 3, cols: ff, rows: d, rank: r_lo, lora_scale: 2.0,
+            q8_bytes: crate::auto_mtp::encode_q8_0_matrix(&vec![0.01f32; d * ff], ff, d),
+            d_w_q8: std::ptr::null_mut(), diag_idx: None, lora_a_idx: 7, lora_b_idx: 8,
+        };
+        for ad in [&mut ad_eh, &mut ad_dd, &mut ad_fd, &mut ad_df] {
+            ad.alloc_gpu(dev).unwrap();
+        }
+        let x_eh = vec![0.01f32; m * 4 * d];
+        let x_d = vec![0.01f32; m * d];
+        let x_ff = vec![0.01f32; m * ff];
+        let dy_d = vec![0.01f32; m * d];
+        let dy_ff = vec![0.01f32; m * ff];
+        let dy_kv = vec![0.01f32; m * 256];
+        let iters = 20usize;
+        let t0 = Instant::now();
+        unsafe {
+            for step in 0..iters {
+                for p in &p2 { let _ = dev.raw_memset_async(p.d_dw_f32, 0, p.w.len() * 4); }
+                let _ = k2.linear_fwd_adapted(dev, &x_eh, &ad_eh, &p2, m).unwrap();
+                let _ = k2.linear_bwd_adapted(dev, &x_eh, &dy_d, &ad_eh, &p2, m, true).unwrap();
+                for _ in 0..3 {
+                    let _ = k2.linear_fwd_adapted(dev, &x_d, &ad_dd, &p2, m).unwrap();
+                    let _ = k2.linear_bwd_adapted(dev, &x_d, &dy_d, &ad_dd, &p2, m, true).unwrap();
+                }
+                for _ in 0..2 {
+                    let _ = k2.linear_fwd_adapted(dev, &x_d, &ad_fd, &p2, m).unwrap();
+                    let _ = k2.linear_bwd_adapted(dev, &x_d, &dy_ff, &ad_fd, &p2, m, true).unwrap();
+                }
+                let _ = k2.linear_fwd_adapted(dev, &x_ff, &ad_df, &p2, m).unwrap();
+                let _ = k2.linear_bwd_adapted(dev, &x_ff, &dy_d, &ad_df, &p2, m, true).unwrap();
+                for _ in 0..2 {
+                    let _ = k2.linear_fwd(dev, &x_d, &p2[9], m).unwrap();
+                    let _ = k2.linear_bwd(dev, &x_d, &dy_kv, &mut p2[9], m, true).unwrap();
+                }
+                for p in &p2 {
+                    k2.launch_adamw(dev, p, 2e-4, 0.9, 0.95, 1e-8, 1e-4, step + 1);
+                }
+                dev.raw_stream_sync().unwrap();
+            }
+        }
+        let p2_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        for ad in [&mut ad_eh, &mut ad_dd, &mut ad_fd, &mut ad_df] { ad.free_gpu(dev); }
+        for p in &mut p2 { p.free_gpu(dev); }
+        k2.unload(dev);
+
+        // 2) Phase-1 Streaming + CPU AdamW on exact same Glimmer 30B linear shapes
+        let k1 = GpuTrainKernels::compile(dev, max_dim, m, true).unwrap();
+        let mut p_eh_s = ParamOptBuf::new("eh_proj", true, 4 * d, d, vec![0.001f32; d * 4 * d]);
+        let mut p_dd_s = ParamOptBuf::new("wq", true, d, d, vec![0.001f32; d * d]);
+        let mut p_fd_s = ParamOptBuf::new("w_gate", true, d, ff, vec![0.001f32; ff * d]);
+        let mut p_df_s = ParamOptBuf::new("w_down", true, ff, d, vec![0.001f32; d * ff]);
+        let mut p_kv_s = ParamOptBuf::new("wk", true, d, 256, vec![0.001f32; 256 * d]);
+        for p in [&mut p_dd_s, &mut p_fd_s, &mut p_df_s, &mut p_kv_s] {
+            p.alloc_gpu_mirror(dev).unwrap();
+        }
+        let iters_p1 = 3usize;
+        let t1 = Instant::now();
+        unsafe {
+            for step in 0..iters_p1 {
+                let _ = k1.linear_fwd(dev, &x_eh, &p_eh_s, m).unwrap();
+                let _ = k1.linear_bwd(dev, &x_eh, &dy_d, &mut p_eh_s, m, true).unwrap();
+                for _ in 0..3 {
+                    let _ = k1.linear_fwd(dev, &x_d, &p_dd_s, m).unwrap();
+                    let _ = k1.linear_bwd(dev, &x_d, &dy_d, &mut p_dd_s, m, true).unwrap();
+                }
+                for _ in 0..2 {
+                    let _ = k1.linear_fwd(dev, &x_d, &p_fd_s, m).unwrap();
+                    let _ = k1.linear_bwd(dev, &x_d, &dy_ff, &mut p_fd_s, m, true).unwrap();
+                }
+                let _ = k1.linear_fwd(dev, &x_ff, &p_df_s, m).unwrap();
+                let _ = k1.linear_bwd(dev, &x_ff, &dy_d, &mut p_df_s, m, true).unwrap();
+                for _ in 0..2 {
+                    let _ = k1.linear_fwd(dev, &x_d, &p_kv_s, m).unwrap();
+                    let _ = k1.linear_bwd(dev, &x_d, &dy_kv, &mut p_kv_s, m, true).unwrap();
+                }
+                p_eh_s.apply_adamw(2e-4, 0.9, 0.95, 1e-8, 1e-4, step + 1, false, true);
+                for _ in 0..3 { p_dd_s.apply_adamw(2e-4, 0.9, 0.95, 1e-8, 1e-4, step + 1, false, true); p_dd_s.push_f16_async_only(dev); }
+                for _ in 0..2 { p_fd_s.apply_adamw(2e-4, 0.9, 0.95, 1e-8, 1e-4, step + 1, false, true); p_fd_s.push_f16_async_only(dev); }
+                p_df_s.apply_adamw(2e-4, 0.9, 0.95, 1e-8, 1e-4, step + 1, false, true); p_df_s.push_f16_async_only(dev);
+                for _ in 0..2 { p_kv_s.apply_adamw(2e-4, 0.9, 0.95, 1e-8, 1e-4, step + 1, false, true); p_kv_s.push_f16_async_only(dev); }
+                dev.raw_stream_sync().unwrap();
+            }
+        }
+        let p1_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters_p1 as f64;
+        for p in [&mut p_dd_s, &mut p_fd_s, &mut p_df_s, &mut p_kv_s] { p.free_gpu(dev); }
+        k1.unload(dev);
+        eprintln!(
+            "glimmer30b_linear_opt_bench (d={d}, ff={ff}, m={m}): phase1_streaming_cpu_adamw={p1_ms:.2} ms/step -> phase2_q8_diag_lora_gpu_adamw={p2_ms:.2} ms/step ({:.1}x speedup)",
+            p1_ms / p2_ms
+        );
+    }
+
     #[test]
     #[ignore]
     fn trainer_kernel_timing() {

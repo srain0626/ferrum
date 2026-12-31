@@ -64,7 +64,7 @@
 | Glimmer 30B auto-MTP (TP=2) | lab, main `5cc122e`, 2026-12-31 | 라이브 캡처 동작: `captured 33 → 79 → 475`, 드롭 `0`; suffix-only 시작; 게이트 incumbent `46.75` vs 후보 `43.04 tok/s`, speedup `0.921` → **rejected_speed**; 트레이너 GPU 할당 실패로 CPU 폴백 `7810 ms/step` | **`0.1~0.2초/step`·`100+ tok/s` 미달성.** 실측을 위해 서빙을 `322초` 비웠다가 복구(health `ok`) |
 
 > **정직한 상태:** `v0.31.0`과 GPU 상주 AdamW 커밋은 `main`에 있지만, 태그·릴리즈·OTA 배포는 **여전히 보류** 중입니다. 2026-12-31 GPU 실측으로 루프와 게이트는 확인됐지만 Glimmer 학습은 CPU로 폴백했고, lab 서빙은 아직 `v0.30.0`입니다. Glimmer `100+ tok/s`도, 학습 `0.1~0.2초/step`도 달성되지 않았고 보장되지 않습니다. 둘 다 손익분기를 넘는 대량 증류와 Dense 본체 베이스라인 상향이 함께 필요합니다.
-> **Phase-1 핫픽스(Gemini 검수, 검증 완료):** 스트리밍 청크 grad 스크래치의 stale 누적 제거(`accum` 플래그, ROCm 패리티 rel_err 946 -> <2e-2), 게이트 전 트레이너 GPU 상주 해제·다음 사이클 재획득, AdamW NaN 가드 비트마스크(fast-math 안전)와 FP16 스냅 anchor, 트레이너 `embd_scale` 적용. **Phase-2 설계(미구현):** Frozen Q8_0 + eh_proj Diag+LoRA + Attn/FFN LoRA, Glimmer TP=2에서 89-115ms/step 분석 추정(불확실성 ±18-25%, 실측 아님).
+> **Phase-1 핫픽스(Gemini 검수, 검증 완료):** 스트리밍 청크 grad 스크래치의 stale 누적 제거(`accum` 플래그, ROCm 패리티 rel_err 946 -> <2e-2), 게이트 전 트레이너 GPU 상주 해제·다음 사이클 재획득, AdamW NaN 가드 비트마스크(fast-math 안전)와 FP16 스냅 anchor, 트레이너 `embd_scale` 적용. **Phase-2(구현 완료, Gemini 패치 검증·반영):** 전량 상주가 VRAM 예산에 안 들어가면 트레이너가 Frozen Q8_0 베이스 + eh_proj Diag+LoRA + Attn/FFN LoRA로 전환한다(학습 파라미터 7.8-12.2M, GPU 상주 AdamW, 저장 시 표준 Q8_0 GGUF 사이드카로 fold). RX 9070 XT(ROCm) Glimmer 형상 마이크로벤치(d=6656, ff=7680, m=16) 실측: Phase-1 `7755.83ms/step` -> Phase-2 **`208.20ms/step`**(37.3배). lab 2x RTX 2080 Ti TP=2는 **미실측**이며 분석 추정 `95-145ms/step`(불확실성 ±20-28%)이다.
 
 ### 버전별 벤치마크 이력
 
@@ -287,6 +287,9 @@ ferrum auto-mtp bench   -m dense.gguf --mtp-patch out.gguf [--min-speedup 1.03] 
 | `FERRUM_AUTO_MTP_MICRO_BATCH` | `16` | 배치 fwd/bwd 마이크로배치 행 수 (`1..64`로 clamp) |
 | `FERRUM_AUTO_MTP_GPU_ADAMW` | 켜짐 | `0`/`false`/`off`면 GPU 상주 AdamW 옵트아웃 |
 | `FERRUM_AUTO_MTP_RESIDENT_MB` | 여유 VRAM - 256 MiB | 트레이너 GPU 상주 예산 상한 (미러 우선, 이후 상주 AdamW) |
+| `FERRUM_AUTO_MTP_Q8_LORA` | auto | Phase-2 Frozen Q8_0 + Diag+LoRA 트레이너. 전량 상주가 VRAM 예산을 넘으면 자동 활성화, `1`/`force` 강제, `0`/`off` 비활성화 |
+| `FERRUM_AUTO_MTP_EH_RANK` | `64` | eh_proj LoRA rank (`4..256` clamp, 예산에 맞춰 축소) |
+| `FERRUM_AUTO_MTP_LORA_RANK` | `32` | Attn/FFN LoRA rank (`4..256` clamp, 예산에 맞춰 축소) |
 | `FERRUM_AUTO_MTP_STREAM_MB` | `64` | 상주하지 못하는 미러용 FP16 가중치 스트리밍 스크래치. 할당은 CPU 트레이너로 떨어지지 않고 파라미터 단위로 저하된다(상주 미러/스트리밍/호스트 grad). Glimmer급 스트리밍 속도는 lab 재실측 전 |
 
 상태(포집/드롭 카운트, self-play 위치, 게이트 결과와 speedup, 트레이너 ms/step)는 서버 상태/메트릭에 노출됩니다. [벤치마크](#벤치마크-및-비교-결과)의 정직한 상태 표기를 보세요. Glimmer 사이드카는 아직 게이트를 못 넘었고, GPU 학습 step 시간은 아직 미실측입니다.
@@ -492,7 +495,7 @@ answer, summary = harness.run_agent(
 ## 테스트
 
 ```bash
-# 순수 Rust 단위 · GPU · HTTP · 에이전트 · SSH mux · 비동기 BG · TUI · 인스톨러 테스트 (218 passed, 0 failed, 2 ignored — `cargo test --offline`)
+# 순수 Rust 단위 · GPU · HTTP · 에이전트 · SSH mux · 비동기 BG · TUI · 인스톨러 테스트 (224 passed, 0 failed, 3 ignored — `cargo test --offline`)
 cargo test --offline --manifest-path rust_backend/Cargo.toml
 
 # Python 표준 라이브러리 전용 테스트 (60개: 모의 서버, MCP, A2A, 브라우저, TUI/GUI, 누출/의존성 감사)

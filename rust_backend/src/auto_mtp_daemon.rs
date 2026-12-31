@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use crate::tiered_store::{FrmtSample, FRMT_TOP_K};
 
 /// Flag bit on `FrmtSample.flags`: teacher distribution came from a GPU
-/// TopK row, so `tail_lse` is unavailable (`-1e9`) and the trainer falls
-/// back to top32-renormalized KL (see `subspace_kl_and_grad`).
+/// TopK row without an exact full-vocab `tail_lse` (`-1e9`). The trainer
+/// reconstructs a bounded Zipfian tail log-mass from the Top-32 boundary
+/// slope so all 64 negative tail samples remain active (see `subspace_kl_and_grad`).
 pub const FRMT_FLAG_NO_TAIL: u16 = 1;
 
 // ---------------------------------------------------------------------------

@@ -191,21 +191,26 @@ fn load_gguf_f32(gguf: &GgufModelFile, name: &str) -> Option<(Vec<usize>, Vec<f3
     Some((ti.dims.clone(), out))
 }
 
-fn encode_matrix_bytes(data: &[f32], cols: usize, rows: usize, prefer_q8: bool) -> (GgmlType, Vec<u8>) {
-    if prefer_q8 && cols >= 32 && cols % 32 == 0 {
-        let nb = cols / 32;
-        let mut out = Vec::with_capacity(rows * nb * 34);
-        let mut qtmp = Vec::with_capacity(nb);
-        for r in 0..rows {
-            quantize_f32_to_q8_0(&data[r * cols..(r + 1) * cols], &mut qtmp);
-            for blk in &qtmp {
-                out.extend_from_slice(&f32_to_f16(blk.d).to_le_bytes());
-                for &q in &blk.qs {
-                    out.push(q as u8);
-                }
+pub(crate) fn encode_q8_0_matrix(data: &[f32], cols: usize, rows: usize) -> Vec<u8> {
+    debug_assert!(cols >= 32 && cols % 32 == 0 && data.len() >= rows * cols);
+    let nb = cols / 32;
+    let mut out = Vec::with_capacity(rows * nb * 34);
+    let mut qtmp = Vec::with_capacity(nb);
+    for r in 0..rows {
+        quantize_f32_to_q8_0(&data[r * cols..(r + 1) * cols], &mut qtmp);
+        for blk in &qtmp {
+            out.extend_from_slice(&f32_to_f16(blk.d).to_le_bytes());
+            for &q in &blk.qs {
+                out.push(q as u8);
             }
         }
-        (GgmlType::Q8_0, out)
+    }
+    out
+}
+
+fn encode_matrix_bytes(data: &[f32], cols: usize, rows: usize, prefer_q8: bool) -> (GgmlType, Vec<u8>) {
+    if prefer_q8 && cols >= 32 && cols % 32 == 0 {
+        (GgmlType::Q8_0, encode_q8_0_matrix(data, cols, rows))
     } else {
         let mut out = Vec::with_capacity(data.len() * 4);
         for &v in data {

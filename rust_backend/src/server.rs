@@ -1516,10 +1516,12 @@ fn spawn_auto_mtp_daemon(state: Arc<ServerState>) {
                         let should_yield = || auto_mtp_busy(&state);
                         let metrics = tr.train_loop(dev, &samples, train_steps, 16, 2e-4, 4, &should_yield);
                         eprintln!(
-                            "ferrum auto-mtp: train cycle steps={} gpu={} gpu_adamw={} micro_batch={} ms/step={:.1} eval_s={:.2} val_kl={:.4} tau={:.4} preempted={}",
+                            "ferrum auto-mtp: train cycle steps={} gpu={} gpu_adamw={} q8_lora={} trainable={} micro_batch={} ms/step={:.1} eval_s={:.2} val_kl={:.4} tau={:.4} preempted={}",
                             metrics.steps_done,
                             metrics.used_gpu,
                             metrics.gpu_adamw,
+                            metrics.q8_lora,
+                            metrics.trainable_params,
                             metrics.micro_batch,
                             metrics.ms_per_step(),
                             metrics.eval_s,

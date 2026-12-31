@@ -64,7 +64,7 @@ These are the newest observations. They were **not** all measured under the same
 | Auto-MTP on Glimmer 30B (TP=2) | Lab, main `5cc122e`, 2026-12-31 | Live capture works: `captured 33 → 79 → 475`, drops `0`; suffix-only start; gate incumbent `46.75` vs candidate `43.04 tok/s`, speedup `0.921` → **rejected_speed**; trainer GPU allocation failed → CPU fallback `7810 ms/step` | **`0.1-0.2 s/step` and `100+ tok/s` not reached.** Serving was emptied for `322 s` for the measurement, then restored (health `ok`) |
 
 > **Honest status:** `v0.31.0` and the GPU-resident AdamW commits are on `main`, but the tag, release, and OTA rollout are **still on hold** — GPU measurement (2026-12-31) confirmed the loop and the gate, but Glimmer training fell back to CPU; lab serving is still `v0.30.0`. Neither `100+ tok/s` on Glimmer nor `0.1-0.2 s/step` training is reached or guaranteed — both need large-scale distillation past break-even acceptance plus a faster Dense baseline.
-> **Phase-1 hotfix (Gemini audit, verified):** streaming chunk grad scratch no longer accumulates stale data (`accum` flag; ROCm parity probe rel_err 946 -> <2e-2), trainer GPU residency is released before the live gate and re-acquired next cycle, AdamW NaN guards use IEEE bitmasks (fast-math safe) with FP16-snapped anchors, and `embd_scale` is applied in the trainer. **Phase-2 design (not implemented):** Frozen Q8_0 + eh_proj Diag+LoRA + Attn/FFN LoRA, analytically estimated at 89-115 ms/step on Glimmer TP=2 with +/-18-25% uncertainty — an estimate, not a measurement.
+> **Phase-1 hotfix (Gemini audit, verified):** streaming chunk grad scratch no longer accumulates stale data (`accum` flag; ROCm parity probe rel_err 946 -> <2e-2), trainer GPU residency is released before the live gate and re-acquired next cycle, AdamW NaN guards use IEEE bitmasks (fast-math safe) with FP16-snapped anchors, and `embd_scale` is applied in the trainer. **Phase-2 (implemented, Gemini patch verified and applied):** when full residency does not fit the VRAM budget, the trainer switches to Frozen Q8_0 base weights + eh_proj Diag+LoRA + Attn/FFN LoRA (7.8-12.2M trainable params, GPU-resident AdamW, folded back to a standard Q8_0 GGUF sidecar on save). Measured on an RX 9070 XT (ROCm) Glimmer-shape microbench (d=6656, ff=7680, m=16): Phase-1 `7755.83 ms/step` -> Phase-2 **`208.20 ms/step`** (37.3x). Lab 2x RTX 2080 Ti TP=2 is **not yet measured** — analytical estimate `95-145 ms/step` (+/-20-28% uncertainty), not a measurement.
 
 ### Benchmark history by version
 
@@ -287,6 +287,9 @@ ferrum auto-mtp bench   -m dense.gguf --mtp-patch out.gguf [--min-speedup 1.03] 
 | `FERRUM_AUTO_MTP_MICRO_BATCH` | `16` | Micro-batch rows for batched fwd/bwd (clamped `1..64`) |
 | `FERRUM_AUTO_MTP_GPU_ADAMW` | on | `0`/`false`/`off` opts out of GPU-resident AdamW |
 | `FERRUM_AUTO_MTP_RESIDENT_MB` | free VRAM - 256 MiB | Budget cap for trainer GPU residency (mirrors first, then resident AdamW) |
+| `FERRUM_AUTO_MTP_Q8_LORA` | auto | Phase-2 Frozen Q8_0 + Diag+LoRA trainer. Auto-enables when full residency exceeds the VRAM budget; `1`/`force` forces on, `0`/`off` disables |
+| `FERRUM_AUTO_MTP_EH_RANK` | `64` | eh_proj LoRA rank (clamped `4..256`, shrunk to fit budget) |
+| `FERRUM_AUTO_MTP_LORA_RANK` | `32` | Attn/FFN LoRA rank (clamped `4..256`, shrunk to fit budget) |
 | `FERRUM_AUTO_MTP_STREAM_MB` | `64` | FP16 weight-streaming scratch for mirrors that do not fit resident; allocation degrades per-parameter (resident mirror / streaming / host grads) instead of dropping to the CPU trainer. Glimmer-scale streaming speed is not yet re-measured on lab |
 
 Status (capture/drop counts, self-play position, gate result and speedup, trainer ms/step) is exposed in the server status/metrics. See the honest-status note in [Benchmarks](#benchmarks--comparison): the Glimmer sidecar has not passed the gate yet, and GPU training step time is still unmeasured.
@@ -492,7 +495,7 @@ answer, summary = harness.run_agent(
 ## Testing
 
 ```bash
-# Pure-Rust unit, GPU, HTTP, agent, SSH mux, async BG, TUI & installer suite (218 passed, 0 failed, 2 ignored — `cargo test --offline`)
+# Pure-Rust unit, GPU, HTTP, agent, SSH mux, async BG, TUI & installer suite (224 passed, 0 failed, 3 ignored — `cargo test --offline`)
 cargo test --offline --manifest-path rust_backend/Cargo.toml
 
 # Python stdlib-only suite (60 tests: E2E mock server, MCP, A2A, browser, TUI/GUI, leak & dep audits)
