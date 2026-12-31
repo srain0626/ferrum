@@ -191,6 +191,22 @@ impl Drop for LeaderRunningGuard<'_> {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct AutoMtpDaemonStatus {
+    pub enabled: bool,
+    pub phase: String,
+    pub generation: u64,
+    pub sidecar_path: String,
+    pub ring_valid_slots: u64,
+    pub ring_capacity_slots: u64,
+    pub train_steps: u64,
+    pub last_val_kl: f32,
+    pub last_tau_sim: f32,
+    pub promotions: u64,
+    pub preemptions: u64,
+    pub budget: Option<json::Val>,
+}
+
 pub struct ServerState {
     pub model: Arc<Model>,
     pub kv_pool: Mutex<KvPool>,
@@ -216,6 +232,7 @@ pub struct ServerState {
     pub prefix_tok_cache: Mutex<VecDeque<(u64, String, Vec<u32>)>>,
     pub active_agent_status: Mutex<Option<json::Val>>,
     pub flywheel: Option<Arc<crate::flywheel::FlywheelCollector>>,
+    pub auto_mtp_status: RwLock<AutoMtpDaemonStatus>,
     pub output_lang_policy: RwLock<OutputLangPolicy>,
     pub next_task_id: AtomicU64,
     pub total_prompt_tokens: AtomicU64,
@@ -250,6 +267,7 @@ impl ServerState {
                 OutputLangPolicy::default()
             });
         let init_slots = pool.slots.len().max(1);
+        let model_enabled_flag = (model.opts.auto_mtp || model.has_dense_auto_mtp()) && model.cfg.n_experts == 0;
         Self {
             model,
             kv_pool: Mutex::new(pool),
@@ -275,6 +293,11 @@ impl ServerState {
             prefix_tok_cache: Mutex::new(VecDeque::with_capacity(8)),
             active_agent_status: Mutex::new(None),
             flywheel: None,
+            auto_mtp_status: RwLock::new(AutoMtpDaemonStatus {
+                enabled: model_enabled_flag,
+                phase: if model_enabled_flag { "idle".to_string() } else { "disabled".to_string() },
+                ..AutoMtpDaemonStatus::default()
+            }),
             output_lang_policy: RwLock::new(init_lang),
             next_task_id: AtomicU64::new(1),
             total_prompt_tokens: AtomicU64::new(0),
@@ -1011,8 +1034,173 @@ pub fn serve(state: Arc<ServerState>, host: &str, port: u16) -> Result<(), Strin
         std::thread::sleep(std::time::Duration::from_secs(5));
         st_reap.maybe_reap_idle_burst_slots();
     });
+    if state.model.opts.auto_mtp && state.model.cfg.n_experts == 0 {
+        spawn_auto_mtp_daemon(Arc::clone(&state));
+    }
     for h in handles { let _ = h.join(); }
     Ok(())
+}
+
+fn spawn_auto_mtp_daemon(state: Arc<ServerState>) {
+    let _ = std::thread::Builder::new()
+        .name("ferrum-auto-mtp-daemon".to_string())
+        .spawn(move || {
+            let work_dir = state
+                .model
+                .opts
+                .auto_mtp_dir
+                .clone()
+                .unwrap_or_else(|| std::env::temp_dir().join("ferrum-auto-mtp"));
+            let _ = std::fs::create_dir_all(&work_dir);
+            let budget = crate::tiered_store::TieredBudgetPlanner::detect(
+                &work_dir,
+                256 * 1024 * 1024,
+                state.model.opts.auto_mtp_ring_mb,
+                state.model.opts.kv_ssd_cache_mb,
+            );
+            {
+                let mut st = state.auto_mtp_status.write().unwrap();
+                st.enabled = true;
+                st.phase = "init".to_string();
+                st.budget = Some(budget.to_json_val());
+            }
+            let init_path = work_dir.join("gen_000_init.gguf");
+            if !state.model.has_dense_auto_mtp() {
+                if !init_path.is_file() {
+                    let _ = crate::auto_mtp::scaffold_sidecar(&state.model.model_path, &init_path, 0.375);
+                }
+                if init_path.is_file() {
+                    let _ = state.model.hot_swap_dense_auto_mtp(&init_path);
+                }
+            }
+            let ring_path = work_dir.join("replay.frmt");
+            let mut generation = 0u64;
+            let mut best_val_kl = f32::INFINITY;
+            let mut best_tau_sim = 0.0f32;
+            {
+                let mut st = state.auto_mtp_status.write().unwrap();
+                st.phase = "idle".to_string();
+                st.sidecar_path = state
+                    .model
+                    .dense_auto_mtp_sidecar_path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+            }
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let busy = state.active_gpu_decoders.load(Ordering::Relaxed) > 0
+                    || state.queued_waiters.load(Ordering::Relaxed) > 0;
+                if busy {
+                    let mut st = state.auto_mtp_status.write().unwrap();
+                    st.phase = "paused_traffic".to_string();
+                    continue;
+                }
+                let ring = match crate::tiered_store::FrmtMmapRing::open_or_create(
+                    Some(&ring_path),
+                    state.model.cfg.n_embd,
+                    0,
+                    budget.ssd_ring_bytes,
+                    budget.hot_shard_ram_bytes.min(256 * 1024 * 1024),
+                ) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        continue;
+                    }
+                };
+                let valid = ring.valid_slots();
+                let cap = ring.capacity_slots();
+                {
+                    let mut st = state.auto_mtp_status.write().unwrap();
+                    st.ring_valid_slots = valid;
+                    st.ring_capacity_slots = cap;
+                }
+                if valid < 64 {
+                    let mut st = state.auto_mtp_status.write().unwrap();
+                    st.phase = "waiting_samples".to_string();
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    continue;
+                }
+                let Some(cur_sidecar) = state.model.dense_auto_mtp_sidecar_path() else {
+                    continue;
+                };
+                let samples = ring.load_all(512);
+                let n_thr = budget.threads_for(state.active_gpu_decoders.load(Ordering::Relaxed));
+                let mut trainer = match crate::auto_mtp_train::HybridCpuGpuTrainer::from_model(
+                    &state.model,
+                    &cur_sidecar,
+                    true,
+                    n_thr,
+                ) {
+                    Ok(t) => t,
+                    Err(_) => continue,
+                };
+                {
+                    let mut st = state.auto_mtp_status.write().unwrap();
+                    st.phase = "training".to_string();
+                }
+                let should_yield = || {
+                    state.active_gpu_decoders.load(Ordering::Relaxed) > 0
+                        || state.queued_waiters.load(Ordering::Relaxed) > 0
+                };
+                let metrics = trainer.train_loop(None, &samples, 16, 16, 2e-4, 4, &should_yield);
+                {
+                    let mut st = state.auto_mtp_status.write().unwrap();
+                    st.train_steps += metrics.steps_done as u64;
+                    st.last_val_kl = metrics.val_kl;
+                    st.last_tau_sim = metrics.tau_sim;
+                    if metrics.preempted {
+                        st.preemptions += 1;
+                        st.phase = "preempted".to_string();
+                    }
+                }
+                let kl_ok = !best_val_kl.is_finite() || metrics.val_kl <= best_val_kl - 0.02;
+                let tau_ok = metrics.tau_sim >= best_tau_sim;
+                let disk_ok = crate::os::disk_free_bytes(&work_dir)
+                    .map(|b| b > crate::tiered_store::DISK_FREE_WATERMARK_BYTES)
+                    .unwrap_or(false);
+                if metrics.steps_done >= 8 && kl_ok && tau_ok && trainer.params_all_finite() && disk_ok {
+                    generation += 1;
+                    let cand_path = work_dir.join(format!("gen_{:03}.gguf", generation));
+                    if trainer
+                        .save_sidecar(
+                            &cand_path,
+                            &[
+                                ("ferrum.auto_mtp.val_kl", metrics.val_kl),
+                                ("ferrum.auto_mtp.tau_sim", metrics.tau_sim),
+                            ],
+                        )
+                        .is_ok()
+                        && state.model.hot_swap_dense_auto_mtp(&cand_path).is_ok()
+                    {
+                        best_val_kl = metrics.val_kl;
+                        best_tau_sim = metrics.tau_sim;
+                        let mut st = state.auto_mtp_status.write().unwrap();
+                        st.generation = generation;
+                        st.promotions += 1;
+                        st.sidecar_path = cand_path.display().to_string();
+                        st.phase = "promoted".to_string();
+                        // Retain at most 3 `gen_*.gguf` sidecar checkpoints.
+                        if let Ok(rd) = std::fs::read_dir(&work_dir) {
+                            let mut gens: Vec<std::path::PathBuf> = rd
+                                .flatten()
+                                .map(|e| e.path())
+                                .filter(|p| {
+                                    let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                                    nm.starts_with("gen_") && nm.ends_with(".gguf")
+                                })
+                                .collect();
+                            gens.sort();
+                            while gens.len() > 3 {
+                                let old = gens.remove(0);
+                                let _ = std::fs::remove_file(old);
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
 }
 
 #[allow(dead_code)]
@@ -1804,6 +1992,29 @@ fn handle_conn(sock: TcpStream, state: Arc<ServerState>) -> Result<(), String> {
                 m.insert("tasks_done".to_string(), json::Val::Num(sum.tasks_done as f64));
                 m.insert("tasks_total".to_string(), json::Val::Num(sum.tasks_total as f64));
                 m.insert("active_task".to_string(), json::Val::Str(sum.active_task));
+                write_json_conn(&mut writer, 200, "OK", &json::Val::Obj(m), keep_alive);
+            }
+            ("GET", "/v1/auto-mtp/status") => {
+                let st = state.auto_mtp_status.read().unwrap();
+                let mut m = BTreeMap::new();
+                m.insert("enabled".to_string(), json::Val::Bool(st.enabled));
+                m.insert("phase".to_string(), json::Val::Str(st.phase.clone()));
+                m.insert("generation".to_string(), json::Val::Num(st.generation as f64));
+                m.insert("sidecar_path".to_string(), json::Val::Str(st.sidecar_path.clone()));
+                m.insert(
+                    "sidecar_vram_mb".to_string(),
+                    json::Val::Num(((state.model.dense_auto_mtp_vram_bytes() as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0),
+                );
+                m.insert("ring_valid_slots".to_string(), json::Val::Num(st.ring_valid_slots as f64));
+                m.insert("ring_capacity_slots".to_string(), json::Val::Num(st.ring_capacity_slots as f64));
+                m.insert("train_steps".to_string(), json::Val::Num(st.train_steps as f64));
+                m.insert("last_val_kl".to_string(), json::Val::Num(st.last_val_kl as f64));
+                m.insert("last_tau_sim".to_string(), json::Val::Num(st.last_tau_sim as f64));
+                m.insert("promotions".to_string(), json::Val::Num(st.promotions as f64));
+                m.insert("preemptions".to_string(), json::Val::Num(st.preemptions as f64));
+                if let Some(ref b) = st.budget {
+                    m.insert("budget".to_string(), b.clone());
+                }
                 write_json_conn(&mut writer, 200, "OK", &json::Val::Obj(m), keep_alive);
             }
             ("GET", "/v1/output-lang") => {
@@ -2877,8 +3088,13 @@ fn generate_for_prompt(
             && state.model.opts.spec_type == SpecType::DraftMtp
             && state.model.cfg.n_nextn_layers > 0
             && state.model.opts.spec_draft_n_max > 0;
+        let want_auto_mtp = !want_dflash
+            && !want_mtp
+            && (state.model.has_dense_auto_mtp() || state.model.opts.auto_mtp)
+            && state.model.cfg.n_experts == 0;
         let want_ngram = !want_dflash
             && !want_mtp
+            && !want_auto_mtp
             && state.model.opts.spec_draft_n_max > 0
             && matches!(state.model.opts.spec_type, SpecType::Ngram | SpecType::DraftMtp | SpecType::DraftDFlash);
         let is_greedy = params.temperature <= 1e-5;
@@ -3044,8 +3260,17 @@ fn generate_for_prompt(
                 if !stop0 {
                     let mut step_params = params.clone();
                     while gen_ids.len() < max_gen && slot.n_past < slot.n_ctx {
-                        step_params.stop_spec_after_tok = if lang_mask.is_some() && guard.in_think {
-                            guard.think_end_id
+                        step_params.stop_spec_after_tok = if lang_mask.is_some() {
+                            if guard.in_think {
+                                guard.think_end_id
+                            } else {
+                                guard.think_start_id
+                            }
+                        } else {
+                            None
+                        };
+                        step_params.stop_spec_after_tok_alt = if lang_mask.is_some() && is_muse {
+                            state.model.tok.token_to_id.get("<|message|>").copied()
                         } else {
                             None
                         };
@@ -3092,6 +3317,15 @@ fn generate_for_prompt(
                             )
                         } else if want_mtp {
                             state.model.gpu_mtp_step_with_sampler(
+                                &mut slot,
+                                cur_tok,
+                                state.model.opts.spec_draft_n_max,
+                                &mut sampler,
+                                &history,
+                                &step_params,
+                            )
+                        } else if want_auto_mtp {
+                            state.model.gpu_auto_mtp_step_with_sampler(
                                 &mut slot,
                                 cur_tok,
                                 state.model.opts.spec_draft_n_max,

@@ -440,7 +440,36 @@ fn find_nvrtc_dirs() -> Vec<PathBuf> {
             }
         }
         if let Ok(home) = std::env::var("HOME") {
-            let local_lib = PathBuf::from(home).join(".local/lib");
+            let home_pb = PathBuf::from(&home);
+            for base in [home_pb.clone(), home_pb.join("build-opt")] {
+                if let Ok(entries) = std::fs::read_dir(&base) {
+                    let mut roots: Vec<PathBuf> = entries
+                        .flatten()
+                        .filter_map(|e| {
+                            let nm = e.file_name().to_string_lossy().to_string();
+                            if nm.starts_with("cuda") && e.path().is_dir() {
+                                Some(e.path())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    roots.sort();
+                    roots.reverse();
+                    for r in roots {
+                        push_cuda_bin_subdirs(&mut dirs, &r);
+                    }
+                }
+            }
+            for extra in [
+                home_pb.join("build-opt/pylibs/nvidia/cuda_nvrtc/lib"),
+                home_pb.join("ferrum/cuda12-lib"),
+            ] {
+                if extra.is_dir() {
+                    dirs.push(extra);
+                }
+            }
+            let local_lib = home_pb.join(".local/lib");
             if let Ok(entries) = std::fs::read_dir(local_lib) {
                 for e in entries.flatten() {
                     if e.file_name().to_string_lossy().starts_with("python") {
@@ -2047,6 +2076,32 @@ fn compile_via_nvcc_cli(cc: i32, src: &str, tag: &str, ptx_cache: &Path) -> Resu
     nvcc_cands.push(PathBuf::from("nvcc.exe"));
     #[cfg(unix)]
     {
+        if let Ok(home) = std::env::var("HOME") {
+            let home_pb = PathBuf::from(&home);
+            for base in [home_pb.clone(), home_pb.join("build-opt")] {
+                if let Ok(entries) = std::fs::read_dir(&base) {
+                    let mut roots: Vec<PathBuf> = entries
+                        .flatten()
+                        .filter_map(|e| {
+                            let nm = e.file_name().to_string_lossy().to_string();
+                            if nm.starts_with("cuda") && e.path().is_dir() {
+                                Some(e.path())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    roots.sort();
+                    roots.reverse();
+                    for r in roots {
+                        let cand = r.join("bin/nvcc");
+                        if cand.is_file() {
+                            nvcc_cands.push(cand);
+                        }
+                    }
+                }
+            }
+        }
         nvcc_cands.push(PathBuf::from("/usr/local/cuda/bin/nvcc"));
         nvcc_cands.push(PathBuf::from("nvcc"));
     }

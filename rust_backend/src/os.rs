@@ -1998,6 +1998,122 @@ pub fn windows_external_gpu_dedicated_bytes() -> u64 {
     }
 }
 
+/// Free disk space available to the caller for the filesystem containing `path`.
+/// Walks upward to the nearest existing ancestor; returns `None` when unsupported or unreadable.
+pub fn disk_free_bytes(path: &Path) -> Option<u64> {
+    let mut probe = path;
+    while !probe.exists() {
+        match probe.parent() {
+            Some(p) if !p.as_os_str().is_empty() => probe = p,
+            _ => {
+                probe = Path::new(".");
+                break;
+            }
+        }
+    }
+    #[cfg(windows)]
+    unsafe {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                dir: *const u16,
+                free_avail: *mut u64,
+                total_bytes: *mut u64,
+                total_free: *mut u64,
+            ) -> i32;
+        }
+        let mut wide: Vec<u16> = probe.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let (mut free_avail, mut total, mut total_free) = (0u64, 0u64, 0u64);
+        if GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, &mut total, &mut total_free) != 0 {
+            return Some(free_avail);
+        }
+        None
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    unsafe {
+        extern "C" {
+            fn statvfs(path: *const core::ffi::c_char, buf: *mut u64) -> i32;
+        }
+        let c = CString::new(probe.to_string_lossy().as_bytes()).ok()?;
+        let mut buf = [0u64; 32];
+        if statvfs(c.as_ptr(), buf.as_mut_ptr()) == 0 {
+            let frsize = if buf[1] > 0 { buf[1] } else { buf[0] };
+            return Some(buf[4].saturating_mul(frsize));
+        }
+        None
+    }
+    #[cfg(not(any(windows, all(target_os = "linux", target_arch = "x86_64"))))]
+    {
+        let _ = probe;
+        None
+    }
+}
+
+/// Positioned write of all bytes in `buf` at file byte `offset` without disturbing seek cursor.
+#[cfg_attr(unix, allow(unused_mut))]
+pub fn pwrite_all(file: &std::fs::File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            let n = file.seek_write(buf, offset)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "seek_write returned 0",
+                ));
+            }
+            buf = &buf[n..];
+            offset = offset.saturating_add(n as u64);
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(buf, offset)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (file, buf, offset);
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "pwrite unsupported"))
+    }
+}
+
+/// Positioned exact read filling `buf` from file byte `offset` without disturbing seek cursor.
+#[allow(dead_code)]
+#[cfg_attr(unix, allow(unused_mut))]
+pub fn pread_exact(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            let n = file.seek_read(buf, offset)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "seek_read hit EOF",
+                ));
+            }
+            buf = &mut buf[n..];
+            offset = offset.saturating_add(n as u64);
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (file, buf, offset);
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "pread unsupported"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2048,6 +2164,27 @@ mod tests {
         mm.prefetch_range(4096, 4096);
         let _ = std::fs::remove_file(&tmp);
         let _ext = windows_external_gpu_dedicated_bytes();
+    }
+
+    #[test]
+    fn disk_free_and_positioned_io_work() {
+        let dir = std::env::temp_dir();
+        if let Some(free) = disk_free_bytes(&dir) {
+            assert!(free > 0);
+        }
+        let non_exist = dir.join("ferrum_nonexistent_subdir_xyz").join("file.bin");
+        if let Some(free2) = disk_free_bytes(&non_exist) {
+            assert!(free2 > 0);
+        }
+        let tmp = dir.join(format!("ferrum_pio_{}.bin", std::process::id()));
+        let f = std::fs::OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&tmp).unwrap();
+        f.set_len(4096).unwrap();
+        pwrite_all(&f, b"FERRUM_PIO", 1024).unwrap();
+        let mut back = [0u8; 10];
+        pread_exact(&f, &mut back, 1024).unwrap();
+        assert_eq!(&back, b"FERRUM_PIO");
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]

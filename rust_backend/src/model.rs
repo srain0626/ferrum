@@ -165,6 +165,10 @@ pub struct LoadOptions {
     pub ctk: KvQuant,
     pub ctv: KvQuant,
     pub kv_ram_cache_mb: usize,
+    pub kv_ssd_cache_mb: Option<usize>,
+    pub auto_mtp: bool,
+    pub auto_mtp_dir: Option<std::path::PathBuf>,
+    pub auto_mtp_ring_mb: Option<usize>,
     pub spec_type: SpecType,
     pub spec_draft_n_max: usize,
     pub spec_draft_p_min: f32,
@@ -190,6 +194,10 @@ impl Default for LoadOptions {
             ctk: KvQuant::F16,
             ctv: KvQuant::F16,
             kv_ram_cache_mb: 0,
+            kv_ssd_cache_mb: None,
+            auto_mtp: false,
+            auto_mtp_dir: None,
+            auto_mtp_ring_mb: None,
             spec_type: SpecType::None,
             spec_draft_n_max: 0,
             spec_draft_p_min: 0.5,
@@ -910,7 +918,33 @@ fn is_mtp_patch_gguf(path: &Path) -> bool {
         && !g.tensors.contains_key("token_embd.weight")
 }
 
+#[derive(Clone, Debug)]
+struct DenseAutoMtpPending {
+    drafts: Vec<u32>,
+    d1_margin: f32,
+    d1_runner_up: Option<u32>,
+    expected_pos: usize,
+    expected_cur_tok: u32,
+}
+
+pub struct DenseAutoMtpState {
+    pub sidecar_path: std::path::PathBuf,
+    #[allow(dead_code)]
+    pub gguf: Arc<GgufModelFile>,
+    pub cfg: crate::auto_mtp::AutoMtpConfig,
+    pub cpu: crate::auto_mtp::DenseAutoMtpCpu,
+    pub gpu: Option<crate::gpu_stream::DenseAutoMtpGpu>,
+    pending: std::sync::Mutex<HashMap<usize, DenseAutoMtpPending>>,
+    stashed_tap_pos: std::sync::Mutex<HashMap<usize, usize>>,
+}
+
+thread_local! {
+    static CPU_TAP_CAPTURE: std::cell::RefCell<Option<([usize; 3], Vec<f32>)>> = const { std::cell::RefCell::new(None) };
+}
+
 pub struct Model {
+    pub model_path: std::path::PathBuf,
+    #[allow(dead_code)]
     pub gguf: Arc<GgufModelFile>,
     pub cfg: ModelConfig,
     pub tok: Tokenizer,
@@ -926,6 +960,10 @@ pub struct Model {
     dual_stream: Option<DualStreamPlan>,
     ppn_stream: Option<PpNStreamPlan>,
     dflash: Option<DFlash2Engine>,
+    dense_auto_mtp: std::sync::RwLock<Option<Arc<DenseAutoMtpState>>>,
+    pub suffix_drafter: crate::auto_mtp::SuffixCoopDrafter,
+    #[allow(dead_code)]
+    pub auto_mtp_ring: std::sync::Mutex<Option<crate::tiered_store::FrmtMmapRing>>,
     dual_step_mu: std::sync::Mutex<()>,
     ram_cache: std::sync::Mutex<Option<crate::ram_cache::RamKvCache>>,
     pub flywheel: std::sync::OnceLock<Arc<crate::flywheel::FlywheelCollector>>,
@@ -939,6 +977,20 @@ impl Drop for Model {
     fn drop(&mut self) {
         let dev0_opt = self.engine.gpu.as_ref().and_then(|g| g.as_stream_device());
         let dev1_opt = self.engine.gpu_peer.as_ref().and_then(|g| g.as_stream_device());
+        if let Ok(mut wg) = self.dense_auto_mtp.write() {
+            if let Some(mut st_arc) = wg.take() {
+                if let Some(st) = Arc::get_mut(&mut st_arc) {
+                    if let Some(mut gm) = st.gpu.take() {
+                        let t_single = self.gpu_stream.as_ref().zip(dev0_opt);
+                        let t_dual = match (&self.dual_stream, dev0_opt, dev1_opt) {
+                            (Some(d), Some(d0), Some(d1)) => Some((d, d0, d1)),
+                            _ => None,
+                        };
+                        gm.free_all(t_single, t_dual);
+                    }
+                }
+            }
+        }
         if let Some(mut df) = self.dflash.take() {
             let t_single = self.gpu_stream.as_ref().zip(dev0_opt);
             let t_dual = match (&self.dual_stream, dev0_opt, dev1_opt) {
@@ -1024,6 +1076,7 @@ impl Model {
         mut opts: LoadOptions,
         alias: Option<String>,
     ) -> Result<Self, String> {
+        let model_path_buf = path.as_ref().to_path_buf();
         let mut gguf_raw = GgufModelFile::open(&path)?;
         let mut patch_to_apply: Option<std::path::PathBuf> = opts.mtp_patch_path.clone();
         if patch_to_apply.is_none() {
@@ -1033,15 +1086,36 @@ impl Model {
                 }
             }
         }
-        if patch_to_apply.is_none() {
+        let mut auto_mtp_sidecar_to_mount: Option<std::path::PathBuf> = None;
+        if let Some(ref pp) = patch_to_apply {
+            if crate::auto_mtp::is_auto_mtp_v1_gguf(pp) {
+                auto_mtp_sidecar_to_mount = Some(pp.clone());
+                patch_to_apply = None;
+            }
+        }
+        if patch_to_apply.is_none() && auto_mtp_sidecar_to_mount.is_none() {
             if let Some(ref dp) = opts.draft_model_path {
-                if is_mtp_patch_gguf(dp) {
+                if crate::auto_mtp::is_auto_mtp_v1_gguf(dp) {
+                    auto_mtp_sidecar_to_mount = Some(dp.clone());
+                    opts.draft_model_path = None;
+                    if opts.spec_type == SpecType::None {
+                        opts.spec_type = SpecType::DraftMtp;
+                    }
+                } else if is_mtp_patch_gguf(dp) {
                     patch_to_apply = Some(dp.clone());
                     opts.draft_model_path = None;
                     if opts.spec_type == SpecType::None {
                         opts.spec_type = SpecType::DraftMtp;
                     }
                 }
+            }
+        }
+        if auto_mtp_sidecar_to_mount.is_some() {
+            if opts.spec_type == SpecType::None {
+                opts.spec_type = SpecType::DraftMtp;
+            }
+            if opts.spec_draft_n_max == 0 {
+                opts.spec_draft_n_max = 2;
             }
         }
         if let Some(ref pp) = patch_to_apply {
@@ -1141,7 +1215,8 @@ impl Model {
         // Fast path: 100% GPU-resident single- or dual-stream CUDA / ROCm engine for `qwen4exp` & `muse-glimmer`.
         let stream_dev0 = engine.gpu.as_ref().and_then(|g| g.as_stream_device());
         let stream_dev1 = engine.gpu_peer.as_ref().and_then(|g| g.as_stream_device());
-        let use_stream_fast = stream_dev0.is_some()
+        let use_stream_fast = opts.n_gpu_layers > 0
+            && stream_dev0.is_some()
             && cfg.arch.supports_gpu_stream()
             && std::env::var("FERRUM_ROCM_LEGACY").ok().as_deref() != Some("1")
             && std::env::var("FERRUM_CUDA_LEGACY").ok().as_deref() != Some("1")
@@ -1290,7 +1365,7 @@ impl Model {
             }
         }
 
-        if gpu_stream.is_none() && dual_stream.is_none() && ppn_stream.is_none() {
+        if opts.n_gpu_layers > 0 && gpu_stream.is_none() && dual_stream.is_none() && ppn_stream.is_none() {
             let vram_budget = engine.total_gpu_vram_free(reserve);
 
             let mut names: Vec<(u8, usize, String)> = gguf
@@ -1429,7 +1504,8 @@ impl Model {
             }
         }
 
-        Ok(Self {
+        let model = Self {
+            model_path: model_path_buf,
             gguf,
             cfg,
             tok,
@@ -1445,6 +1521,9 @@ impl Model {
             dual_stream,
             ppn_stream,
             dflash,
+            dense_auto_mtp: std::sync::RwLock::new(None),
+            suffix_drafter: crate::auto_mtp::SuffixCoopDrafter::new(),
+            auto_mtp_ring: std::sync::Mutex::new(None),
             dual_step_mu: std::sync::Mutex::new(()),
             ram_cache: std::sync::Mutex::new(None),
             flywheel: std::sync::OnceLock::new(),
@@ -1452,7 +1531,11 @@ impl Model {
             cpu_bytes_resident,
             n_gpu_tensors,
             n_cpu_tensors,
-        })
+        };
+        if let Some(ref sp) = auto_mtp_sidecar_to_mount {
+            model.hot_swap_dense_auto_mtp(sp)?;
+        }
+        Ok(model)
     }
 
     pub fn new_kv_pool(&self) -> KvPool {
@@ -1642,8 +1725,284 @@ impl Model {
         self.gpu_stream.is_some() || self.dual_stream.is_some() || self.ppn_stream.is_some()
     }
 
+    pub fn has_dual_stream(&self) -> bool {
+        self.dual_stream.is_some()
+    }
+
     pub fn has_gpu_dflash(&self) -> bool {
         self.dflash.is_some()
+    }
+
+    pub fn has_dense_auto_mtp(&self) -> bool {
+        self.dense_auto_mtp.read().ok().and_then(|g| g.as_ref().map(|_| true)).unwrap_or(false)
+    }
+
+    #[allow(dead_code)]
+    pub fn dense_auto_mtp_cfg(&self) -> Option<crate::auto_mtp::AutoMtpConfig> {
+        self.dense_auto_mtp.read().ok()?.as_ref().map(|s| s.cfg.clone())
+    }
+
+    pub fn dense_auto_mtp_sidecar_path(&self) -> Option<std::path::PathBuf> {
+        self.dense_auto_mtp.read().ok()?.as_ref().map(|s| s.sidecar_path.clone())
+    }
+
+    pub fn dense_auto_mtp_vram_bytes(&self) -> u64 {
+        self.dense_auto_mtp
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|s| s.gpu.as_ref().map(|gm| gm.vram_bytes)))
+            .unwrap_or(0)
+    }
+
+    pub fn clear_auto_mtp_slot(&self, slot_id: usize) {
+        if let Ok(g) = self.dense_auto_mtp.read() {
+            if let Some(ref st) = *g {
+                st.cpu.reset_slot(slot_id);
+                if let Ok(mut pg) = st.pending.lock() {
+                    pg.remove(&slot_id);
+                }
+                if let Ok(mut sg) = st.stashed_tap_pos.lock() {
+                    sg.remove(&slot_id);
+                }
+            }
+        }
+        self.suffix_drafter.clear_slot(slot_id);
+    }
+
+    /// Mount or atomically replace an `auto_mtp_v1` sidecar on this Dense model without
+    /// modifying base weights (`0` bytes altered) and without interrupting serving slots.
+    pub fn hot_swap_dense_auto_mtp(&self, sidecar_path: &Path) -> Result<(), String> {
+        let g_side = Arc::new(GgufModelFile::open(sidecar_path)?);
+        let cfg = crate::auto_mtp::AutoMtpConfig::from_base_and_sidecar(&self.cfg, &g_side)?;
+        let weights = crate::auto_mtp::AutoMtpWeights::from_gguf(&g_side, &cfg)?;
+        let cpu = crate::auto_mtp::DenseAutoMtpCpu::new(cfg.clone(), weights, self.opts.n_slots.max(1));
+
+        let dual_ctx = self.dual_stream.as_ref().zip(self.stream_gpu_pair());
+        let single_ctx = self.gpu_stream.as_ref().zip(self.stream_gpu());
+        let _dual_guard = dual_ctx.map(|_| self.dual_step_mu.lock().unwrap());
+        let step_guard = if dual_ctx.is_none() {
+            single_ctx.map(|(plan, _)| plan.lock_decode_step())
+        } else {
+            None
+        };
+
+        let gpu = if dual_ctx.is_some() || single_ctx.is_some() {
+            let t_single = single_ctx;
+            let t_dual = dual_ctx.map(|(du, (d0, d1))| (du, d0, d1));
+            match crate::gpu_stream::DenseAutoMtpGpu::try_build(
+                &g_side,
+                &cfg,
+                self.opts.n_slots.max(1),
+                t_single,
+                t_dual,
+            ) {
+                Ok(gm) => {
+                    eprintln!(
+                        "ferrum auto-mtp: mounted {} on GPU (ff={}, taps={:?}, swa={}, {:.1} MiB)",
+                        sidecar_path.display(),
+                        cfg.ffn_dim,
+                        cfg.tap_layers,
+                        cfg.sliding_window,
+                        gm.vram_bytes as f64 / (1024.0 * 1024.0)
+                    );
+                    Some(gm)
+                }
+                Err(e) => {
+                    eprintln!("ferrum auto-mtp: GPU mount skipped ({}); CPU reference active", e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let new_state = Arc::new(DenseAutoMtpState {
+            sidecar_path: sidecar_path.to_path_buf(),
+            gguf: g_side,
+            cfg,
+            cpu,
+            gpu,
+            pending: std::sync::Mutex::new(HashMap::new()),
+            stashed_tap_pos: std::sync::Mutex::new(HashMap::new()),
+        });
+        let old_opt = {
+            let mut wg = self.dense_auto_mtp.write().unwrap();
+            wg.replace(new_state)
+        };
+        if let Some(mut old_arc) = old_opt {
+            for _ in 0..100 {
+                if Arc::strong_count(&old_arc) == 1 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            if let Some(old_st) = Arc::get_mut(&mut old_arc) {
+                if let Some(mut gm) = old_st.gpu.take() {
+                    let t_single = single_ctx;
+                    let t_dual = dual_ctx.map(|(du, (d0, d1))| (du, d0, d1));
+                    gm.free_all(t_single, t_dual);
+                }
+            }
+            if let Ok(cur) = self.dense_auto_mtp.read() {
+                if let Some(ref ns) = *cur {
+                    if let Some(ref gm) = ns.gpu {
+                        let t_single = single_ctx;
+                        let t_dual = dual_ctx.map(|(du, (d0, d1))| (du, d0, d1));
+                        gm.reattach_taps(t_single, t_dual);
+                    }
+                }
+            }
+        }
+        drop(step_guard);
+        drop(_dual_guard);
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn auto_mtp_cpu_forward_step(&self, slot_id: usize, pos: usize, taps: [&[f32]; 3], emb: &[f32]) -> Option<Vec<f32>> {
+        let g = self.dense_auto_mtp.read().ok()?;
+        let st = g.as_ref()?;
+        Some(st.cpu.forward_step(slot_id, pos, taps, emb))
+    }
+
+    pub fn set_auto_mtp_tap_capture(
+        &self,
+        tap_layers: [usize; 3],
+        dst0: *mut core::ffi::c_void,
+        stride0: usize,
+        dst1: *mut core::ffi::c_void,
+        stride1: usize,
+    ) {
+        let d = self.cfg.n_embd;
+        if let Some(dual) = &self.dual_stream {
+            dual.set_auto_mtp_taps_rank0(dst0, stride0, vec![(tap_layers[0], 0, 0, d), (tap_layers[1], 0, d, d)]);
+            dual.set_auto_mtp_taps_rank1(dst1, stride1, vec![(tap_layers[2], 0, 0, d)]);
+        } else if let Some(plan) = &self.gpu_stream {
+            plan.set_dflash_taps(
+                dst0,
+                stride0,
+                vec![
+                    (tap_layers[0], 0, 0, d),
+                    (tap_layers[1], 0, d, d),
+                    (tap_layers[2], 0, 2 * d, d),
+                ],
+            );
+        }
+    }
+
+    pub fn clear_auto_mtp_tap_capture(&self) {
+        if let Some(dual) = &self.dual_stream {
+            dual.clear_auto_mtp_taps();
+        } else if let Some(plan) = &self.gpu_stream {
+            plan.clear_dflash_taps();
+        }
+        if let Ok(g) = self.dense_auto_mtp.read() {
+            if let Some(ref st) = *g {
+                if let Some(ref gm) = st.gpu {
+                    let t_single = self.gpu_stream.as_ref().zip(self.stream_gpu());
+                    let t_dual = self.dual_stream.as_ref().zip(self.stream_gpu_pair()).map(|(du, (d0, d1))| (du, d0, d1));
+                    gm.reattach_taps(t_single, t_dual);
+                }
+            }
+        }
+    }
+
+    pub fn read_auto_mtp_taps_f32(&self, b_cnt: usize, out: &mut [f32]) -> bool {
+        let d = self.cfg.n_embd;
+        if out.len() < b_cnt * 3 * d {
+            return false;
+        }
+        if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
+            let mut o0 = vec![0.0f32; b_cnt * 2 * d];
+            let mut o1 = vec![0.0f32; b_cnt * d];
+            if !dual.read_auto_mtp_taps_f32_tp2(dev0, dev1, &mut o0, &mut o1) {
+                return false;
+            }
+            for b in 0..b_cnt {
+                out[b * 3 * d..b * 3 * d + 2 * d].copy_from_slice(&o0[b * 2 * d..(b + 1) * 2 * d]);
+                out[b * 3 * d + 2 * d..(b + 1) * 3 * d].copy_from_slice(&o1[b * d..(b + 1) * d]);
+            }
+            true
+        } else if let (Some(plan), Some(dev)) = (&self.gpu_stream, self.stream_gpu()) {
+            plan.read_dflash_taps_f32(dev, &mut out[..b_cnt * 3 * d])
+        } else {
+            false
+        }
+    }
+
+    /// Forward `token` on `slot` (GPU stream single or TP=2) and return `(taps_3d, logits)`.
+    pub fn extract_dense_step_taps_and_logits(
+        &self,
+        slot: &mut Slot,
+        token: u32,
+        tap_buf0: *mut core::ffi::c_void,
+        tap_buf1: *mut core::ffi::c_void,
+        tap_layers: [usize; 3],
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let d = self.cfg.n_embd;
+        let pos = slot.n_past;
+        let mut emb = vec![0.0f32; d];
+        self.embed_row(token, &mut emb);
+        if self.dual_stream.is_some() {
+            self.set_auto_mtp_tap_capture(tap_layers, tap_buf0, 2 * d, tap_buf1, d);
+        } else {
+            self.set_auto_mtp_tap_capture(tap_layers, tap_buf0, 3 * d, std::ptr::null_mut(), 0);
+        }
+        let res = if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
+            let _g = self.dual_step_mu.lock().unwrap();
+            dual.forward_trunk_batch(dev0, dev1, slot.id, pos, 1, &emb, &[], -1, -1, false, LogitMode::Full, true, false, true)
+        } else if let (Some(plan), Some(dev)) = (&self.gpu_stream, self.stream_gpu()) {
+            let sg = plan.lock_decode_step();
+            sg.forward_trunk_batch(dev, &self.cfg, slot.id, pos, 1, &emb, &[], -1, -1, false, LogitMode::Full, true, false, true)
+        } else {
+            Err("extract requires GPU stream".to_string())
+        };
+        let mut taps = vec![0.0f32; 3 * d];
+        let ok_taps = self.read_auto_mtp_taps_f32(1, &mut taps);
+        self.clear_auto_mtp_tap_capture();
+        let out = res?;
+        if !ok_taps {
+            return Err("failed reading hidden taps".to_string());
+        }
+        slot.tokens.push(token);
+        slot.n_past = pos + 1;
+        Ok((taps, out.logits))
+    }
+
+    /// Pure-CPU tap + logits extractor (used by unit tests and CPU-only machines).
+    pub fn extract_cpu_step_taps_and_logits(
+        &self,
+        slot: &mut Slot,
+        token: u32,
+        tap_layers: [usize; 3],
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let d = self.cfg.n_embd;
+        let pos = slot.n_past;
+        CPU_TAP_CAPTURE.with(|c| {
+            *c.borrow_mut() = Some((tap_layers, vec![0.0f32; 3 * d]));
+        });
+        let logits = self.forward_token(slot, token, pos);
+        let taps = CPU_TAP_CAPTURE.with(|c| c.borrow_mut().take().map(|(_, v)| v).unwrap_or_default());
+        slot.tokens.push(token);
+        slot.n_past = pos + 1;
+        Ok((taps, logits))
+    }
+
+    #[allow(dead_code)]
+    pub fn lm_head_from_hidden(&self, h_norm: &[f32]) -> Vec<f32> {
+        let mut logits = self.project_logits_raw(h_norm);
+        if self.cfg.logit_scale != 1.0 && self.cfg.logit_scale > 0.0 {
+            for v in &mut logits {
+                *v *= self.cfg.logit_scale;
+            }
+        }
+        if self.cfg.final_logit_softcap > 0.0 {
+            let c = self.cfg.final_logit_softcap;
+            for v in &mut logits {
+                *v = (*v / c).tanh() * c;
+            }
+        }
+        logits
     }
 
     pub fn headroom_floor_bytes(&self) -> u64 {
@@ -1993,7 +2352,26 @@ impl Model {
                     cap / (1024 * 1024),
                     self.opts.kv_ram_cache_mb
                 );
-                *guard = Some(crate::ram_cache::RamKvCache::new(cap, self.ram_fingerprint()));
+                let mut cache = crate::ram_cache::RamKvCache::new(cap, self.ram_fingerprint());
+                if let Some(ssd_mb) = self.opts.kv_ssd_cache_mb.filter(|&m| m > 0) {
+                    let base_dir = self
+                        .opts
+                        .auto_mtp_dir
+                        .clone()
+                        .unwrap_or_else(|| std::env::temp_dir().join("ferrum-kv-ssd"));
+                    let kv_dir = base_dir.join("kv_ssd");
+                    let plan = crate::tiered_store::TieredBudgetPlanner::detect(&base_dir, 0, None, Some(ssd_mb));
+                    if plan.ssd_kv_bytes > 0 {
+                        if let Ok(sw) = crate::tiered_store::TieredKvSwapper::shared(kv_dir, plan.ssd_kv_bytes) {
+                            eprintln!(
+                                "ferrum ssd-kv-cache: enabled cap={} MiB (8 GiB disk floor guarded)",
+                                plan.ssd_kv_bytes / (1024 * 1024)
+                            );
+                            cache.set_ssd_swapper(Some(sw));
+                        }
+                    }
+                }
+                *guard = Some(cache);
             }
         }
         guard
@@ -2067,7 +2445,7 @@ impl Model {
             return 0;
         }
         let guard = self.ram_cache_init();
-        guard.as_ref().map(|c| c.peek_lcp(prompt)).unwrap_or(0)
+        guard.as_ref().map(|c| c.peek_lcp_with_ssd(prompt)).unwrap_or(0)
     }
 
     pub fn ram_try_restore(&self, slot_id: usize, prompt: &[u32], reuse_n: usize) -> Option<usize> {
@@ -2076,7 +2454,7 @@ impl Model {
         }
         let (entry, lcp) = {
             let mut guard = self.ram_cache_init();
-            guard.as_mut()?.lookup(prompt)?
+            guard.as_mut()?.lookup_or_promote(prompt)?
         };
         if lcp <= reuse_n || !entry.recurrent.is_empty() {
             // Recurrent state is never captured; an entry claiming to hold
@@ -2284,6 +2662,7 @@ impl Model {
     #[inline]
     fn should_stop_spec_after(&self, params: &crate::sampler::SamplingParams, tok: u32) -> bool {
         params.stop_spec_after_tok == Some(tok)
+            || params.stop_spec_after_tok_alt == Some(tok)
             || (params.stop_spec_on_partial_utf8 && self.vocab_lang.has_trailing_utf8(tok))
     }
 
@@ -2358,6 +2737,24 @@ impl Model {
             slot.pending_mtp_refresh.clear();
         }
 
+        let auto_mtp_snap = self.dense_auto_mtp.read().ok().and_then(|g| g.clone());
+        if let Some(ref st) = auto_mtp_snap {
+            if let Some(ref gm) = st.gpu {
+                if pos > 0 {
+                    let prev_stashed = st.stashed_tap_pos.lock().unwrap().remove(&slot.id);
+                    if prev_stashed == Some(pos - 1) {
+                        let t_single = single_ctx;
+                        let t_dual = dual_ctx.map(|(du, (d0, d1))| (du, d0, d1));
+                        gm.restore_stashed_tap_row0(t_single, t_dual, slot.id);
+                        let _ = gm.inject_only(t_single, t_dual, slot.id, pos - 1, &cur_emb);
+                    }
+                }
+                if let Ok(mut pg) = st.pending.lock() {
+                    pg.remove(&slot.id);
+                }
+            }
+        }
+
         let trunk_res = if let Some((ppn, devs)) = ppn_ctx {
             ppn.forward_trunk_batch(
                 devs, slot.id, pos, 1, &cur_emb, &cur_ple,
@@ -2382,6 +2779,14 @@ impl Model {
                     if let Some(df) = &self.dflash {
                         let t_dual = dual_ctx.map(|(du, (d0, d1))| (du, d0, d1));
                         let _ = df.inject_kv(single_ctx, t_dual, slot.id, pos, 1);
+                    }
+                }
+                if let Some(ref st) = auto_mtp_snap {
+                    if let Some(ref gm) = st.gpu {
+                        let t_single = single_ctx;
+                        let t_dual = dual_ctx.map(|(du, (d0, d1))| (du, d0, d1));
+                        gm.stash_tap_row(t_single, t_dual, slot.id, 0);
+                        st.stashed_tap_pos.lock().unwrap().insert(slot.id, pos);
                     }
                 }
                 slot.tokens.push(cur_tok);
@@ -2436,6 +2841,18 @@ impl Model {
                 }
             } else if slot.has_recurrent {
                 plan.restore_slot_recurrent_from_host(rocm, slot);
+            }
+        }
+        if reuse_n == 0 {
+            self.clear_auto_mtp_slot(slot.id);
+        } else if let Ok(g) = self.dense_auto_mtp.read() {
+            if let Some(ref st) = *g {
+                if let Ok(mut pg) = st.pending.lock() {
+                    pg.remove(&slot.id);
+                }
+                if let Ok(mut sg) = st.stashed_tap_pos.lock() {
+                    sg.remove(&slot.id);
+                }
             }
         }
     }
@@ -2629,6 +3046,18 @@ impl Model {
                     .as_ref()
                     .map(|df| pos0 + chunk > final_end_pos.saturating_sub(df.swa_win()))
                     .unwrap_or(false);
+                let auto_mtp_snap = self.dense_auto_mtp.read().ok().and_then(|g| g.clone());
+                let do_auto_mtp_last_tap = is_last
+                    && chunk >= 1
+                    && auto_mtp_snap.as_ref().map(|s| s.gpu.is_some()).unwrap_or(false);
+                let do_auto_mtp_chunk = auto_mtp_snap
+                    .as_ref()
+                    .filter(|st| st.gpu.is_some())
+                    .map(|st| {
+                        pos0 + chunk > final_end_pos.saturating_sub(st.cfg.sliding_window)
+                            && (if has_next_tok { chunk >= 1 } else { chunk >= 2 })
+                    })
+                    .unwrap_or(false);
                 let snap0_b = if slot.has_recurrent {
                     if is_last && chunk >= 2 {
                         (chunk - 2) as i32
@@ -2698,12 +3127,12 @@ impl Model {
                     mtp_kv_ms = t2.elapsed().as_secs_f64() * 1000.0;
                     out
                 } else if let (Some(dual), Some((dev0, dev1))) = (&self.dual_stream, self.stream_gpu_pair()) {
-                    let _dg = if snap0_b >= 0 || do_dflash_chunk {
+                    let _dg = if snap0_b >= 0 || do_dflash_chunk || do_auto_mtp_chunk || do_auto_mtp_last_tap {
                         Some(self.dual_step_mu.lock().unwrap())
                     } else {
                         None
                     };
-                    let res = if chunk >= 128 && !do_dflash_chunk {
+                    let res = if chunk >= 128 && !do_dflash_chunk && !do_auto_mtp_chunk && !do_auto_mtp_last_tap {
                         dual.forward_prefill_pipelined(
                             dev0, dev1, slot.id, pos0, chunk,
                             &emb_batch, &ple_batch, snap0_b, snap0_b >= 0,
@@ -2745,6 +3174,32 @@ impl Model {
                         if let Some(df) = &self.dflash {
                             if let Err(e) = df.inject_kv(None, Some((dual, dev0, dev1)), slot.id, pos0, chunk) {
                                 eprintln!("ferrum-dflash2 prefill inject error: {}", e);
+                            }
+                        }
+                    }
+                    if do_auto_mtp_chunk || do_auto_mtp_last_tap {
+                        if let Some(ref st) = auto_mtp_snap {
+                            if let Some(ref gm) = st.gpu {
+                                if do_auto_mtp_chunk {
+                                    let n_inj = if has_next_tok { chunk } else { chunk - 1 };
+                                    let mut amtp_embs = Vec::with_capacity(n_inj * d);
+                                    amtp_embs.extend_from_slice(&emb_batch[d..chunk * d]);
+                                    if has_next_tok {
+                                        let mut ne = vec![0.0f32; d];
+                                        self.embed_row(tokens[offset + chunk], &mut ne);
+                                        amtp_embs.extend_from_slice(&ne);
+                                    }
+                                    if let Err(e) = gm.inject_only(None, Some((dual, dev0, dev1)), slot.id, pos0, &amtp_embs) {
+                                        eprintln!("ferrum auto-mtp prefill inject error: {}", e);
+                                    }
+                                }
+                                if do_auto_mtp_last_tap {
+                                    gm.stash_tap_row(None, Some((dual, dev0, dev1)), slot.id, chunk - 1);
+                                    st.stashed_tap_pos.lock().unwrap().insert(slot.id, pos0 + chunk - 1);
+                                }
+                                if let Ok(mut pg) = st.pending.lock() {
+                                    pg.remove(&slot.id);
+                                }
                             }
                         }
                     }
@@ -2793,6 +3248,32 @@ impl Model {
                             }
                         }
                     }
+                    if do_auto_mtp_chunk || do_auto_mtp_last_tap {
+                        if let Some(ref st) = auto_mtp_snap {
+                            if let Some(ref gm) = st.gpu {
+                                if do_auto_mtp_chunk {
+                                    let n_inj = if has_next_tok { chunk } else { chunk - 1 };
+                                    let mut amtp_embs = Vec::with_capacity(n_inj * d);
+                                    amtp_embs.extend_from_slice(&emb_batch[d..chunk * d]);
+                                    if has_next_tok {
+                                        let mut ne = vec![0.0f32; d];
+                                        self.embed_row(tokens[offset + chunk], &mut ne);
+                                        amtp_embs.extend_from_slice(&ne);
+                                    }
+                                    if let Err(e) = gm.inject_only(Some((plan, rocm)), None, slot.id, pos0, &amtp_embs) {
+                                        eprintln!("ferrum auto-mtp prefill inject error: {}", e);
+                                    }
+                                }
+                                if do_auto_mtp_last_tap {
+                                    gm.stash_tap_row(Some((plan, rocm)), None, slot.id, chunk - 1);
+                                    st.stashed_tap_pos.lock().unwrap().insert(slot.id, pos0 + chunk - 1);
+                                }
+                                if let Ok(mut pg) = st.pending.lock() {
+                                    pg.remove(&slot.id);
+                                }
+                            }
+                        }
+                    }
                     drop(prefill_guard);
                     if !is_last && snap0_b >= 0 {
                         plan.take_prefill_snap_to_slot(slot);
@@ -2834,6 +3315,9 @@ impl Model {
                     }
                 }
                 if is_last {
+                    if self.opts.auto_mtp || self.has_dense_auto_mtp() {
+                        self.suffix_drafter.ingest_sync(slot.id, &slot.tokens);
+                    }
                     let first_id = trunk_out.argmax_ids.first().copied();
                     let first_topk = trunk_out.topk.into_iter().next().unwrap_or_default();
                     return (first_id, first_topk, trunk_out.logits);
@@ -4433,6 +4917,18 @@ impl Model {
                     }
                 }
             }
+            CPU_TAP_CAPTURE.with(|cap| {
+                if let Some((taps, ref mut buf)) = *cap.borrow_mut() {
+                    for ti in 0..3 {
+                        if taps[ti] == l {
+                            let s = ti * c.n_embd;
+                            if s + c.n_embd <= buf.len() {
+                                buf[s..s + c.n_embd].copy_from_slice(x);
+                            }
+                        }
+                    }
+                }
+            });
         }
 
         let mut xn = vec![0.0f32; c.n_embd];
@@ -6163,6 +6659,450 @@ impl Model {
             }
         }
         slot.n_past = pos + keep_b;
+        Ok((draft_proposed, accepted, out_toks))
+    }
+
+    /// Post-hoc Dense -> MTP (`auto_mtp_v1`) + Cooperative `SuffixCoopDrafter` `Y-Tree`
+    /// speculative decode step (`Single-GPU` and `TP=2`). Lossless exact greedy & Leviathan
+    /// stochastic verification with zero modifications to base Dense GGUF weights.
+    pub fn gpu_auto_mtp_step_with_sampler(
+        &self,
+        slot: &mut Slot,
+        cur_tok: u32,
+        n_draft: usize,
+        sampler: &mut crate::sampler::Sampler,
+        history: &[u32],
+        params: &crate::sampler::SamplingParams,
+    ) -> Result<(usize, usize, Vec<u32>), String> {
+        let dual_ctx = self.dual_stream.as_ref().zip(self.stream_gpu_pair());
+        let single_ctx = self.gpu_stream.as_ref().zip(self.stream_gpu());
+        if dual_ctx.is_none() && single_ctx.is_none() {
+            return Err("gpu_stream unavailable".to_string());
+        }
+        let pos = slot.n_past;
+        if pos >= slot.n_ctx {
+            return Err("invalid slot pos for auto_mtp step".to_string());
+        }
+        let amtp_snap = self.dense_auto_mtp.read().ok().and_then(|g| g.clone());
+        let has_gpu_amtp = amtp_snap.as_ref().map(|s| s.gpu.is_some()).unwrap_or(false);
+        let d = self.cfg.n_embd;
+        let eff_max = (if n_draft == 0 { 2 } else { n_draft })
+            .min(MAX_LOGIT_B - 1)
+            .min(slot.n_ctx.saturating_sub(pos + 1));
+
+        let _dual_guard = dual_ctx.map(|_| self.dual_step_mu.lock().unwrap());
+        let step_guard = if dual_ctx.is_none() {
+            single_ctx.map(|(plan, _)| plan.lock_decode_step())
+        } else {
+            None
+        };
+        let t_single = single_ctx;
+        let t_dual = dual_ctx.map(|(du, (d0, d1))| (du, d0, d1));
+
+        let mut cur_emb = vec![0.0f32; d];
+        self.embed_row(cur_tok, &mut cur_emb);
+
+        let mut tree_nodes: Vec<crate::gpu_stream::DraftTreeNode> = Vec::new();
+        if has_gpu_amtp && eff_max > 0 {
+            let st = amtp_snap.as_ref().unwrap();
+            let gm = st.gpu.as_ref().unwrap();
+            let pend = st.pending.lock().unwrap().remove(&slot.id);
+            let (mut drafts, mut d1_margin, mut d1_runner_up) = match pend {
+                Some(p) if p.expected_pos == pos && p.expected_cur_tok == cur_tok => {
+                    (p.drafts, p.d1_margin, p.d1_runner_up)
+                }
+                _ => (Vec::new(), 10.0f32, None),
+            };
+            if drafts.is_empty() && pos > 0 {
+                let stashed = st.stashed_tap_pos.lock().unwrap().remove(&slot.id);
+                if stashed == Some(pos - 1) {
+                    gm.restore_stashed_tap_row0(t_single, t_dual, slot.id);
+                    if let Ok((ds, m, ru)) = gm.inject_and_draft(
+                        t_single,
+                        t_dual,
+                        slot.id,
+                        pos - 1,
+                        &cur_emb,
+                        eff_max.min(2),
+                        |id, out| self.embed_row(id, out),
+                    ) {
+                        drafts = ds;
+                        d1_margin = m;
+                        d1_runner_up = ru;
+                    }
+                }
+            }
+            let min_d1_margin = if slot.tokens.len() < 12 || slot.mtp_accept_ema >= 0.32 {
+                0.0
+            } else if slot.mtp_accept_ema >= 0.20 {
+                0.90
+            } else {
+                1.55
+            };
+            if !drafts.is_empty() && d1_margin < min_d1_margin {
+                drafts.clear();
+            }
+            if !drafts.is_empty() {
+                let d1 = drafts[0];
+                tree_nodes.push(crate::gpu_stream::DraftTreeNode {
+                    tok: d1,
+                    parent: 0,
+                    depth: 1,
+                    is_primary_sample: false,
+                    q_dist: Vec::new(),
+                });
+                let mut d2_opt: Option<u32> = None;
+                if drafts.len() >= 2 && eff_max >= 2 {
+                    let d2 = drafts[1];
+                    d2_opt = Some(d2);
+                    tree_nodes.push(crate::gpu_stream::DraftTreeNode {
+                        tok: d2,
+                        parent: 1,
+                        depth: 2,
+                        is_primary_sample: false,
+                        q_dist: Vec::new(),
+                    });
+                }
+                if eff_max >= 2 && 1 + tree_nodes.len() < MAX_LOGIT_B {
+                    let tail_start = slot.tokens.len().saturating_sub(15);
+                    let mut tail = Vec::with_capacity(slot.tokens.len() - tail_start + 1);
+                    tail.extend_from_slice(&slot.tokens[tail_start..]);
+                    tail.push(cur_tok);
+                    let mut grafted = false;
+                    if let Some((ord, br)) = self.suffix_drafter.propose_branch(slot.id, &tail, 3) {
+                        if ord >= 3 && !br.is_empty() {
+                            if br[0] != d1 {
+                                let mut par = 0usize;
+                                let mut dep = 1usize;
+                                for &bt in br.iter().take(3) {
+                                    if 1 + tree_nodes.len() >= MAX_LOGIT_B || pos + dep >= slot.n_ctx {
+                                        break;
+                                    }
+                                    let node_idx = tree_nodes.len() + 1;
+                                    tree_nodes.push(crate::gpu_stream::DraftTreeNode {
+                                        tok: bt,
+                                        parent: par,
+                                        depth: dep,
+                                        is_primary_sample: false,
+                                        q_dist: Vec::new(),
+                                    });
+                                    par = node_idx;
+                                    dep += 1;
+                                }
+                                grafted = true;
+                            } else if br.len() >= 2 && Some(br[1]) != d2_opt {
+                                let mut par = 1usize;
+                                let mut dep = 2usize;
+                                for &bt in br[1..].iter().take(2) {
+                                    if 1 + tree_nodes.len() >= MAX_LOGIT_B || pos + dep >= slot.n_ctx {
+                                        break;
+                                    }
+                                    let node_idx = tree_nodes.len() + 1;
+                                    tree_nodes.push(crate::gpu_stream::DraftTreeNode {
+                                        tok: bt,
+                                        parent: par,
+                                        depth: dep,
+                                        is_primary_sample: false,
+                                        q_dist: Vec::new(),
+                                    });
+                                    par = node_idx;
+                                    dep += 1;
+                                }
+                                grafted = true;
+                            }
+                        }
+                    }
+                    if !grafted && (0.25..1.10).contains(&d1_margin) && (slot.tokens.len() < 16 || slot.mtp_accept_ema >= 0.20) {
+                        if let Some(ru) = d1_runner_up.filter(|&x| x != d1) {
+                            if 1 + tree_nodes.len() < MAX_LOGIT_B {
+                                tree_nodes.push(crate::gpu_stream::DraftTreeNode {
+                                    tok: ru,
+                                    parent: 0,
+                                    depth: 1,
+                                    is_primary_sample: false,
+                                    q_dist: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        } else if eff_max > 0 {
+            // Cold-boot case (no sidecar yet): SuffixCoopDrafter linear draft up to 4 tokens.
+            let tail_start = slot.tokens.len().saturating_sub(15);
+            let mut tail = Vec::with_capacity(slot.tokens.len() - tail_start + 1);
+            tail.extend_from_slice(&slot.tokens[tail_start..]);
+            tail.push(cur_tok);
+            let max_cb = eff_max.min(4);
+            if let Some((ord, br)) = self.suffix_drafter.propose_branch(slot.id, &tail, max_cb) {
+                if ord >= 3 {
+                    for (i, &bt) in br.iter().enumerate() {
+                        if pos + i + 1 >= slot.n_ctx {
+                            break;
+                        }
+                        tree_nodes.push(crate::gpu_stream::DraftTreeNode {
+                            tok: bt,
+                            parent: i,
+                            depth: i + 1,
+                            is_primary_sample: false,
+                            q_dist: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+        // When sidecar d1 was filtered out due to low confidence, allow high-confidence exact repeats (ord >= 4).
+        if tree_nodes.is_empty() && eff_max > 0 {
+            let tail_start = slot.tokens.len().saturating_sub(15);
+            let mut tail = Vec::with_capacity(slot.tokens.len() - tail_start + 1);
+            tail.extend_from_slice(&slot.tokens[tail_start..]);
+            tail.push(cur_tok);
+            let max_cb = eff_max.min(3);
+            if let Some((ord, br)) = self.suffix_drafter.propose_branch(slot.id, &tail, max_cb) {
+                if ord >= 4 {
+                    for (i, &bt) in br.iter().enumerate() {
+                        if pos + i + 1 >= slot.n_ctx {
+                            break;
+                        }
+                        tree_nodes.push(crate::gpu_stream::DraftTreeNode {
+                            tok: bt,
+                            parent: i,
+                            depth: i + 1,
+                            is_primary_sample: false,
+                            q_dist: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let b_cnt = 1 + tree_nodes.len();
+        let mut emb_batch = vec![0.0f32; b_cnt * d];
+        emb_batch[..d].copy_from_slice(&cur_emb);
+        for (i, nd) in tree_nodes.iter().enumerate() {
+            self.embed_row(nd.tok, &mut emb_batch[(i + 1) * d..(i + 2) * d]);
+        }
+        let is_linear_tree = tree_nodes.iter().enumerate().all(|(i, n)| n.parent == i && n.depth == i + 1);
+        let (tree_depths_packed, tree_anc_packed) = if is_linear_tree {
+            (0u64, 0u64)
+        } else {
+            let mut depths_p = 0u64;
+            let mut anc_p = 0xfu64;
+            for (i, nd) in tree_nodes.iter().enumerate() {
+                let b = i + 1;
+                if b >= 16 {
+                    break;
+                }
+                depths_p |= ((nd.depth as u64) & 0xf) << (b * 4);
+                anc_p |= ((nd.parent as u64) & 0xf) << (b * 4);
+            }
+            (depths_p, anc_p)
+        };
+
+        let is_greedy = params.temperature <= 1e-5;
+        let logit_mode = if is_greedy {
+            LogitMode::Argmax
+        } else if params.can_use_gpu_topk(MAX_GPU_TOPK) {
+            LogitMode::TopK(params.top_k)
+        } else {
+            LogitMode::Full
+        };
+
+        let trunk_res = if let Some((dual, (dev0, dev1))) = dual_ctx {
+            dual.forward_trunk_batch_tree(
+                dev0, dev1, slot.id, pos, b_cnt,
+                &emb_batch, &[], -1, -1, false,
+                logit_mode, false, false, true,
+                tree_depths_packed, tree_anc_packed,
+            )
+        } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
+            sg.forward_trunk_batch_tree(
+                rocm, &self.cfg, slot.id, pos, b_cnt,
+                &emb_batch, &[], -1, -1, false,
+                logit_mode, false, false, true,
+                tree_depths_packed, tree_anc_packed,
+            )
+        } else {
+            Err("gpu_stream unavailable".to_string())
+        };
+        let trunk_out = trunk_res?;
+
+        let draft_proposed = tree_nodes.len();
+        let draft_depth_max = tree_nodes.iter().map(|n| n.depth).max().unwrap_or(0);
+        let mut accepted = 0usize;
+        let mut accepted_b = Vec::with_capacity(draft_depth_max + 1);
+        accepted_b.push(0usize);
+        let mut out_toks = Vec::with_capacity(draft_depth_max + 1);
+        let mut cur_b = 0usize;
+
+        if is_greedy {
+            let ids = &trunk_out.argmax_ids;
+            loop {
+                let target_tok = ids[cur_b];
+                if let Some((idx, _)) = tree_nodes
+                    .iter()
+                    .enumerate()
+                    .find(|(_, n)| n.parent == cur_b && n.tok == target_tok)
+                {
+                    let next_b = idx + 1;
+                    out_toks.push(target_tok);
+                    accepted += 1;
+                    if self.should_stop_spec_after(params, target_tok) {
+                        break;
+                    }
+                    accepted_b.push(next_b);
+                    cur_b = next_b;
+                } else {
+                    out_toks.push(target_tok);
+                    break;
+                }
+            }
+        } else if !trunk_out.topk.is_empty() {
+            let rows = &trunk_out.topk;
+            let mut ch_buf: Vec<crate::sampler::TreeChildSpec<'_>> = Vec::with_capacity(4);
+            loop {
+                ch_buf.clear();
+                for (idx, nd) in tree_nodes.iter().enumerate() {
+                    if nd.parent == cur_b {
+                        ch_buf.push(crate::sampler::TreeChildSpec {
+                            batch_idx: idx + 1,
+                            tok: nd.tok,
+                            q_dist: None,
+                        });
+                    }
+                }
+                let (next_opt, tok) = sampler.verify_tree_children_from_topk(&rows[cur_b], params, &ch_buf);
+                out_toks.push(tok);
+                if let Some(next_b) = next_opt {
+                    accepted += 1;
+                    if self.should_stop_spec_after(params, tok) {
+                        break;
+                    }
+                    accepted_b.push(next_b);
+                    cur_b = next_b;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            let logits_all = &trunk_out.logits;
+            let vocab = self.cfg.vocab_size;
+            let rp_active = (params.repeat_penalty - 1.0).abs() > 1e-5 && params.repeat_last_n > 0;
+            let mut tmp_hist = if rp_active {
+                let start = history.len().saturating_sub(params.repeat_last_n + b_cnt + 2);
+                let mut v = history[start..].to_vec();
+                if v.last().copied() != Some(cur_tok) {
+                    v.push(cur_tok);
+                }
+                v
+            } else {
+                Vec::new()
+            };
+            let mut ch_buf: Vec<crate::sampler::TreeChildSpec<'_>> = Vec::with_capacity(4);
+            loop {
+                ch_buf.clear();
+                for (idx, nd) in tree_nodes.iter().enumerate() {
+                    if nd.parent == cur_b {
+                        ch_buf.push(crate::sampler::TreeChildSpec {
+                            batch_idx: idx + 1,
+                            tok: nd.tok,
+                            q_dist: None,
+                        });
+                    }
+                }
+                let row = &logits_all[cur_b * vocab..(cur_b + 1) * vocab];
+                let (next_opt, tok) = sampler.verify_tree_children_draft(row, &tmp_hist, params, &ch_buf);
+                out_toks.push(tok);
+                if let Some(next_b) = next_opt {
+                    accepted += 1;
+                    if self.should_stop_spec_after(params, tok) {
+                        break;
+                    }
+                    if rp_active {
+                        tmp_hist.push(tok);
+                    }
+                    accepted_b.push(next_b);
+                    cur_b = next_b;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let keep_b = accepted_b.len();
+        if accepted_b.iter().enumerate().any(|(m, &bm)| bm != m) {
+            if let Some((dual, (dev0, dev1))) = dual_ctx {
+                dual.compact_tree_kv_and_taps(dev0, dev1, slot.id, pos, &accepted_b);
+            } else if let (Some(sg), Some((_, rocm))) = (step_guard.as_ref(), single_ctx) {
+                sg.compact_tree_kv_and_taps(rocm, slot.id, pos, &accepted_b);
+            }
+        }
+
+        if has_gpu_amtp && keep_b > 0 {
+            let st = amtp_snap.as_ref().unwrap();
+            let gm = st.gpu.as_ref().unwrap();
+            let mut committed_embs = vec![0.0f32; keep_b * d];
+            for (m, &tok) in out_toks.iter().take(keep_b).enumerate() {
+                self.embed_row(tok, &mut committed_embs[m * d..(m + 1) * d]);
+            }
+            let next_pos = pos + keep_b;
+            let amtp_depth = if slot.tokens.len() >= 16 && slot.mtp_accept_ema < 0.38 {
+                1
+            } else {
+                eff_max.min(2)
+            };
+            if next_pos < slot.n_ctx {
+                if slot.tokens.len() >= 12 && slot.mtp_accept_ema < 0.18 && (slot.tokens.len() % 3 != 0) {
+                    let _ = gm.inject_only(t_single, t_dual, slot.id, pos, &committed_embs);
+                } else if let Ok((next_ds, margin, ru)) = gm.inject_and_draft(
+                    t_single,
+                    t_dual,
+                    slot.id,
+                    pos,
+                    &committed_embs,
+                    amtp_depth,
+                    |id, out| self.embed_row(id, out),
+                ) {
+                    if !next_ds.is_empty() {
+                        st.pending.lock().unwrap().insert(
+                            slot.id,
+                            DenseAutoMtpPending {
+                                drafts: next_ds,
+                                d1_margin: margin,
+                                d1_runner_up: ru,
+                                expected_pos: next_pos,
+                                expected_cur_tok: out_toks[keep_b - 1],
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        drop(step_guard);
+        drop(_dual_guard);
+
+        slot.tokens.push(cur_tok);
+        for &bm in &accepted_b[1..] {
+            slot.tokens.push(tree_nodes[bm - 1].tok);
+        }
+        slot.ple_token_hist.push(cur_tok);
+        for &bm in &accepted_b[1..] {
+            slot.ple_token_hist.push(tree_nodes[bm - 1].tok);
+        }
+        slot.n_past = pos + keep_b;
+        if draft_depth_max > 0 {
+            let step_acc = accepted as f32 / draft_depth_max as f32;
+            slot.mtp_accept_ema = 0.85 * slot.mtp_accept_ema + 0.15 * step_acc;
+        }
+        slot.spec_adapt.record(draft_depth_max, accepted);
+        let tail_start = slot.tokens.len().saturating_sub(4095);
+        let mut ctx_snap = Vec::with_capacity(slot.tokens.len() - tail_start + 1);
+        ctx_snap.extend_from_slice(&slot.tokens[tail_start..]);
+        if let Some(&last_emitted) = out_toks.last() {
+            ctx_snap.push(last_emitted);
+        }
+        self.suffix_drafter.schedule_async_prefetch(slot.id, ctx_snap);
         Ok((draft_proposed, accepted, out_toks))
     }
 
@@ -8285,6 +9225,304 @@ pub mod tests {
             assert_eq!(out_th, vec![2], "must stop immediately after </think> (2) before Hanzi (3)");
             assert_eq!(pg.slots[sg].n_past, pos_before + 1, "keep_b must equal out_toks.len() on think_end stop");
             m_gpu.set_slot_vocab_mask_active(sg, false);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        res.unwrap();
+    }
+
+    fn v030_build_dense_gguf(arch: &str, seed: u32, with_ko_vocab: bool) -> (Vec<u8>, usize) {
+        let (vocab, embd, ff, n_heads, n_kv, hd, n_layers) = (32usize, 64usize, 128usize, 4usize, 2usize, 16usize, 4usize);
+        let q_d = n_heads * hd;
+        let kv_d = n_kv * hd;
+        let mut rng = seed;
+        let mut rf = || -> f32 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (((rng >> 16) as f32) / 32768.0 - 1.0) * 0.08
+        };
+        let rvec = |n: usize, rf: &mut dyn FnMut() -> f32| -> Vec<f32> { (0..n).map(|_| rf()).collect() };
+        let ones = |n: usize| vec![1.0f32; n];
+        let toks: Vec<GgufValue> = (0..vocab)
+            .map(|i| {
+                if with_ko_vocab {
+                    match i {
+                        0 => GgufValue::Str("<bos>".into()),
+                        1 => GgufValue::Str("</s>".into()),
+                        2 => GgufValue::Str("hello".into()),
+                        3 => GgufValue::Str("안녕".into()),
+                        4 => GgufValue::Str("추론".into()),
+                        5 => GgufValue::Str("세계".into()),
+                        6 => GgufValue::Str("테스트".into()),
+                        _ => GgufValue::Str(format!("t{i}")),
+                    }
+                } else {
+                    GgufValue::Str(format!("w{i}"))
+                }
+            })
+            .collect();
+        let mut b = GgufBuilder::new()
+            .kv_str("general.architecture", arch)
+            .kv_str("general.name", &format!("mini-{arch}-v030"))
+            .kv_u32(&format!("{arch}.embedding_length"), embd as u32)
+            .kv_u32(&format!("{arch}.block_count"), n_layers as u32)
+            .kv_u32(&format!("{arch}.attention.head_count"), n_heads as u32)
+            .kv_u32(&format!("{arch}.attention.head_count_kv"), n_kv as u32)
+            .kv_u32(&format!("{arch}.attention.key_length"), hd as u32)
+            .kv_u32(&format!("{arch}.feed_forward_length"), ff as u32)
+            .kv_f32(&format!("{arch}.rope.freq_base"), 10000.0)
+            .kv_str("tokenizer.ggml.model", "gpt2")
+            .kv_arr("tokenizer.ggml.tokens", toks)
+            .kv_u32("tokenizer.ggml.eos_token_id", 1)
+            .tensor_f32("token_embd.weight", vec![embd, vocab], &rvec(vocab * embd, &mut rf))
+            .tensor_f32("output_norm.weight", vec![embd], &ones(embd));
+        if arch == "muse-glimmer" {
+            b = b
+                .kv_u32("muse-glimmer.attention.sliding_window", 64)
+                .kv_u32("muse-glimmer.full_attention_interval", 4);
+        }
+        for l in 0..n_layers {
+            let p = format!("blk.{l}");
+            b = b
+                .tensor_f32(&format!("{p}.attn_norm.weight"), vec![embd], &ones(embd))
+                .tensor_f32(&format!("{p}.attn_q.weight"), vec![embd, q_d], &rvec(embd * q_d, &mut rf))
+                .tensor_f32(&format!("{p}.attn_k.weight"), vec![embd, kv_d], &rvec(embd * kv_d, &mut rf))
+                .tensor_f32(&format!("{p}.attn_v.weight"), vec![embd, kv_d], &rvec(embd * kv_d, &mut rf))
+                .tensor_f32(&format!("{p}.attn_output.weight"), vec![q_d, embd], &rvec(q_d * embd, &mut rf))
+                .tensor_f32(&format!("{p}.ffn_norm.weight"), vec![embd], &ones(embd))
+                .tensor_f32(&format!("{p}.ffn_gate.weight"), vec![embd, ff], &rvec(embd * ff, &mut rf))
+                .tensor_f32(&format!("{p}.ffn_up.weight"), vec![embd, ff], &rvec(embd * ff, &mut rf))
+                .tensor_f32(&format!("{p}.ffn_down.weight"), vec![ff, embd], &rvec(ff * embd, &mut rf));
+            if arch == "muse-glimmer" {
+                b = b.tensor_f32(&format!("{p}.attn_gate.weight"), vec![embd, q_d], &rvec(embd * q_d, &mut rf));
+            }
+            if arch == "gemma4" {
+                b = b
+                    .tensor_f32(&format!("{p}.attn_q_norm.weight"), vec![hd], &ones(hd))
+                    .tensor_f32(&format!("{p}.attn_k_norm.weight"), vec![hd], &ones(hd))
+                    .tensor_f32(&format!("{p}.post_attention_norm.weight"), vec![embd], &ones(embd))
+                    .tensor_f32(&format!("{p}.post_ffw_norm.weight"), vec![embd], &ones(embd));
+            }
+        }
+        (b.build(), vocab)
+    }
+
+    #[test]
+    fn v030_auto_mtp_scaffold_and_arch_generalization_greedy_parity() {
+        let dir = std::env::temp_dir().join(format!("ferrum_v030_arch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let res = std::panic::catch_unwind(|| {
+            for (idx, arch) in ["muse-glimmer", "gemma4", "glm4"].iter().enumerate() {
+                let (bytes, _) = v030_build_dense_gguf(arch, 0x3030_0001 + idx as u32 * 997, true);
+                let base_p = dir.join(format!("{arch}_base.gguf"));
+                let side_p = dir.join(format!("{arch}_auto_mtp.gguf"));
+                std::fs::write(&base_p, &bytes).unwrap();
+                let sum = crate::auto_mtp::scaffold_sidecar(&base_p, &side_p, 0.5).unwrap();
+                assert!(crate::auto_mtp::is_auto_mtp_v1_gguf(&side_p));
+                assert_eq!(std::fs::read(&base_p).unwrap(), bytes, "base GGUF must remain 100% unmodified");
+                assert!(sum.slim_ffn_dim <= sum.base_ffn_dim && sum.slim_ffn_dim > 0);
+
+                // CPU reference check
+                let m_cpu = Model::load(&base_p, HybridEngine::init(BackendChoice::Cpu, None, 1, None), LoadOptions::default(), None).unwrap();
+                m_cpu.hot_swap_dense_auto_mtp(&side_p).unwrap();
+                assert!(m_cpu.has_dense_auto_mtp());
+                let d = m_cpu.cfg.n_embd;
+                let t = vec![0.1f32; d];
+                let h = m_cpu.auto_mtp_cpu_forward_step(0, 0, [&t, &t, &t], &t).unwrap();
+                assert_eq!(h.len(), d);
+                assert!(h.iter().all(|v| v.is_finite()));
+
+                // Single-GPU parity + Y-Tree cooperative Branch-B + ko UTF-8 check
+                let eng = HybridEngine::init(BackendChoice::Auto, None, 1, None);
+                if eng.gpu.is_none() {
+                    continue;
+                }
+                let mut opts = LoadOptions::default();
+                opts.n_ctx = 128;
+                opts.n_slots = 1;
+                opts.output_lang = "ko".into();
+                let m_gpu = Model::load(&base_p, eng, opts, None).unwrap();
+                assert!(m_gpu.has_gpu_stream());
+                let prompt = vec![0u32, 3, 4, 5, 6];
+                let mut pool = m_gpu.new_kv_pool();
+                let mut greedy = crate::sampler::SamplingParams::default();
+                greedy.temperature = 0.0;
+                greedy.stop_spec_on_partial_utf8 = true;
+
+                // Raw baseline
+                let (s0, _, _) = pool.acquire_slot(&[]).unwrap();
+                pool.slots[s0].reset();
+                m_gpu.sync_gpu_slot_after_acquire(&pool.slots[s0], 0);
+                let (f_raw, _) = m_gpu.eval_tokens_prefill(&mut pool.slots[s0], &prompt, false, false);
+                let mut raw_ids = vec![f_raw.unwrap_or(0)];
+                let mut cur = raw_ids[0];
+                for _ in 1..16 {
+                    let (nx, _) = m_gpu.eval_single_argmax(&mut pool.slots[s0], cur);
+                    cur = nx.unwrap_or(0);
+                    raw_ids.push(cur);
+                }
+                pool.release_slot(s0);
+
+                // Sidecar + SuffixCoopDrafter Y-Tree
+                m_gpu.hot_swap_dense_auto_mtp(&side_p).unwrap();
+                let (s1, _, _) = pool.acquire_slot(&[]).unwrap();
+                pool.slots[s1].reset();
+                m_gpu.sync_gpu_slot_after_acquire(&pool.slots[s1], 0);
+                // Seed SuffixCoopDrafter with repeated pattern to exercise Branch-B
+                let mut seed_hist = prompt.clone();
+                seed_hist.extend_from_slice(&raw_ids[..raw_ids.len().min(6)]);
+                m_gpu.suffix_drafter.ingest_sync(s1, &seed_hist);
+                let (f_mtp, _) = m_gpu.eval_tokens_prefill(&mut pool.slots[s1], &prompt, false, false);
+                let mut mtp_ids = vec![f_mtp.unwrap_or(0)];
+                cur = mtp_ids[0];
+                let mut smp = crate::sampler::Sampler::new(7);
+                while mtp_ids.len() < 16 {
+                    let (_, _, toks) = m_gpu.gpu_auto_mtp_step_with_sampler(&mut pool.slots[s1], cur, 2, &mut smp, &prompt, &greedy).unwrap();
+                    assert!(!toks.is_empty());
+                    for &tk in &toks {
+                        if mtp_ids.len() >= 16 {
+                            break;
+                        }
+                        mtp_ids.push(tk);
+                        cur = tk;
+                    }
+                }
+                assert_eq!(mtp_ids, raw_ids, "Single-GPU greedy parity failed for {arch}");
+                assert!(!m_gpu.tok.decode(&mtp_ids).contains('\u{FFFD}'), "UTF-8 replacement char found for {arch}");
+                pool.release_slot(s1);
+
+                // Simulated TP=2 check for muse-glimmer
+                if *arch == "muse-glimmer" {
+                    let eng_tp = HybridEngine::init(BackendChoice::Auto, None, 1, None);
+                    let dev0 = eng_tp.gpu.as_ref().unwrap().as_stream_device().unwrap();
+                    let dev1 = eng_tp.gpu_peer.as_ref().unwrap_or(eng_tp.gpu.as_ref().unwrap()).as_stream_device().unwrap();
+                    let mut dual = DualStreamPlan::try_build_with_split(
+                        dev0, dev1, &m_cpu.gguf, &m_cpu.cfg,
+                        1, 128, 128, true, KvQuant::F16, KvQuant::F16, 64, 0, MultiGpuMode::Tp, None,
+                    ).unwrap();
+                    let g_side = GgufModelFile::open(&side_p).unwrap();
+                    let acfg = crate::auto_mtp::AutoMtpConfig::from_base_and_sidecar(&m_cpu.cfg, &g_side).unwrap();
+                    let mut amtp_tp = crate::gpu_stream::DenseAutoMtpGpu::try_build(
+                        &g_side, &acfg, 1, None, Some((&dual, dev0, dev1)),
+                    ).unwrap();
+                    dual.on_slot_acquired(0, 0);
+                    let mut emb_p = vec![0.0f32; prompt.len() * d];
+                    for (i, &tk) in prompt.iter().enumerate() {
+                        m_cpu.embed_row(tk, &mut emb_p[i * d..(i + 1) * d]);
+                    }
+                    let out0 = dual.forward_trunk_batch(dev0, dev1, 0, 0, prompt.len(), &emb_p, &[], -1, -1, false, LogitMode::Argmax, true, false, true).unwrap();
+                    let mut e_inj = vec![0.0f32; d];
+                    m_cpu.embed_row(out0.argmax_ids[0], &mut e_inj);
+                    let (ds, _, _) = amtp_tp.inject_and_draft(
+                        None, Some((&dual, dev0, dev1)), 0, 0, &e_inj, 2, |id, out| m_cpu.embed_row(id, out),
+                    ).unwrap();
+                    assert!(!ds.is_empty(), "TP=2 DenseAutoMtpGpu must emit at least 1 draft");
+                    amtp_tp.free_all(None, Some((&dual, dev0, dev1)));
+                    dual.free_all(dev0, dev1);
+                }
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        res.unwrap();
+    }
+
+    #[test]
+    fn v030_hybrid_cpu_gpu_trainer_2step_rollout_and_live_hotswap() {
+        let dir = std::env::temp_dir().join(format!("ferrum_v030_train_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let res = std::panic::catch_unwind(|| {
+            let (bytes, _) = v030_build_dense_gguf("muse-glimmer", 0x3030_7777, false);
+            let base_p = dir.join("base.gguf");
+            let init_p = dir.join("gen_000_init.gguf");
+            let gen1_p = dir.join("gen_001.gguf");
+            let ring_p = dir.join("replay.frmt");
+            std::fs::write(&base_p, &bytes).unwrap();
+            crate::auto_mtp::scaffold_sidecar(&base_p, &init_p, 0.5).unwrap();
+
+            let eng = HybridEngine::init(BackendChoice::Auto, None, 1, None);
+            let has_gpu = eng.gpu.is_some();
+            let mut opts = LoadOptions::default();
+            opts.n_ctx = 128;
+            opts.n_slots = 1;
+            let model = Model::load(&base_p, eng, opts, None).unwrap();
+
+            let mut ring = crate::tiered_store::FrmtMmapRing::open_or_create(
+                Some(&ring_p),
+                model.cfg.n_embd,
+                0,
+                4 * 1024 * 1024,
+                8 * 1024 * 1024,
+            ).unwrap();
+            let prompts = vec![
+                "w2 w3 w4 w5".to_string(),
+                "w6 w7 w8 w9".to_string(),
+                "w10 w11 w12 w13".to_string(),
+            ];
+            let extracted = crate::auto_mtp_train::extract_to_ring(&model, &mut ring, &prompts, 8, 64).unwrap();
+            assert!(extracted >= 8, "expected >=8 extracted FRMT samples, got {extracted}");
+            let samples = ring.load_all(64);
+            assert!(samples.len() >= 8);
+
+            if has_gpu {
+                let rel = crate::auto_mtp_train::check_gpu_vs_cpu_grad_parity(&model, &init_p, &samples[0]).unwrap();
+                assert!(rel < 2e-2, "GPU FP16 vs CPU FP32 grad parity rel_err={rel} >= 2e-2");
+            }
+
+            let mut trainer = crate::auto_mtp_train::HybridCpuGpuTrainer::from_model(&model, &init_p, false, 2).unwrap();
+            let dev = if trainer.use_gpu { model.engine.gpu.as_ref().and_then(|g| g.as_stream_device()) } else { None };
+            let tr_len = samples.len().saturating_sub((samples.len() / 5).max(1).min(64)).max(1);
+            let (init_kl_tr, _) = trainer.eval_samples(dev, &samples[..tr_len]);
+            let m = trainer.train_loop(dev, &samples, 30, 6, 8e-4, 6, &|| false);
+            let (after_kl_tr, after_tau_tr) = trainer.eval_samples(dev, &samples[..tr_len]);
+            eprintln!(
+                "v030_train_diag: n_samples={} init_kl_tr={:.6} after_kl_tr={:.6} tau_tr={:.4} init_kl_val={:.6} final_kl={:.6} val_kl={:.6} tau_val={:.4} used_gpu={}",
+                samples.len(), init_kl_tr, after_kl_tr, after_tau_tr, m.initial_kl, m.final_kl, m.val_kl, m.tau_sim, m.used_gpu
+            );
+            trainer.release_gpu(dev);
+            assert!(trainer.params_all_finite());
+            assert!(m.steps_done == 30);
+            assert!(after_kl_tr < init_kl_tr, "expected train KL drop: init_tr={init_kl_tr} after_tr={after_kl_tr}");
+            assert!(m.val_kl < 0.05 && m.tau_sim >= 0.8, "val regression: val_kl={} tau_sim={}", m.val_kl, m.tau_sim);
+            trainer.save_sidecar(&gen1_p, &[("ferrum.auto_mtp.val_kl", m.val_kl)]).unwrap();
+
+            // Live hot-swap gen_001.gguf and confirm 100% greedy parity
+            if model.has_gpu_stream() {
+                let mut pool = model.new_kv_pool();
+                let mut greedy = crate::sampler::SamplingParams::default();
+                greedy.temperature = 0.0;
+                let prompt = vec![0u32, 2, 3, 4];
+
+                let (s0, _, _) = pool.acquire_slot(&[]).unwrap();
+                pool.slots[s0].reset();
+                model.sync_gpu_slot_after_acquire(&pool.slots[s0], 0);
+                let (f0, _) = model.eval_tokens_prefill(&mut pool.slots[s0], &prompt, false, false);
+                let mut raw = vec![f0.unwrap_or(0)];
+                let mut cur = raw[0];
+                for _ in 1..12 {
+                    let (nx, _) = model.eval_single_argmax(&mut pool.slots[s0], cur);
+                    cur = nx.unwrap_or(0);
+                    raw.push(cur);
+                }
+                pool.release_slot(s0);
+
+                model.hot_swap_dense_auto_mtp(&gen1_p).unwrap();
+                let (s1, _, _) = pool.acquire_slot(&[]).unwrap();
+                pool.slots[s1].reset();
+                model.sync_gpu_slot_after_acquire(&pool.slots[s1], 0);
+                let (f1, _) = model.eval_tokens_prefill(&mut pool.slots[s1], &prompt, false, false);
+                let mut mtp = vec![f1.unwrap_or(0)];
+                cur = mtp[0];
+                let mut smp = crate::sampler::Sampler::new(1);
+                while mtp.len() < 12 {
+                    let (_, _, toks) = model.gpu_auto_mtp_step_with_sampler(&mut pool.slots[s1], cur, 2, &mut smp, &prompt, &greedy).unwrap();
+                    for &tk in &toks {
+                        if mtp.len() >= 12 { break; }
+                        mtp.push(tk);
+                        cur = tk;
+                    }
+                }
+                assert_eq!(mtp, raw, "live hot-swap gen_001 greedy parity mismatch");
+            }
         });
         let _ = std::fs::remove_dir_all(&dir);
         res.unwrap();

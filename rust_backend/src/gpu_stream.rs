@@ -14639,6 +14639,21 @@ impl GpuStreamPlan {
         *self.dflash_taps.lock().unwrap() = None;
     }
 
+    pub fn read_dflash_taps_f32(&self, dev: &dyn StreamGpuDevice, out: &mut [f32]) -> bool {
+        let dst_dev = {
+            let g = self.dflash_taps.lock().unwrap();
+            match *g {
+                Some(ref t) if !t.dst_dev.is_null() => t.dst_dev,
+                _ => return false,
+            }
+        };
+        let _g = self.mu.lock().unwrap();
+        dev.set_device_active();
+        let rc = unsafe { dev.raw_d2h_async(out.as_mut_ptr() as *mut _, dst_dev, out.len() * 4) };
+        let _ = dev.raw_stream_sync();
+        rc == 0
+    }
+
     fn compact_tree_kv_and_taps_unlocked(&self, rocm: &dyn StreamGpuDevice, slot_id: usize, pos0: usize, accepted_b: &[usize]) {
         let n_compact = accepted_b.len().min(16);
         if n_compact <= 1 {
@@ -31415,6 +31430,1115 @@ impl DFlash2Engine {
                 if let Some((_, dev0, dev1)) = target_dual {
                     ranks[0].free_all(dev0);
                     ranks[1].free_all(dev1);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dense Post-hoc Auto-MTP Sidecar GPU Engine (`Single-GPU` + `TP=2`)
+// Reuses target `CudaStreamPlan` / `Tp2StreamPlan` compiled kernels & base `w_output`
+// (0 duplicate LM-head bytes, 0 token_embd VRAM overhead, O(1) SWA KV ring).
+// ---------------------------------------------------------------------------
+
+impl DualStreamPlan {
+    pub fn set_auto_mtp_taps_rank0(
+        &self,
+        dst_dev: *mut core::ffi::c_void,
+        dst_stride: usize,
+        entries: Vec<(usize, usize, usize, usize)>,
+    ) {
+        if let Self::Tp2(t) = self {
+            t.ranks[0].set_dflash_taps(dst_dev, dst_stride, entries);
+        }
+    }
+
+    pub fn set_auto_mtp_taps_rank1(
+        &self,
+        dst_dev: *mut core::ffi::c_void,
+        dst_stride: usize,
+        entries: Vec<(usize, usize, usize, usize)>,
+    ) {
+        if let Self::Tp2(t) = self {
+            t.ranks[1].set_dflash_taps(dst_dev, dst_stride, entries);
+        }
+    }
+
+    pub fn clear_auto_mtp_taps(&self) {
+        if let Self::Tp2(t) = self {
+            t.ranks[0].clear_dflash_taps();
+            t.ranks[1].clear_dflash_taps();
+        }
+    }
+
+    pub fn read_auto_mtp_taps_f32_tp2(
+        &self,
+        dev0: &dyn StreamGpuDevice,
+        dev1: &dyn StreamGpuDevice,
+        out0: &mut [f32],
+        out1: &mut [f32],
+    ) -> bool {
+        if let Self::Tp2(t) = self {
+            t.ranks[0].read_dflash_taps_f32(dev0, out0)
+                && t.ranks[1].read_dflash_taps_f32(dev1, out1)
+        } else {
+            false
+        }
+    }
+}
+
+struct AutoMtpGpuRank {
+    is_tp: bool,
+    rank_idx: usize,
+    n_heads_l: usize,
+    n_kv_l: usize,
+    head_dim: usize,
+    ff_l: usize,
+    tap_cols: usize,
+    ring_cap: usize,
+    n_slots: usize,
+    eh_proj: GpuWeight,
+    wq: GpuWeight,
+    w_attn_gate: Option<GpuWeight>,
+    wk: GpuWeight,
+    wv: GpuWeight,
+    wo: GpuWeight,
+    w_gate: GpuWeight,
+    w_up: GpuWeight,
+    w_down: GpuWeight,
+    tap_norms: *mut core::ffi::c_void,
+    enorm: *mut core::ffi::c_void,
+    attn_norm: *mut core::ffi::c_void,
+    q_norm: *mut core::ffi::c_void,
+    k_norm: *mut core::ffi::c_void,
+    post_attn_norm: *mut core::ffi::c_void,
+    ffn_norm: *mut core::ffi::c_void,
+    post_ffn_norm: *mut core::ffi::c_void,
+    head_norm: *mut core::ffi::c_void,
+    owned_bufs: Vec<StreamWeightBuf>,
+    tap_buf_dev: *mut core::ffi::c_void,
+    saved_tap: *mut core::ffi::c_void, // [n_slots * tap_cols] f32 (bridges prefill last tap & mid-UTF8 single steps)
+    k_pool: *mut core::ffi::c_void,
+    v_pool: *mut core::ffi::c_void,
+    prev_taps: *mut core::ffi::c_void, // [n_slots * 2 * d] f32 (rank 0 stores tap0,tap1; single stores tap0,tap1)
+    last_h: *mut core::ffi::c_void,    // [n_slots * d] f32
+    emb_dev: *mut core::ffi::c_void,   // [MAX_LOGIT_B * d] f32
+    eh_in: *mut core::ffi::c_void,     // [MAX_LOGIT_B * eh_cols] f32
+    eh_in_q: *mut core::ffi::c_void,
+    x_buf: *mut core::ffi::c_void,
+    xn_buf: *mut core::ffi::c_void,
+    xn_q: *mut core::ffi::c_void,
+    fa_qg: *mut core::ffi::c_void,
+    fa_gate: *mut core::ffi::c_void,
+    fa_k: *mut core::ffi::c_void,
+    fa_v: *mut core::ffi::c_void,
+    fa_q: *mut core::ffi::c_void,
+    fa_out: *mut core::ffi::c_void,
+    fa_out_q: *mut core::ffi::c_void,
+    fa_pm: *mut core::ffi::c_void,
+    fa_pl: *mut core::ffi::c_void,
+    fa_pa: *mut core::ffi::c_void,
+    ff_g: *mut core::ffi::c_void,
+    ff_u: *mut core::ffi::c_void,
+    ff_h: *mut core::ffi::c_void,
+    ff_hq: *mut core::ffi::c_void,
+    block_out: *mut core::ffi::c_void,
+    pt_dummy: *mut core::ffi::c_void,
+    vram_bytes: u64,
+}
+
+unsafe impl Send for AutoMtpGpuRank {}
+unsafe impl Sync for AutoMtpGpuRank {}
+
+impl AutoMtpGpuRank {
+    fn try_build(
+        dev: &dyn StreamGpuDevice,
+        sidecar: &GgufModelFile,
+        cfg: &crate::auto_mtp::AutoMtpConfig,
+        n_slots: usize,
+        tp_rank: Option<usize>,
+    ) -> Result<Self, String> {
+        let d = cfg.n_embd;
+        let is_tp = tp_rank.is_some();
+        let rank_idx = tp_rank.unwrap_or(0);
+        if is_tp && (cfg.n_heads < 2 || cfg.n_heads % 2 != 0 || cfg.ffn_dim < 2 || cfg.ffn_dim % 2 != 0) {
+            return Err("auto_mtp TP=2 requires even n_heads >= 2 and ffn_dim >= 2".to_string());
+        }
+        let n_heads_l = if is_tp { cfg.n_heads / 2 } else { cfg.n_heads };
+        let kv_replicate = is_tp && cfg.n_kv_heads < 2;
+        let n_kv_l = if is_tp && !kv_replicate {
+            if cfg.n_kv_heads % 2 != 0 {
+                return Err(format!("auto_mtp TP=2 odd n_kv_heads={}", cfg.n_kv_heads));
+            }
+            cfg.n_kv_heads / 2
+        } else {
+            cfg.n_kv_heads
+        };
+        let q_dim_l = n_heads_l * cfg.head_dim;
+        let kv_dim_l = n_kv_l * cfg.head_dim;
+        let ff_l = if is_tp { cfg.ffn_dim / 2 } else { cfg.ffn_dim };
+        let tap_cols = if is_tp {
+            if rank_idx == 0 { 2 * d } else { d }
+        } else {
+            3 * d
+        };
+        let eh_cols_l = if is_tp { 2 * d } else { 4 * d };
+        let pre = format!("blk.{}", cfg.base_layers);
+
+        dev.set_device_active();
+        let mut vram_rem = dev.free_vram();
+        let mut vram_bytes = 0u64;
+        let mut owned_bufs = Vec::new();
+
+        let eh_proj;
+        let wq;
+        let w_attn_gate;
+        let wk;
+        let wv;
+        let wo;
+        let w_gate;
+        let w_up;
+        let w_down;
+        {
+            let mut up_mat = |suffix: &str, shard_mode: u8| -> Result<GpuWeight, String> {
+                let nm = format!("{}.{}", pre, suffix);
+                let ti = sidecar.tensors.get(&nm).ok_or_else(|| format!("missing sidecar {}", nm))?;
+                let raw = sidecar.tensor_bytes(ti);
+                let cols = ti.cols();
+                let rows = ti.rows();
+                let qt = ti.qtype;
+                let (sh_opt, scols, srows) = match (tp_rank, shard_mode) {
+                    (Some(r), 1) => {
+                        let hr = rows / 2;
+                        (Some(slice_row_ranges(raw, qt, cols, &[(r * hr, hr)])), cols, hr)
+                    }
+                    (Some(r), 2) => {
+                        let hc = cols / 2;
+                        if hc % quant_col_split_align(qt) != 0 {
+                            return Err(format!("auto_mtp {} cols={} not TP-aligned", nm, cols));
+                        }
+                        (Some(slice_col_ranges(raw, qt, cols, rows, &[(r * hc, hc)])), hc, rows)
+                    }
+                    _ => (None, cols, rows),
+                };
+                let slice = sh_opt.as_deref().unwrap_or(raw);
+                let buf = dev.upload_weight_auto(slice, true, &mut vram_rem)?;
+                vram_bytes += buf.len as u64;
+                let ptr = buf.ptr;
+                let is_mapped = buf.is_mapped;
+                owned_bufs.push(buf);
+                Ok(GpuWeight {
+                    ptr,
+                    qtype: qt,
+                    cols: scols,
+                    rows: srows,
+                    is_mapped,
+                    alt_ptr: std::ptr::null_mut(),
+                    exp_map: std::ptr::null_mut(),
+                })
+            };
+            eh_proj = up_mat("nextn.eh_proj.weight", 2)?;
+            wq = up_mat("attn_q.weight", 1)?;
+            w_attn_gate = if sidecar.tensors.contains_key(&format!("{}.attn_gate.weight", pre)) {
+                Some(up_mat("attn_gate.weight", 1)?)
+            } else {
+                None
+            };
+            let kv_mode = if kv_replicate { 0 } else { 1 };
+            wk = up_mat("attn_k.weight", kv_mode)?;
+            wv = up_mat("attn_v.weight", kv_mode)?;
+            wo = up_mat("attn_output.weight", 2)?;
+            w_gate = up_mat("ffn_gate.weight", 1)?;
+            w_up = up_mat("ffn_up.weight", 1)?;
+            w_down = up_mat("ffn_down.weight", 2)?;
+        }
+        let mut up_vec_opt = |suffix: &str, start_off: usize, take_len: Option<usize>| -> Result<*mut core::ffi::c_void, String> {
+            let nm = format!("{}.{}", pre, suffix);
+            let Some(ti) = sidecar.tensors.get(&nm) else {
+                return Ok(std::ptr::null_mut());
+            };
+            let mut vals = vec![0.0f32; ti.n_elements()];
+            crate::quant::dequantize_row(ti.qtype, sidecar.tensor_bytes(ti), &mut vals);
+            let end = take_len.map(|l| (start_off + l).min(vals.len())).unwrap_or(vals.len());
+            let sl = &vals[start_off.min(vals.len())..end];
+            let bs: Vec<u8> = sl.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let buf = dev.upload_weight_auto(&bs, true, &mut vram_rem)?;
+            vram_bytes += buf.len as u64;
+            let ptr = buf.ptr;
+            owned_bufs.push(buf);
+            Ok(ptr)
+        };
+
+        let tap_norms = if is_tp {
+            if rank_idx == 0 {
+                up_vec_opt("nextn.tap_norms.weight", 0, Some(2 * d))?
+            } else {
+                up_vec_opt("nextn.tap_norms.weight", 2 * d, Some(d))?
+            }
+        } else {
+            up_vec_opt("nextn.tap_norms.weight", 0, None)?
+        };
+        let enorm = up_vec_opt("nextn.enorm.weight", 0, None)?;
+        let attn_norm = up_vec_opt("attn_norm.weight", 0, None)?;
+        let q_norm = up_vec_opt("attn_q_norm.weight", 0, None)?;
+        let k_norm = up_vec_opt("attn_k_norm.weight", 0, None)?;
+        let post_attn_norm = up_vec_opt("post_attention_norm.weight", 0, None)?;
+        let ffn_norm = up_vec_opt("ffn_norm.weight", 0, None)?;
+        let post_ffn_norm = up_vec_opt("post_ffw_norm.weight", 0, None)?;
+        let head_norm = up_vec_opt("nextn.head_norm.weight", 0, None)?;
+
+        let alloc_d = |bytes: usize, vb: &mut u64| -> Result<*mut core::ffi::c_void, String> {
+            let sz = bytes.max(16);
+            let p = dev.raw_alloc_dev(sz)?;
+            *vb += sz as u64;
+            Ok(p)
+        };
+        let ring_cap = cfg.sliding_window.max(64);
+        let n_sl = n_slots.max(1);
+        let kv_row_b = kv_dim_l * 2; // F16
+        let kv_bytes = n_sl * ring_cap * kv_row_b;
+        let k_pool = alloc_d(kv_bytes, &mut vram_bytes)?;
+        let v_pool = alloc_d(kv_bytes, &mut vram_bytes)?;
+        unsafe {
+            let _ = dev.raw_memset_async(k_pool, 0, kv_bytes);
+            let _ = dev.raw_memset_async(v_pool, 0, kv_bytes);
+        }
+        let tap_buf_dev = alloc_d(MAX_BATCH * tap_cols * 4, &mut vram_bytes)?;
+        let saved_tap = alloc_d(n_sl * tap_cols * 4, &mut vram_bytes)?;
+        unsafe { let _ = dev.raw_memset_async(saved_tap, 0, n_sl * tap_cols * 4); }
+        let prev_taps = alloc_d(n_sl * 2 * d * 4, &mut vram_bytes)?;
+        let last_h = alloc_d(n_sl * d * 4, &mut vram_bytes)?;
+        let emb_dev = alloc_d(MAX_LOGIT_B * d * 4, &mut vram_bytes)?;
+        let q8_blk = 40usize;
+        let eh_in = alloc_d(MAX_LOGIT_B * eh_cols_l * 4, &mut vram_bytes)?;
+        let eh_in_q = alloc_d(MAX_LOGIT_B * ((eh_cols_l + 31) / 32) * q8_blk, &mut vram_bytes)?;
+        let x_buf = alloc_d(MAX_LOGIT_B * d * 4, &mut vram_bytes)?;
+        let xn_buf = alloc_d(MAX_LOGIT_B * d * 4, &mut vram_bytes)?;
+        let xn_q = alloc_d(MAX_LOGIT_B * ((d + 31) / 32) * q8_blk, &mut vram_bytes)?;
+        let fa_qg = alloc_d(MAX_LOGIT_B * q_dim_l * 4, &mut vram_bytes)?;
+        let fa_gate = if w_attn_gate.is_some() {
+            alloc_d(MAX_LOGIT_B * q_dim_l * 4, &mut vram_bytes)?
+        } else {
+            std::ptr::null_mut()
+        };
+        let fa_k = alloc_d(MAX_LOGIT_B * kv_dim_l * 4, &mut vram_bytes)?;
+        let fa_v = alloc_d(MAX_LOGIT_B * kv_dim_l * 4, &mut vram_bytes)?;
+        let fa_q = alloc_d(MAX_LOGIT_B * q_dim_l * 4, &mut vram_bytes)?;
+        let fa_out = alloc_d(MAX_LOGIT_B * q_dim_l * 4, &mut vram_bytes)?;
+        let fa_out_q = alloc_d(MAX_LOGIT_B * ((q_dim_l + 31) / 32) * q8_blk, &mut vram_bytes)?;
+        let max_sk = MAX_LOGIT_B * MAX_SPLIT_K;
+        let fa_pm = alloc_d(max_sk * n_heads_l * 4, &mut vram_bytes)?;
+        let fa_pl = alloc_d(max_sk * n_heads_l * 4, &mut vram_bytes)?;
+        let fa_pa = alloc_d(max_sk * n_heads_l * cfg.head_dim * 4, &mut vram_bytes)?;
+        let ff_g = alloc_d(MAX_LOGIT_B * ff_l * 4, &mut vram_bytes)?;
+        let ff_u = alloc_d(MAX_LOGIT_B * ff_l * 4, &mut vram_bytes)?;
+        let ff_h = alloc_d(MAX_LOGIT_B * ff_l * 4, &mut vram_bytes)?;
+        let ff_hq = alloc_d(MAX_LOGIT_B * ((ff_l + 31) / 32) * q8_blk, &mut vram_bytes)?;
+        let block_out = alloc_d(MAX_LOGIT_B * d * 4, &mut vram_bytes)?;
+        let pt_dummy = alloc_d(16, &mut vram_bytes)?;
+        unsafe { let _ = dev.raw_memset_async(pt_dummy, 0, 16); }
+
+        Ok(Self {
+            is_tp,
+            rank_idx,
+            n_heads_l,
+            n_kv_l,
+            head_dim: cfg.head_dim,
+            ff_l,
+            tap_cols,
+            ring_cap,
+            n_slots: n_sl,
+            eh_proj,
+            wq,
+            w_attn_gate,
+            wk,
+            wv,
+            wo,
+            w_gate,
+            w_up,
+            w_down,
+            tap_norms,
+            enorm,
+            attn_norm,
+            q_norm,
+            k_norm,
+            post_attn_norm,
+            ffn_norm,
+            post_ffn_norm,
+            head_norm,
+            owned_bufs,
+            tap_buf_dev,
+            saved_tap,
+            k_pool,
+            v_pool,
+            prev_taps,
+            last_h,
+            emb_dev,
+            eh_in,
+            eh_in_q,
+            x_buf,
+            xn_buf,
+            xn_q,
+            fa_qg,
+            fa_gate,
+            fa_k,
+            fa_v,
+            fa_q,
+            fa_out,
+            fa_out_q,
+            fa_pm,
+            fa_pl,
+            fa_pa,
+            ff_g,
+            ff_u,
+            ff_h,
+            ff_hq,
+            block_out,
+            pt_dummy,
+            vram_bytes,
+        })
+    }
+
+    fn tap_entries(&self, cfg: &crate::auto_mtp::AutoMtpConfig) -> Vec<(usize, usize, usize, usize)> {
+        let d = cfg.n_embd;
+        if self.is_tp {
+            if self.rank_idx == 0 {
+                vec![(cfg.tap_layers[0], 0, 0, d), (cfg.tap_layers[1], 0, d, d)]
+            } else {
+                vec![(cfg.tap_layers[2], 0, 0, d)]
+            }
+        } else {
+            vec![
+                (cfg.tap_layers[0], 0, 0, d),
+                (cfg.tap_layers[1], 0, d, d),
+                (cfg.tap_layers[2], 0, 2 * d, d),
+            ]
+        }
+    }
+
+    fn free_all(&mut self, dev: &dyn StreamGpuDevice) {
+        dev.set_device_active();
+        for b in self.owned_bufs.drain(..) {
+            dev.free_weight_buf(b);
+        }
+        for p in [
+            self.tap_buf_dev, self.saved_tap, self.k_pool, self.v_pool, self.prev_taps, self.last_h,
+            self.emb_dev, self.eh_in, self.eh_in_q, self.x_buf, self.xn_buf, self.xn_q,
+            self.fa_qg, self.fa_gate, self.fa_k, self.fa_v, self.fa_q, self.fa_out, self.fa_out_q,
+            self.fa_pm, self.fa_pl, self.fa_pa, self.ff_g, self.ff_u, self.ff_h,
+            self.ff_hq, self.block_out, self.pt_dummy,
+        ] {
+            if !p.is_null() {
+                dev.raw_free_dev(p);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn stage_eh_and_proj(
+        &self,
+        plan: &GpuStreamPlan,
+        dev: &dyn StreamGpuDevice,
+        cfg: &crate::auto_mtp::AutoMtpConfig,
+        slot_id: usize,
+        tap_row_off: usize,
+        b_cnt: usize,
+        use_prev_taps_and_h: bool,
+    ) {
+        let d = cfg.n_embd;
+        let sl = slot_id.min(self.n_slots.saturating_sub(1));
+        let eh_cols_l = if self.is_tp { 2 * d } else { 4 * d };
+        if self.is_tp {
+            if self.rank_idx == 0 {
+                // [tap0, tap1]
+                for b in 0..b_cnt {
+                    let src = if use_prev_taps_and_h {
+                        (self.prev_taps as *mut u8).add(sl * 2 * d * 4) as *const _
+                    } else {
+                        (self.tap_buf_dev as *mut u8).add((tap_row_off + b) * 2 * d * 4) as *const _
+                    };
+                    let dst = (self.eh_in as *mut u8).add(b * eh_cols_l * 4) as *mut _;
+                    plan.launch_grouped_norm(dev, src as *mut _, self.tap_norms, dst, d, 2, cfg.rms_eps, 1);
+                }
+            } else {
+                // [tap2 (or prev last_h), emb]
+                for b in 0..b_cnt {
+                    let src_t2 = if use_prev_taps_and_h {
+                        (self.last_h as *mut u8).add(sl * d * 4) as *mut _
+                    } else {
+                        (self.tap_buf_dev as *mut u8).add((tap_row_off + b) * d * 4) as *mut _
+                    };
+                    let dst_t2 = (self.eh_in as *mut u8).add(b * eh_cols_l * 4) as *mut _;
+                    plan.launch_grouped_norm(dev, src_t2, self.tap_norms, dst_t2, d, 1, cfg.rms_eps, 1);
+                    let src_e = (self.emb_dev as *mut u8).add(b * d * 4) as *mut _;
+                    let dst_e = (self.eh_in as *mut u8).add((b * eh_cols_l + d) * 4) as *mut _;
+                    plan.launch_grouped_norm(dev, src_e, self.enorm, dst_e, d, 1, cfg.rms_eps, 1);
+                }
+            }
+        } else {
+            for b in 0..b_cnt {
+                let dst = (self.eh_in as *mut u8).add(b * eh_cols_l * 4) as *mut _;
+                if use_prev_taps_and_h {
+                    let pt = (self.prev_taps as *mut u8).add(sl * 2 * d * 4) as *mut _;
+                    plan.launch_grouped_norm(dev, pt, self.tap_norms, dst, d, 2, cfg.rms_eps, 1);
+                    let tn2 = (self.tap_norms as *mut u8).add(2 * d * 4) as *mut _;
+                    let lh = (self.last_h as *mut u8).add(sl * d * 4) as *mut _;
+                    let dst2 = (dst as *mut u8).add(2 * d * 4) as *mut _;
+                    plan.launch_grouped_norm(dev, lh, tn2, dst2, d, 1, cfg.rms_eps, 1);
+                } else {
+                    let src = (self.tap_buf_dev as *mut u8).add((tap_row_off + b) * 3 * d * 4) as *mut _;
+                    plan.launch_grouped_norm(dev, src, self.tap_norms, dst, d, 3, cfg.rms_eps, 1);
+                }
+                let src_e = (self.emb_dev as *mut u8).add(b * d * 4) as *mut _;
+                let dst_e = (dst as *mut u8).add(3 * d * 4) as *mut _;
+                plan.launch_grouped_norm(dev, src_e, self.enorm, dst_e, d, 1, cfg.rms_eps, 1);
+            }
+        }
+        plan.launch_quant(dev, self.eh_in, self.eh_in_q, b_cnt * eh_cols_l);
+        plan.launch_gemm(dev, self.eh_proj, self.eh_in, self.eh_in_q, self.x_buf, b_cnt, d);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_attn_part(
+        &self,
+        plan: &GpuStreamPlan,
+        dev: &dyn StreamGpuDevice,
+        cfg: &crate::auto_mtp::AutoMtpConfig,
+        slot_id: usize,
+        pos0: usize,
+        b_cnt: usize,
+    ) {
+        let d = cfg.n_embd;
+        let q_dim_l = self.n_heads_l * self.head_dim;
+        let kv_dim_l = self.n_kv_l * self.head_dim;
+        let sl = slot_id.min(self.n_slots.saturating_sub(1));
+        plan.launch_grouped_norm(dev, self.x_buf, self.attn_norm, self.xn_buf, d, 1, cfg.rms_eps, b_cnt);
+        plan.launch_quant(dev, self.xn_buf, self.xn_q, b_cnt * d);
+        plan.launch_gemm(dev, self.wq, self.xn_buf, self.xn_q, self.fa_qg, b_cnt, q_dim_l);
+        let gate_ptr = if let Some(wg) = self.w_attn_gate {
+            plan.launch_gemm(dev, wg, self.xn_buf, self.xn_q, self.fa_gate, b_cnt, q_dim_l);
+            self.fa_gate
+        } else {
+            std::ptr::null_mut()
+        };
+        plan.launch_gemm(dev, self.wk, self.xn_buf, self.xn_q, self.fa_k, b_cnt, kv_dim_l);
+        plan.launch_gemm(dev, self.wv, self.xn_buf, self.xn_q, self.fa_v, b_cnt, kv_dim_l);
+
+        let rope_mode: i32 = if !cfg.uses_rope { 0 } else if cfg.rope_is_norm { 2 } else { 1 };
+        let ring_cap = self.ring_cap as i32;
+        let ring_base = (sl * self.ring_cap) as i32;
+        {
+            let mut qin = self.fa_qg;
+            let mut kin = self.fa_k;
+            let mut vin = self.fa_v;
+            let mut zptr: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut qnp = self.q_norm;
+            let mut knp = self.k_norm;
+            let mut ptp = self.pt_dummy;
+            let mut qo = self.fa_q;
+            let mut kc = self.k_pool;
+            let mut vc = self.v_pool;
+            let mut nh = self.n_heads_l as i32;
+            let mut nkv = self.n_kv_l as i32;
+            let mut hd = self.head_dim as i32;
+            let mut rd = cfg.rope_dim as i32;
+            let mut fb = cfg.rope_freq_base;
+            let mut ep = cfg.rms_eps;
+            let mut p0 = pos0 as i32;
+            let mut bc = b_cnt as i32;
+            let mut q8f = 0i32; // F16 ring
+            let mut rm = rope_mode;
+            let mut rcap = ring_cap;
+            let mut rbase = ring_base;
+            let mut td = 0u64;
+            let mut ta = 0u64;
+            let mut rfp: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut vun = i32::from(cfg.v_unit_norm);
+            let mut qon = 0i32;
+            let mut meta_null: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut ps: [*mut core::ffi::c_void; 30] = [
+                &mut qin as *mut _ as *mut _, &mut kin as *mut _ as *mut _, &mut vin as *mut _ as *mut _,
+                &mut zptr as *mut _ as *mut _, &mut zptr as *mut _ as *mut _, &mut zptr as *mut _ as *mut _,
+                &mut qnp as *mut _ as *mut _, &mut knp as *mut _ as *mut _, &mut ptp as *mut _ as *mut _,
+                &mut qo as *mut _ as *mut _, &mut kc as *mut _ as *mut _, &mut vc as *mut _ as *mut _,
+                &mut nh as *mut _ as *mut _, &mut nkv as *mut _ as *mut _, &mut hd as *mut _ as *mut _,
+                &mut rd as *mut _ as *mut _, &mut fb as *mut _ as *mut _, &mut ep as *mut _ as *mut _,
+                &mut p0 as *mut _ as *mut _, &mut bc as *mut _ as *mut _, &mut q8f as *mut _ as *mut _,
+                &mut rm as *mut _ as *mut _, &mut rcap as *mut _ as *mut _, &mut rbase as *mut _ as *mut _,
+                &mut td as *mut _ as *mut _, &mut ta as *mut _ as *mut _,
+                &mut rfp as *mut _ as *mut _, &mut vun as *mut _ as *mut _, &mut qon as *mut _ as *mut _,
+                &mut meta_null as *mut _ as *mut _,
+            ];
+            let gx = (self.n_heads_l + 2 * self.n_kv_l) as u32;
+            let _ = dev.raw_launch(plan.k.qkv_prep_std_kv, gx, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
+        }
+        let eff_attend = (pos0 + b_cnt).min(cfg.sliding_window);
+        let group = (self.n_heads_l / self.n_kv_l.max(1)).max(1);
+        let g_tile = group.min(16);
+        let n_gtiles = (group + g_tile - 1) / g_tile;
+        let split_k = choose_gqa_split_k(eff_attend, self.n_kv_l * n_gtiles * b_cnt, MAX_SPLIT_K);
+        {
+            let mut qp = self.fa_q;
+            let mut kc = self.k_pool;
+            let mut vc = self.v_pool;
+            let mut gp: *mut core::ffi::c_void = gate_ptr;
+            let mut ptp = self.pt_dummy;
+            let mut spp: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut slen: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut pm = self.fa_pm;
+            let mut pl = self.fa_pl;
+            let mut pa = self.fa_pa;
+            let mut od = self.fa_out;
+            let mut nh = self.n_heads_l as i32;
+            let mut nkv = self.n_kv_l as i32;
+            let mut hd = self.head_dim as i32;
+            let mut p0 = pos0 as i32;
+            let mut ski = split_k as i32;
+            let mut q8f = 0i32;
+            let mut sel_st = 0i32;
+            let mut swa = cfg.sliding_window as i32;
+            let mut rcap = ring_cap;
+            let mut rbase = ring_base;
+            let mut nce = 0i32;
+            let mut td = 0u64;
+            let mut ta = 0u64;
+            let mut oqd: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut asc = cfg.attn_scale;
+            let mut meta_null: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut ps: [*mut core::ffi::c_void; 27] = [
+                &mut qp as *mut _ as *mut _, &mut kc as *mut _ as *mut _, &mut vc as *mut _ as *mut _,
+                &mut gp as *mut _ as *mut _, &mut ptp as *mut _ as *mut _,
+                &mut spp as *mut _ as *mut _, &mut slen as *mut _ as *mut _,
+                &mut pm as *mut _ as *mut _, &mut pl as *mut _ as *mut _,
+                &mut pa as *mut _ as *mut _, &mut od as *mut _ as *mut _,
+                &mut nh as *mut _ as *mut _, &mut nkv as *mut _ as *mut _, &mut hd as *mut _ as *mut _,
+                &mut p0 as *mut _ as *mut _, &mut ski as *mut _ as *mut _, &mut q8f as *mut _ as *mut _,
+                &mut sel_st as *mut _ as *mut _, &mut swa as *mut _ as *mut _,
+                &mut rcap as *mut _ as *mut _, &mut rbase as *mut _ as *mut _, &mut nce as *mut _ as *mut _,
+                &mut td as *mut _ as *mut _, &mut ta as *mut _ as *mut _,
+                &mut oqd as *mut _ as *mut _, &mut asc as *mut _ as *mut _,
+                &mut meta_null as *mut _ as *mut _,
+            ];
+            let _ = dev.raw_launch(
+                plan.k.gqa_paged_shared_decode,
+                (self.n_kv_l * n_gtiles) as u32,
+                split_k as u32,
+                b_cnt as u32,
+                (g_tile.max(8) * 32) as u32,
+                1,
+                1,
+                0,
+                &mut ps,
+            );
+        }
+        if split_k > 1 {
+            let mut pm = self.fa_pm;
+            let mut pl = self.fa_pl;
+            let mut pa = self.fa_pa;
+            let mut gp: *mut core::ffi::c_void = gate_ptr;
+            let mut od = self.fa_out;
+            let mut oqp: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut nh = self.n_heads_l as i32;
+            let mut hd = self.head_dim as i32;
+            let mut ski = split_k as i32;
+            let mut kvm = 0i32;
+            let mut ps: [*mut core::ffi::c_void; 10] = [
+                &mut pm as *mut _ as *mut _, &mut pl as *mut _ as *mut _, &mut pa as *mut _ as *mut _,
+                &mut gp as *mut _ as *mut _, &mut od as *mut _ as *mut _, &mut oqp as *mut _ as *mut _,
+                &mut nh as *mut _ as *mut _, &mut hd as *mut _ as *mut _, &mut ski as *mut _ as *mut _,
+                &mut kvm as *mut _ as *mut _,
+            ];
+            let _ = dev.raw_launch(plan.k.gqa_splitk_reduce, self.n_heads_l as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
+        }
+        plan.launch_quant(dev, self.fa_out, self.fa_out_q, b_cnt * q_dim_l);
+        plan.launch_gemm(dev, self.wo, self.fa_out, self.fa_out_q, self.block_out, b_cnt, d);
+    }
+
+    unsafe fn launch_ffn_part(
+        &self,
+        plan: &GpuStreamPlan,
+        dev: &dyn StreamGpuDevice,
+        cfg: &crate::auto_mtp::AutoMtpConfig,
+        b_cnt: usize,
+    ) {
+        let d = cfg.n_embd;
+        let ff = self.ff_l;
+        plan.launch_grouped_norm(dev, self.x_buf, self.ffn_norm, self.xn_buf, d, 1, cfg.rms_eps, b_cnt);
+        plan.launch_quant(dev, self.xn_buf, self.xn_q, b_cnt * d);
+        plan.launch_gemm(dev, self.w_gate, self.xn_buf, self.xn_q, self.ff_g, b_cnt, ff);
+        plan.launch_gemm(dev, self.w_up, self.xn_buf, self.xn_q, self.ff_u, b_cnt, ff);
+        {
+            let mut gp = self.ff_g;
+            let mut up = self.ff_u;
+            let mut hp = self.ff_h;
+            let mut ffi = ff as i32;
+            let mut bc = b_cnt as i32;
+            let mut ig = i32::from(cfg.ffn_use_gelu);
+            let mut ps: [*mut core::ffi::c_void; 6] = [
+                &mut gp as *mut _ as *mut _, &mut up as *mut _ as *mut _,
+                &mut hp as *mut _ as *mut _, &mut ffi as *mut _ as *mut _,
+                &mut bc as *mut _ as *mut _, &mut ig as *mut _ as *mut _,
+            ];
+            let _ = dev.raw_launch(plan.k.swiglu_dense_f32, ((ff as u32) + 255) / 256, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
+        }
+        plan.launch_quant(dev, self.ff_h, self.ff_hq, b_cnt * ff);
+        plan.launch_gemm(dev, self.w_down, self.ff_h, self.ff_hq, self.block_out, b_cnt, d);
+    }
+
+    unsafe fn launch_post_add(
+        &self,
+        plan: &GpuStreamPlan,
+        dev: &dyn StreamGpuDevice,
+        w_ptr: *mut core::ffi::c_void,
+        d: usize,
+        eps: f32,
+        b_cnt: usize,
+    ) {
+        let mut rp = self.x_buf;
+        let mut pp = self.block_out;
+        let mut wp = w_ptr;
+        let mut di = d as i32;
+        let mut ep = eps;
+        let mut bc = b_cnt as i32;
+        let mut ps: [*mut core::ffi::c_void; 6] = [
+            &mut rp as *mut _ as *mut _, &mut pp as *mut _ as *mut _, &mut wp as *mut _ as *mut _,
+            &mut di as *mut _ as *mut _, &mut ep as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+        ];
+        let _ = dev.raw_launch(plan.k.rms_norm_residual_add, b_cnt as u32, 1, 1, 256, 1, 1, 0, &mut ps);
+    }
+}
+
+enum DenseAutoMtpInner {
+    Single(AutoMtpGpuRank),
+    DualTp2([AutoMtpGpuRank; 2]),
+}
+
+pub struct DenseAutoMtpGpu {
+    pub cfg: crate::auto_mtp::AutoMtpConfig,
+    inner: DenseAutoMtpInner,
+    host_a: Mutex<Vec<f32>>,
+    pub vram_bytes: u64,
+}
+
+impl DenseAutoMtpGpu {
+    pub fn try_build(
+        sidecar: &GgufModelFile,
+        cfg: &crate::auto_mtp::AutoMtpConfig,
+        n_slots: usize,
+        target_single: Option<(&GpuStreamPlan, &dyn StreamGpuDevice)>,
+        target_dual: Option<(&DualStreamPlan, &dyn StreamGpuDevice, &dyn StreamGpuDevice)>,
+    ) -> Result<Self, String> {
+        let d = cfg.n_embd;
+        if let Some((DualStreamPlan::Tp2(tp), dev0, dev1)) = target_dual {
+            let r0 = AutoMtpGpuRank::try_build(dev0, sidecar, cfg, n_slots, Some(0))?;
+            let r1 = AutoMtpGpuRank::try_build(dev1, sidecar, cfg, n_slots, Some(1))?;
+            tp.ranks[0].set_dflash_taps(r0.tap_buf_dev, r0.tap_cols, r0.tap_entries(cfg));
+            tp.ranks[1].set_dflash_taps(r1.tap_buf_dev, r1.tap_cols, r1.tap_entries(cfg));
+            let vb = r0.vram_bytes + r1.vram_bytes;
+            return Ok(Self {
+                cfg: cfg.clone(),
+                inner: DenseAutoMtpInner::DualTp2([r0, r1]),
+                host_a: Mutex::new(vec![0.0f32; MAX_LOGIT_B * d]),
+                vram_bytes: vb,
+            });
+        }
+        if let Some((plan, dev)) = target_single {
+            let r0 = AutoMtpGpuRank::try_build(dev, sidecar, cfg, n_slots, None)?;
+            plan.set_dflash_taps(r0.tap_buf_dev, r0.tap_cols, r0.tap_entries(cfg));
+            let vb = r0.vram_bytes;
+            return Ok(Self {
+                cfg: cfg.clone(),
+                inner: DenseAutoMtpInner::Single(r0),
+                host_a: Mutex::new(vec![0.0f32; MAX_LOGIT_B * d]),
+                vram_bytes: vb,
+            });
+        }
+        Err("DenseAutoMtpGpu requires Single-GPU or TP=2 stream target".to_string())
+    }
+
+    pub fn reattach_taps(
+        &self,
+        target_single: Option<(&GpuStreamPlan, &dyn StreamGpuDevice)>,
+        target_dual: Option<(&DualStreamPlan, &dyn StreamGpuDevice, &dyn StreamGpuDevice)>,
+    ) {
+        match &self.inner {
+            DenseAutoMtpInner::Single(r0) => {
+                if let Some((plan, _)) = target_single {
+                    plan.set_dflash_taps(r0.tap_buf_dev, r0.tap_cols, r0.tap_entries(&self.cfg));
+                }
+            }
+            DenseAutoMtpInner::DualTp2([r0, r1]) => {
+                if let Some((dual, _, _)) = target_dual {
+                    dual.set_auto_mtp_taps_rank0(r0.tap_buf_dev, r0.tap_cols, r0.tap_entries(&self.cfg));
+                    dual.set_auto_mtp_taps_rank1(r1.tap_buf_dev, r1.tap_cols, r1.tap_entries(&self.cfg));
+                }
+            }
+        }
+    }
+
+    pub fn free_all(
+        &mut self,
+        target_single: Option<(&GpuStreamPlan, &dyn StreamGpuDevice)>,
+        target_dual: Option<(&DualStreamPlan, &dyn StreamGpuDevice, &dyn StreamGpuDevice)>,
+    ) {
+        if let Some((plan, _)) = target_single {
+            plan.clear_dflash_taps();
+        }
+        if let Some((dual, _, _)) = target_dual {
+            dual.clear_auto_mtp_taps();
+        }
+        match &mut self.inner {
+            DenseAutoMtpInner::Single(r0) => {
+                if let Some((_, dev)) = target_single {
+                    r0.free_all(dev);
+                }
+            }
+            DenseAutoMtpInner::DualTp2([r0, r1]) => {
+                if let Some((_, dev0, dev1)) = target_dual {
+                    r0.free_all(dev0);
+                    r1.free_all(dev1);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project_top2(
+        &self,
+        target_single: Option<(&GpuStreamPlan, &dyn StreamGpuDevice)>,
+        target_dual: Option<(&DualStreamPlan, &dyn StreamGpuDevice, &dyn StreamGpuDevice)>,
+        slot_id: usize,
+    ) -> Result<(u32, f32, Option<u32>), String> {
+        let d = self.cfg.n_embd;
+        let sl = slot_id;
+        let _ = sl;
+        match &self.inner {
+            DenseAutoMtpInner::Single(r0) => {
+                let (plan, dev) = target_single.ok_or("missing single-GPU target")?;
+                let Some(wout) = plan.w_output.or(plan.w_token_embd) else {
+                    return Err("target missing w_output/w_token_embd".to_string());
+                };
+                dev.set_device_active();
+                unsafe {
+                    let s = sl.min(r0.n_slots.saturating_sub(1));
+                    let h_src = (r0.last_h as *mut u8).add(s * d * 4) as *mut _;
+                    plan.launch_grouped_norm(dev, h_src, r0.head_norm, plan.sc.block_in, d, 1, self.cfg.rms_eps, 1);
+                    plan.launch_quant(dev, plan.sc.block_in, plan.sc.block_in_q, d);
+                    plan.launch_gemm(dev, wout, plan.sc.block_in, plan.sc.block_in_q, plan.sc.logits, 1, wout.rows);
+                    plan.maybe_launch_vocab_mask(dev, sl, std::ptr::null_mut(), wout.rows, 1);
+                    let k_eff = plan
+                        .launch_topk_scaled(
+                            dev,
+                            wout.rows,
+                            1,
+                            2,
+                            self.cfg.logit_scale,
+                            self.cfg.final_logit_softcap,
+                            plan.sc.topk_out_dev,
+                        )
+                        .ok_or("topk unavailable")?;
+                    dev.raw_stream_sync()?;
+                    let pairs = std::slice::from_raw_parts(plan.sc.topk_out_host as *const TopKPair, k_eff);
+                    let d1 = pairs[0].id as u32;
+                    let (margin, runner_up) = if k_eff >= 2 {
+                        ((pairs[0].val - pairs[1].val).max(0.0), Some(pairs[1].id as u32))
+                    } else {
+                        (10.0, None)
+                    };
+                    Ok((d1, margin, runner_up))
+                }
+            }
+            DenseAutoMtpInner::DualTp2([r0, _r1]) => {
+                let (DualStreamPlan::Tp2(tp), dev0, dev1) = target_dual.ok_or("missing TP=2 target")? else {
+                    return Err("expected TP=2 dual stream".to_string());
+                };
+                let mut ha = self.host_a.lock().unwrap();
+                let s = sl.min(r0.n_slots.saturating_sub(1));
+                unsafe {
+                    dev0.set_device_active();
+                    let h_src = (r0.last_h as *mut u8).add(s * d * 4) as *mut _;
+                    tp.ranks[0].launch_grouped_norm(dev0, h_src, r0.head_norm, tp.ranks[0].sc.block_in, d, 1, self.cfg.rms_eps, 1);
+                    let _ = dev0.raw_d2h_async(ha.as_mut_ptr() as *mut _, tp.ranks[0].sc.block_in, d * 4);
+                    let _ = dev0.raw_stream_sync();
+
+                    dev1.set_device_active();
+                    let _ = dev1.raw_h2d_async(tp.ranks[1].sc.block_in, ha.as_ptr() as *const _, d * 4);
+                    let mut cands: Vec<(u32, f32)> = Vec::with_capacity(4);
+                    for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
+                        dev.set_device_active();
+                        let rk = &tp.ranks[idx];
+                        let Some(wout) = rk.w_output.or(rk.w_token_embd) else {
+                            return Err("TP rank missing w_output/w_token_embd".to_string());
+                        };
+                        rk.launch_quant(dev, rk.sc.block_in, rk.sc.block_in_q, d);
+                        rk.launch_gemm(dev, wout, rk.sc.block_in, rk.sc.block_in_q, rk.sc.logits, 1, wout.rows);
+                        rk.maybe_launch_vocab_mask(dev, s, std::ptr::null_mut(), wout.rows, 1);
+                        let k_eff = rk
+                            .launch_topk_scaled(
+                                dev,
+                                wout.rows,
+                                1,
+                                2,
+                                self.cfg.logit_scale,
+                                self.cfg.final_logit_softcap,
+                                rk.sc.topk_out_dev,
+                            )
+                            .ok_or("TP topk unavailable")?;
+                        dev.raw_stream_sync()?;
+                        let pairs = std::slice::from_raw_parts(rk.sc.topk_out_host as *const TopKPair, k_eff);
+                        let voff = rk.vocab_offset as u32;
+                        for p in pairs {
+                            cands.push((p.id as u32 + voff, p.val));
+                        }
+                    }
+                    cands.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.0.cmp(&b.0)));
+                    let d1 = cands[0].0;
+                    let (margin, runner_up) = if cands.len() >= 2 {
+                        ((cands[0].1 - cands[1].1).max(0.0), Some(cands[1].0))
+                    } else {
+                        (10.0, None)
+                    };
+                    Ok((d1, margin, runner_up))
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_block_step(
+        &self,
+        target_single: Option<(&GpuStreamPlan, &dyn StreamGpuDevice)>,
+        target_dual: Option<(&DualStreamPlan, &dyn StreamGpuDevice, &dyn StreamGpuDevice)>,
+        slot_id: usize,
+        pos0: usize,
+        tap_row_off: usize,
+        b_cnt: usize,
+        embs: &[f32],
+        use_prev_taps_and_h: bool,
+    ) -> Result<(), String> {
+        let d = self.cfg.n_embd;
+        let sl_clamp = b_cnt.min(MAX_LOGIT_B);
+        if sl_clamp == 0 {
+            return Ok(());
+        }
+        match &self.inner {
+            DenseAutoMtpInner::Single(r0) => {
+                let (plan, dev) = target_single.ok_or("missing single-GPU target")?;
+                let sl = slot_id.min(r0.n_slots.saturating_sub(1));
+                dev.set_device_active();
+                unsafe {
+                    let _ = dev.raw_h2d_async(r0.emb_dev, embs.as_ptr() as *const _, sl_clamp * d * 4);
+                    r0.stage_eh_and_proj(plan, dev, &self.cfg, sl, tap_row_off, sl_clamp, use_prev_taps_and_h);
+                    r0.launch_attn_part(plan, dev, &self.cfg, sl, pos0, sl_clamp);
+                    r0.launch_post_add(plan, dev, r0.post_attn_norm, d, self.cfg.post_norm_eps, sl_clamp);
+                    r0.launch_ffn_part(plan, dev, &self.cfg, sl_clamp);
+                    r0.launch_post_add(plan, dev, r0.post_ffn_norm, d, self.cfg.post_norm_eps, sl_clamp);
+                    let last_src = (r0.x_buf as *mut u8).add((sl_clamp - 1) * d * 4) as *const _;
+                    let dst_h = (r0.last_h as *mut u8).add(sl * d * 4) as *mut _;
+                    let _ = dev.raw_d2d_async(dst_h, last_src, d * 4);
+                    if !use_prev_taps_and_h {
+                        let last_tap = (r0.tap_buf_dev as *mut u8).add((tap_row_off + sl_clamp - 1) * 3 * d * 4) as *const _;
+                        let dst_pt = (r0.prev_taps as *mut u8).add(sl * 2 * d * 4) as *mut _;
+                        let _ = dev.raw_d2d_async(dst_pt, last_tap, 2 * d * 4);
+                    }
+                }
+                dev.raw_stream_sync()?;
+                Ok(())
+            }
+            DenseAutoMtpInner::DualTp2([r0, r1]) => {
+                let (DualStreamPlan::Tp2(tp), dev0, dev1) = target_dual.ok_or("missing TP=2 target")? else {
+                    return Err("expected TP=2 dual stream".to_string());
+                };
+                let sl = slot_id.min(r0.n_slots.saturating_sub(1));
+                let _tp_g = tp.mu.lock().unwrap();
+                unsafe {
+                    dev1.set_device_active();
+                    let _ = dev1.raw_h2d_async(r1.emb_dev, embs.as_ptr() as *const _, sl_clamp * d * 4);
+                    for (idx, dev, ar) in [(0usize, dev0, r0), (1usize, dev1, r1)] {
+                        dev.set_device_active();
+                        ar.stage_eh_and_proj(&tp.ranks[idx], dev, &self.cfg, sl, tap_row_off, sl_clamp, use_prev_taps_and_h);
+                    }
+                    tp.all_reduce_buf(dev0, dev1, r0.x_buf, r1.x_buf, sl_clamp * d);
+                    for (idx, dev, ar) in [(0usize, dev0, r0), (1usize, dev1, r1)] {
+                        dev.set_device_active();
+                        ar.launch_attn_part(&tp.ranks[idx], dev, &self.cfg, sl, pos0, sl_clamp);
+                    }
+                    tp.all_reduce_buf(dev0, dev1, r0.block_out, r1.block_out, sl_clamp * d);
+                    for (idx, dev, ar) in [(0usize, dev0, r0), (1usize, dev1, r1)] {
+                        dev.set_device_active();
+                        ar.launch_post_add(&tp.ranks[idx], dev, ar.post_attn_norm, d, self.cfg.post_norm_eps, sl_clamp);
+                        ar.launch_ffn_part(&tp.ranks[idx], dev, &self.cfg, sl_clamp);
+                    }
+                    tp.all_reduce_buf(dev0, dev1, r0.block_out, r1.block_out, sl_clamp * d);
+                    for (idx, dev, ar) in [(0usize, dev0, r0), (1usize, dev1, r1)] {
+                        dev.set_device_active();
+                        ar.launch_post_add(&tp.ranks[idx], dev, ar.post_ffn_norm, d, self.cfg.post_norm_eps, sl_clamp);
+                        let last_src = (ar.x_buf as *mut u8).add((sl_clamp - 1) * d * 4) as *const _;
+                        let dst_h = (ar.last_h as *mut u8).add(sl * d * 4) as *mut _;
+                        let _ = dev.raw_d2d_async(dst_h, last_src, d * 4);
+                        if idx == 0 && !use_prev_taps_and_h {
+                            let last_tap = (ar.tap_buf_dev as *mut u8).add((tap_row_off + sl_clamp - 1) * 2 * d * 4) as *const _;
+                            let dst_pt = (ar.prev_taps as *mut u8).add(sl * 2 * d * 4) as *mut _;
+                            let _ = dev.raw_d2d_async(dst_pt, last_tap, 2 * d * 4);
+                        }
+                    }
+                }
+                dev0.raw_stream_sync()?;
+                dev1.raw_stream_sync()?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Run `blk.{L}` over the `keep_b` committed rows (already compacted in `tap_buf_dev`)
+    /// and optionally draft 1 or 2 speculative tokens via base `w_output`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inject_and_draft<F: FnMut(u32, &mut [f32])>(
+        &self,
+        target_single: Option<(&GpuStreamPlan, &dyn StreamGpuDevice)>,
+        target_dual: Option<(&DualStreamPlan, &dyn StreamGpuDevice, &dyn StreamGpuDevice)>,
+        slot_id: usize,
+        pos0: usize,
+        committed_embs: &[f32],
+        max_depth: usize,
+        mut embed_fn: F,
+    ) -> Result<(Vec<u32>, f32, Option<u32>), String> {
+        let d = self.cfg.n_embd;
+        let keep_b = committed_embs.len() / d.max(1);
+        if keep_b == 0 {
+            return Ok((Vec::new(), 10.0, None));
+        }
+        let mut off = 0usize;
+        while off < keep_b {
+            let chunk = (keep_b - off).min(MAX_LOGIT_B);
+            self.run_block_step(
+                target_single,
+                target_dual,
+                slot_id,
+                pos0 + off,
+                off,
+                chunk,
+                &committed_embs[off * d..(off + chunk) * d],
+                false,
+            )?;
+            off += chunk;
+        }
+        if max_depth == 0 {
+            return Ok((Vec::new(), 10.0, None));
+        }
+        let (d1, d1_margin, d1_runner_up) = self.project_top2(target_single, target_dual, slot_id)?;
+        let mut drafts = vec![d1];
+        if max_depth >= 2 && d1_margin >= 1.5 {
+            let mut e1 = vec![0.0f32; d];
+            embed_fn(d1, &mut e1);
+            self.run_block_step(target_single, target_dual, slot_id, pos0 + keep_b, 0, 1, &e1, true)?;
+            if let Ok((d2, _, _)) = self.project_top2(target_single, target_dual, slot_id) {
+                drafts.push(d2);
+            }
+        }
+        Ok((drafts, d1_margin, d1_runner_up))
+    }
+
+    pub fn inject_only(
+        &self,
+        target_single: Option<(&GpuStreamPlan, &dyn StreamGpuDevice)>,
+        target_dual: Option<(&DualStreamPlan, &dyn StreamGpuDevice, &dyn StreamGpuDevice)>,
+        slot_id: usize,
+        pos0: usize,
+        committed_embs: &[f32],
+    ) -> Result<(), String> {
+        let d = self.cfg.n_embd;
+        let keep_b = committed_embs.len() / d.max(1);
+        let mut off = 0usize;
+        while off < keep_b {
+            let chunk = (keep_b - off).min(MAX_LOGIT_B);
+            self.run_block_step(
+                target_single,
+                target_dual,
+                slot_id,
+                pos0 + off,
+                off,
+                chunk,
+                &committed_embs[off * d..(off + chunk) * d],
+                false,
+            )?;
+            off += chunk;
+        }
+        Ok(())
+    }
+
+    pub fn stash_tap_row(
+        &self,
+        target_single: Option<(&GpuStreamPlan, &dyn StreamGpuDevice)>,
+        target_dual: Option<(&DualStreamPlan, &dyn StreamGpuDevice, &dyn StreamGpuDevice)>,
+        slot_id: usize,
+        tap_row: usize,
+    ) {
+        let row = tap_row.min(MAX_BATCH.saturating_sub(1));
+        match &self.inner {
+            DenseAutoMtpInner::Single(r0) => {
+                if let Some((_, dev)) = target_single {
+                    let sl = slot_id.min(r0.n_slots.saturating_sub(1));
+                    let bytes = r0.tap_cols * 4;
+                    dev.set_device_active();
+                    unsafe {
+                        let src = (r0.tap_buf_dev as *mut u8).add(row * bytes) as *const _;
+                        let dst = (r0.saved_tap as *mut u8).add(sl * bytes) as *mut _;
+                        let _ = dev.raw_d2d_async(dst, src, bytes);
+                    }
+                    let _ = dev.raw_stream_sync();
+                }
+            }
+            DenseAutoMtpInner::DualTp2([r0, r1]) => {
+                if let Some((_, dev0, dev1)) = target_dual {
+                    for (dev, ar) in [(dev0, r0), (dev1, r1)] {
+                        let sl = slot_id.min(ar.n_slots.saturating_sub(1));
+                        let bytes = ar.tap_cols * 4;
+                        dev.set_device_active();
+                        unsafe {
+                            let src = (ar.tap_buf_dev as *mut u8).add(row * bytes) as *const _;
+                            let dst = (ar.saved_tap as *mut u8).add(sl * bytes) as *mut _;
+                            let _ = dev.raw_d2d_async(dst, src, bytes);
+                        }
+                        let _ = dev.raw_stream_sync();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn restore_stashed_tap_row0(
+        &self,
+        target_single: Option<(&GpuStreamPlan, &dyn StreamGpuDevice)>,
+        target_dual: Option<(&DualStreamPlan, &dyn StreamGpuDevice, &dyn StreamGpuDevice)>,
+        slot_id: usize,
+    ) {
+        match &self.inner {
+            DenseAutoMtpInner::Single(r0) => {
+                if let Some((_, dev)) = target_single {
+                    let sl = slot_id.min(r0.n_slots.saturating_sub(1));
+                    let bytes = r0.tap_cols * 4;
+                    dev.set_device_active();
+                    unsafe {
+                        let src = (r0.saved_tap as *mut u8).add(sl * bytes) as *const _;
+                        let _ = dev.raw_d2d_async(r0.tap_buf_dev, src, bytes);
+                    }
+                    let _ = dev.raw_stream_sync();
+                }
+            }
+            DenseAutoMtpInner::DualTp2([r0, r1]) => {
+                if let Some((_, dev0, dev1)) = target_dual {
+                    for (dev, ar) in [(dev0, r0), (dev1, r1)] {
+                        let sl = slot_id.min(ar.n_slots.saturating_sub(1));
+                        let bytes = ar.tap_cols * 4;
+                        dev.set_device_active();
+                        unsafe {
+                            let src = (ar.saved_tap as *mut u8).add(sl * bytes) as *const _;
+                            let _ = dev.raw_d2d_async(ar.tap_buf_dev, src, bytes);
+                        }
+                        let _ = dev.raw_stream_sync();
+                    }
                 }
             }
         }

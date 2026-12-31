@@ -2,6 +2,8 @@
 //! OpenAI-compatible HTTP/SSE server & unified pure-Rust agent harness.
 
 mod agent;
+mod auto_mtp;
+mod auto_mtp_train;
 mod auto_tune;
 mod agent_tools;
 mod backend_cpu;
@@ -41,6 +43,7 @@ mod spec_adapt;
 mod server;
 mod spirv;
 mod ssh_mux;
+mod tiered_store;
 mod tokenizer;
 mod tui;
 mod vision;
@@ -60,7 +63,7 @@ use crate::quant::GgmlType;
 use crate::sampler::{Sampler, SamplingParams};
 use crate::server::{serve, ServerState};
 
-pub const FERRUM_VERSION: &str = "0.29.2";
+pub const FERRUM_VERSION: &str = "0.30.0";
 
 fn print_help() {
     println!(
@@ -79,6 +82,7 @@ fn print_help() {
            ferrum tui [-c ferrum-harness.json] [--once]\n\
            ferrum sh [-c \"<command>\"] [--cwd <dir>] [--timeout <sec>]\n\
            ferrum ota check|apply|daemon|status|distill-mtp [-c ota.json] [--gpu]   (OTA & 2-gate MTP distill)\n\
+           ferrum auto-mtp init|extract|train|bench -m <dense.gguf> [options]        (Dense->MTP sidecar grafting)\n\
            ferrum flywheel status|export|flush|mix [--dir DIR] [--out OUT]  (token-recycling flywheel)\n\
            ferrum mtp-distill -m <base.gguf> --flywheel-dir <dir> -o <patch.gguf> [--steps N]\n\
            ferrum lora-train -m <base.gguf> --train <sft.jsonl> [--val val.jsonl] -o <lora.gguf>\n\
@@ -113,6 +117,10 @@ fn print_help() {
            -ctk, --cache-type-k T    KV key cache type: f16 | q8_0 | q5_rot | q4_rot | f32 (default: f16)\n\
            -ctv, --cache-type-v T    KV value cache type: f16 | q8_0 | q5_rot | q4_rot | f32 (default: f16)\n\
            --kv-ram-cache-mb N       RAM checkpoint cache for evicted KV prefixes in MiB (default: 0 = off)\n\
+           --kv-ssd-cache-mb N       NVMe SSD overflow KV cache in MiB (8 GiB free-disk floor guarded)\n\
+           --auto-mtp                Enable post-hoc Dense->MTP sidecar daemon & Y-Tree cooperative drafting\n\
+           --auto-mtp-dir DIR        Directory for FRMT replay ring and gen_NNN.gguf sidecars\n\
+           --auto-mtp-ring-mb N      Size cap for FRMT v1 circular NVMe mmap replay ring in MiB\n\
            -t, --threads N           CPU worker threads (default: logical cores)\n\
            --no-reasoning-preserve   Strip assistant reasoning before last user turn\n\
            --output-lang SPEC        Restrict visible output scripts (off|auto|ko|en|ja|zh|...;\n\
@@ -184,6 +192,9 @@ fn main() {
     }
     if args.first().map(|s| s.as_str()) == Some("ota") {
         std::process::exit(ota::run_cli(&args[1..]));
+    }
+    if args.first().map(|s| s.as_str()) == Some("auto-mtp") {
+        std::process::exit(auto_mtp_train::run_cli(&args[1..]));
     }
     if args.first().map(|s| s.as_str()) == Some("flywheel") {
         std::process::exit(flywheel::run_cli(&args[1..]));
@@ -367,6 +378,19 @@ fn main() {
                 if let Some(mb) = v.get("kv_ram_cache_mb").and_then(|x| x.as_usize()) {
                     opts.kv_ram_cache_mb = mb;
                 }
+                if let Some(mb) = v.get("kv_ssd_cache_mb").and_then(|x| x.as_usize()) {
+                    opts.kv_ssd_cache_mb = Some(mb);
+                }
+                if let Some(am) = v.get("auto_mtp").and_then(|x| x.as_bool()) {
+                    opts.auto_mtp = am;
+                }
+                if let Some(ad) = v.get("auto_mtp_dir").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                    let ap = Path::new(ad);
+                    opts.auto_mtp_dir = Some(if ap.is_absolute() { ap.to_path_buf() } else { cdir.join(ap) });
+                }
+                if let Some(rm) = v.get("auto_mtp_ring_mb").and_then(|x| x.as_usize()) {
+                    opts.auto_mtp_ring_mb = Some(rm);
+                }
                 if let Some(st) = v.get("spec_type").and_then(|x| x.as_str()) {
                     opts.spec_type = SpecType::parse(st);
                     opts.spec_ngram_fallback = st.to_ascii_lowercase().contains("ngram");
@@ -497,6 +521,13 @@ fn main() {
             "-ctk" | "--cache-type-k" => opts.ctk = KvQuant::parse(&next(&mut i)),
             "-ctv" | "--cache-type-v" => opts.ctv = KvQuant::parse(&next(&mut i)),
             "--kv-ram-cache-mb" => opts.kv_ram_cache_mb = next(&mut i).parse().unwrap_or(0),
+            "--kv-ssd-cache-mb" => opts.kv_ssd_cache_mb = next(&mut i).parse().ok(),
+            "--auto-mtp" => opts.auto_mtp = true,
+            "--auto-mtp-dir" => {
+                let p = next(&mut i);
+                if !p.is_empty() { opts.auto_mtp_dir = Some(PathBuf::from(p)); }
+            }
+            "--auto-mtp-ring-mb" => opts.auto_mtp_ring_mb = next(&mut i).parse().ok(),
             "-t" | "--threads" => n_threads = next(&mut i).parse().unwrap_or(n_threads).max(1),
             "--no-reasoning-preserve" => opts.preserve_thinking = false,
             "--output-lang" => {
@@ -590,6 +621,33 @@ fn main() {
             _ => {}
         }
         i += 1;
+    }
+
+    if opts.auto_mtp {
+        if opts.spec_type == SpecType::None {
+            opts.spec_type = SpecType::DraftMtp;
+        }
+        if opts.spec_draft_n_max == 0 {
+            opts.spec_draft_n_max = 2;
+        }
+        if opts.mtp_patch_path.is_none() {
+            if let Some(ref ad) = opts.auto_mtp_dir {
+                if let Ok(rd) = std::fs::read_dir(ad) {
+                    let mut cands: Vec<PathBuf> = rd
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                            nm.starts_with("gen_") && nm.ends_with(".gguf")
+                        })
+                        .collect();
+                    cands.sort();
+                    if let Some(latest) = cands.pop() {
+                        opts.mtp_patch_path = Some(latest);
+                    }
+                }
+            }
+        }
     }
 
     let mut engine = HybridEngine::init_multi(
@@ -790,6 +848,10 @@ fn main() {
                 && model.opts.spec_type == SpecType::DraftMtp
                 && model.cfg.n_nextn_layers > 0
                 && model.opts.spec_draft_n_max > 0;
+            let want_auto_mtp = !want_dflash
+                && !want_mtp
+                && (model.has_dense_auto_mtp() || model.opts.auto_mtp)
+                && model.cfg.n_experts == 0;
             if model.has_gpu_stream() {
                 model.gpu_stream_reset_prof();
                 let t0 = Instant::now();
@@ -819,8 +881,17 @@ fn main() {
                         print!("{}", utf8_dec.push_token(&model.tok, cur_tok));
                         gen += 1;
                         while gen < max_tokens && pool.slots[sid].n_past < pool.slots[sid].n_ctx {
-                            greedy_sp.stop_spec_after_tok = if lang_mask.is_some() && guard_cli.in_think {
-                                guard_cli.think_end_id
+                            greedy_sp.stop_spec_after_tok = if lang_mask.is_some() {
+                                if guard_cli.in_think {
+                                    guard_cli.think_end_id
+                                } else {
+                                    guard_cli.think_start_id
+                                }
+                            } else {
+                                None
+                            };
+                            greedy_sp.stop_spec_after_tok_alt = if lang_mask.is_some() && (model.cfg.arch.is_muse_glimmer() || model.tok.eom_id.is_some()) {
+                                model.tok.token_to_id.get("<|message|>").copied()
                             } else {
                                 None
                             };
@@ -852,6 +923,15 @@ fn main() {
                                 )
                             } else if want_mtp {
                                 model.gpu_mtp_step_with_sampler(
+                                    &mut pool.slots[sid],
+                                    cur_tok,
+                                    model.opts.spec_draft_n_max,
+                                    &mut cli_sampler,
+                                    &ids,
+                                    &greedy_sp,
+                                )
+                            } else if want_auto_mtp {
+                                model.gpu_auto_mtp_step_with_sampler(
                                     &mut pool.slots[sid],
                                     cur_tok,
                                     model.opts.spec_draft_n_max,

@@ -21,6 +21,8 @@ pub struct SamplingParams {
     /// accepting further draft tokens after emitting this token so the very next token
     /// is evaluated with the post-think output language mask active.
     pub stop_spec_after_tok: Option<u32>,
+    /// Secondary boundary token ID (e.g. Muse `<|message|>`) that stops speculative acceptance.
+    pub stop_spec_after_tok_alt: Option<u32>,
     /// When `true`, speculative verification stops accepting further draft tokens after
     /// emitting a partial UTF-8 prefix token so the continuation byte is masked accurately on CPU.
     pub stop_spec_on_partial_utf8: bool,
@@ -40,6 +42,7 @@ impl Default for SamplingParams {
             stop: Vec::new(),
             reasoning_budget: None,
             stop_spec_after_tok: None,
+            stop_spec_after_tok_alt: None,
             stop_spec_on_partial_utf8: false,
         }
     }

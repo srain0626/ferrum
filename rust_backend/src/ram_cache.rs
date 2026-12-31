@@ -309,6 +309,7 @@ pub struct RamKvCache {
     entries: Vec<RamEntry>,
     total_bytes: usize,
     clock: u64,
+    ssd_swapper: Option<std::sync::Arc<std::sync::Mutex<crate::tiered_store::TieredKvSwapper>>>,
 }
 
 impl RamKvCache {
@@ -319,7 +320,15 @@ impl RamKvCache {
             entries: Vec::new(),
             total_bytes: 0,
             clock: 0,
+            ssd_swapper: None,
         }
+    }
+
+    pub fn set_ssd_swapper(
+        &mut self,
+        swapper: Option<std::sync::Arc<std::sync::Mutex<crate::tiered_store::TieredKvSwapper>>>,
+    ) {
+        self.ssd_swapper = swapper;
     }
 
     pub fn enabled(&self) -> bool {
@@ -372,7 +381,12 @@ impl RamKvCache {
                 break;
             };
             self.total_bytes -= self.entries[victim].byte_len();
-            self.entries.remove(victim);
+            let evicted = self.entries.remove(victim);
+            if let Some(ref sw) = self.ssd_swapper {
+                if let Ok(mut g) = sw.lock() {
+                    let _ = g.spill_entry(&evicted);
+                }
+            }
         }
         if self.total_bytes + bytes > self.cap_bytes {
             return false;
@@ -398,6 +412,40 @@ impl RamKvCache {
             .map(|e| e.usable_lcp(prompt))
             .max()
             .unwrap_or(0)
+    }
+
+    #[allow(dead_code)]
+    pub fn peek_lcp_with_ssd(&self, prompt: &[u32]) -> usize {
+        let ram_lcp = self.peek_lcp(prompt);
+        let ssd_lcp = self
+            .ssd_swapper
+            .as_ref()
+            .and_then(|sw| sw.lock().ok())
+            .map(|g| g.peek_lcp(self.fingerprint, prompt))
+            .unwrap_or(0);
+        ram_lcp.max(ssd_lcp)
+    }
+
+    #[allow(dead_code)]
+    pub fn lookup_or_promote(&mut self, prompt: &[u32]) -> Option<(RamEntry, usize)> {
+        let ram_best = self.lookup(prompt);
+        let ram_lcp = ram_best.as_ref().map(|(_, l)| *l).unwrap_or(0);
+        let ssd_best = self
+            .ssd_swapper
+            .as_ref()
+            .and_then(|sw| sw.lock().ok())
+            .and_then(|mut g| {
+                if g.peek_lcp(self.fingerprint, prompt) > ram_lcp {
+                    g.try_promote_lcp(self.fingerprint, prompt)
+                } else {
+                    None
+                }
+            });
+        if let Some((entry, lcp)) = ssd_best {
+            let _ = self.insert(entry.clone());
+            return Some((entry, lcp));
+        }
+        ram_best
     }
 
     pub fn lookup(&mut self, prompt: &[u32]) -> Option<(RamEntry, usize)> {
