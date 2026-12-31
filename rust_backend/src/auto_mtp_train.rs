@@ -7,7 +7,8 @@
 //! - When GPU training is enabled and VRAM allows, the large linear
 //!   parameters additionally keep FP32 master weights, `W_init`, `m`, `v`,
 //!   and `dW` resident on the GPU (`FERRUM_AUTO_MTP_GPU_ADAMW=0` opts out;
-//!   allocation failure falls back to the CPU optimizer). The AdamW update
+//!   per-parameter within a free-VRAM budget; params that do not fit keep
+//!   the CPU optimizer for their grads only). The AdamW update
 //!   then runs as a GPU kernel that also rewrites the FP16 mirror, so a
 //!   step no longer pays grad D2H + CPU AdamW + FP16 H2D + sync for the
 //!   linear weights. Host copies are pulled back on export / release.
@@ -310,7 +311,7 @@ extern "C" __global__ void amtp_swiglu_geglu_fwd_bwd_k(
 // grad zeroed for the next accumulation.
 extern "C" __global__ void amtp_adamw_k(
     float* __restrict__ W,
-    const float* __restrict__ Winit,
+    const unsigned short* __restrict__ Winit,
     float* __restrict__ M,
     float* __restrict__ V,
     float* __restrict__ G,
@@ -323,7 +324,7 @@ extern "C" __global__ void amtp_adamw_k(
     float gi = G[i];
     if (!(gi >= -3.4028235e38f && gi <= 3.4028235e38f)) gi = 0.0f;
     float wi = W[i];
-    if (l2_anchor > 0.0f) gi += l2_anchor * (wi - Winit[i]);
+    if (l2_anchor > 0.0f) gi += l2_anchor * (wi - amtp_fp16_to_fp32(Winit[i]));
     gi = fminf(fmaxf(gi, -5.0f), 5.0f);
     float mi = beta1 * M[i] + (1.0f - beta1) * gi;
     float vi = beta2 * V[i] + (1.0f - beta2) * gi * gi;
@@ -756,7 +757,7 @@ struct ParamOptBuf {
     /// FP32 master weights, frozen anchor, AdamW `m`/`v`. All four are
     /// either allocated together or all null (CPU optimizer fallback).
     d_w_f32: *mut c_void,
-    d_w_init_f32: *mut c_void,
+    d_w_init_f16: *mut c_void,
     d_m_f32: *mut c_void,
     d_v_f32: *mut c_void,
 }
@@ -781,7 +782,7 @@ impl ParamOptBuf {
             d_w_f16: std::ptr::null_mut(),
             d_dw_f32: std::ptr::null_mut(),
             d_w_f32: std::ptr::null_mut(),
-            d_w_init_f32: std::ptr::null_mut(),
+            d_w_init_f16: std::ptr::null_mut(),
             d_m_f32: std::ptr::null_mut(),
             d_v_f32: std::ptr::null_mut(),
         }
@@ -789,7 +790,7 @@ impl ParamOptBuf {
 
     fn gpu_resident(&self) -> bool {
         !self.d_w_f32.is_null()
-            && !self.d_w_init_f32.is_null()
+            && !self.d_w_init_f16.is_null()
             && !self.d_m_f32.is_null()
             && !self.d_v_f32.is_null()
             && !self.d_dw_f32.is_null()
@@ -799,14 +800,21 @@ impl ParamOptBuf {
     /// Allocate + upload the resident optimizer buffers. On any failure
     /// every resident buffer is freed again and `Err` is returned so the
     /// caller can keep the CPU optimizer path for the whole trainer.
+    /// Resident bytes for this parameter: master/m/v/grad FP32 (16B) +
+    /// anchor FP16 (2B) + FP16 mirror (2B, counted in `alloc_gpu`).
+    fn resident_bytes(&self) -> usize {
+        self.w.len() * 18
+    }
+
     fn alloc_gpu_resident(&mut self, dev: &dyn StreamGpuDevice) -> Result<(), String> {
         let n = self.w.len();
         let bytes = (n * 4).max(16);
         dev.set_device_active();
         let alloc = |dev: &dyn StreamGpuDevice| dev.raw_alloc_dev(bytes);
+        let alloc_anchor = |dev: &dyn StreamGpuDevice| dev.raw_alloc_dev((n * 2).max(16));
         let attempt = (|| -> Result<(*mut c_void, *mut c_void, *mut c_void, *mut c_void), String> {
             let dw = alloc(dev)?;
-            let dwi = match alloc(dev) {
+            let dwi = match alloc_anchor(dev) {
                 Ok(p) => p,
                 Err(e) => {
                     dev.raw_free_dev(dw);
@@ -834,12 +842,16 @@ impl ParamOptBuf {
         })();
         let (dw, dwi, dm, dv) = attempt?;
         self.d_w_f32 = dw;
-        self.d_w_init_f32 = dwi;
+        self.d_w_init_f16 = dwi;
         self.d_m_f32 = dm;
         self.d_v_f32 = dv;
+        // Anchor is stored FP16 on device: sidecar weights originate
+        // from FP16/BF16 GGUF tensors, so this is near-exact and saves
+        // 2 bytes/param of the resident footprint.
+        let anchor_f16: Vec<u16> = self.w_init.iter().map(|&x| f32_to_f16(x)).collect();
         unsafe {
             let _ = dev.raw_h2d_async(dw, self.w.as_ptr() as *const _, n * 4);
-            let _ = dev.raw_h2d_async(dwi, self.w_init.as_ptr() as *const _, n * 4);
+            let _ = dev.raw_h2d_async(dwi, anchor_f16.as_ptr() as *const _, n * 2);
             let _ = dev.raw_h2d_async(dm, self.m.as_ptr() as *const _, n * 4);
             let _ = dev.raw_h2d_async(dv, self.v.as_ptr() as *const _, n * 4);
         }
@@ -850,7 +862,7 @@ impl ParamOptBuf {
         dev.set_device_active();
         for slot in [
             &mut self.d_w_f32,
-            &mut self.d_w_init_f32,
+            &mut self.d_w_init_f16,
             &mut self.d_m_f32,
             &mut self.d_v_f32,
         ] {
@@ -1234,7 +1246,7 @@ impl GpuTrainKernels {
         }
         let (coeff, eps_sqrt_bc2) = adamw_coeffs(lr, beta1, beta2, eps, step);
         let mut wp = p.d_w_f32;
-        let mut wip = p.d_w_init_f32;
+        let mut wip = p.d_w_init_f16;
         let mut mp = p.d_m_f32;
         let mut vp = p.d_v_f32;
         let mut gp = p.d_dw_f32;
@@ -1697,29 +1709,46 @@ impl HybridCpuGpuTrainer {
                             }
                         }
                         if ok {
-                            // Resident optimizer is all-or-nothing: a
-                            // partial allocation would split the update
-                            // across devices and complicate rollback.
-                            // VRAM pressure (live serving) falls back to
-                            // the CPU optimizer with GPU GEMMs intact.
+                            // Resident optimizer is per-parameter and
+                            // budget-bounded: a Glimmer-scale sidecar
+                            // (d=6656, ~410M linear params) needs
+                            // ~20B/param resident, which exceeds one
+                            // 11GiB GPU next to the base model, so
+                            // all-or-nothing would always fall back.
+                            // Largest params go resident first within
+                            // the free-VRAM budget; the rest keep the
+                            // CPU optimizer path for their grads only.
                             if gpu_adamw_enabled() {
-                                let mut resident_ok = true;
-                                for &pi in &gpu_idxs {
-                                    if params[pi].alloc_gpu_resident(dev).is_err() {
-                                        resident_ok = false;
-                                        break;
+                                let reserve = 768usize * 1024 * 1024;
+                                let budget = std::env::var("FERRUM_AUTO_MTP_RESIDENT_MB")
+                                    .ok()
+                                    .and_then(|v| v.parse::<usize>().ok())
+                                    .map(|mb| mb * 1024 * 1024)
+                                    .unwrap_or_else(|| {
+                                        (dev.free_vram() as usize).saturating_sub(reserve)
+                                    });
+                                let mut by_size: Vec<usize> = gpu_idxs.clone();
+                                by_size.sort_by_key(|&pi| std::cmp::Reverse(params[pi].w.len()));
+                                let mut used = 0usize;
+                                let mut resident_n = 0usize;
+                                for &pi in &by_size {
+                                    let need = params[pi].resident_bytes();
+                                    if used + need > budget {
+                                        continue;
+                                    }
+                                    if params[pi].alloc_gpu_resident(dev).is_ok() {
+                                        used += need;
+                                        resident_n += 1;
                                     }
                                 }
-                                if resident_ok {
-                                    gpu_adamw = true;
-                                } else {
-                                    eprintln!(
-                                        "auto-mtp trainer: GPU-resident AdamW alloc failed (VRAM pressure?); CPU optimizer fallback"
-                                    );
-                                    for p in &mut params {
-                                        p.free_gpu_resident(dev);
-                                    }
-                                }
+                                gpu_adamw = resident_n > 0;
+                                eprintln!(
+                                    "auto-mtp trainer: GPU-resident AdamW {}/{} linear params, {:.0} MiB resident (budget {:.0} MiB)",
+                                    resident_n,
+                                    gpu_idxs.len(),
+                                    used as f64 / 1048576.0,
+                                    budget as f64 / 1048576.0
+                                );
                             }
                             gpu_k = Some(k);
                             use_gpu = true;
@@ -3506,19 +3535,42 @@ impl HybridCpuGpuTrainer {
         let linear_idxs = self.gpu_linear_param_indices();
         if self.gpu_adamw {
             if let (Some(d_gpu), Some(k)) = (dev, self.gpu_k.as_ref()) {
-                // Small norm params stay on the CPU optimizer; their grads
-                // were accumulated on host by the RMSNorm backward.
+                // Non-resident params (norms + linear params that did not
+                // fit the resident budget): grads come back to host and
+                // the CPU optimizer updates them, exactly as before.
+                let non_resident_linear: Vec<usize> = linear_idxs
+                    .iter()
+                    .copied()
+                    .filter(|&pi| !self.params[pi].gpu_resident())
+                    .collect();
+                if !non_resident_linear.is_empty() {
+                    d_gpu.set_device_active();
+                    for &pi in &non_resident_linear {
+                        let p = &mut self.params[pi];
+                        if (!in_warmup || p.is_eh_or_norm) && !p.d_dw_f32.is_null() {
+                            unsafe {
+                                let _ = d_gpu.raw_d2h_async(
+                                    p.g.as_mut_ptr() as *mut _,
+                                    p.d_dw_f32,
+                                    p.w.len() * 4,
+                                );
+                            }
+                        }
+                    }
+                    let _ = d_gpu.raw_stream_sync();
+                }
                 for (pi, p) in self.params.iter_mut().enumerate() {
-                    if linear_idxs.contains(&pi) {
+                    if linear_idxs.contains(&pi) && p.gpu_resident() {
                         continue;
                     }
                     let freeze = in_warmup && !p.is_eh_or_norm;
                     let la = if freeze { 0.0 } else { l2_anchor };
                     let p_lr = if p.is_eh_or_norm { lr } else { lr * 0.1 };
-                    p.apply_adamw(p_lr, 0.9, 0.95, 1e-8, la, step_n, freeze, false);
+                    p.apply_adamw(p_lr, 0.9, 0.95, 1e-8, la, step_n, freeze, self.use_gpu);
                 }
                 // Resident linear params: one kernel per parameter, no
                 // grad D2H, no CPU AdamW, no FP16 H2D, single sync.
+                // Non-resident linear mirrors are pushed back as before.
                 d_gpu.set_device_active();
                 for &pi in &linear_idxs {
                     let p = &self.params[pi];
@@ -3526,9 +3578,13 @@ impl HybridCpuGpuTrainer {
                     if freeze {
                         continue;
                     }
-                    let p_lr = if p.is_eh_or_norm { lr } else { lr * 0.1 };
-                    unsafe {
-                        k.launch_adamw(d_gpu, p, p_lr, 0.9, 0.95, 1e-8, l2_anchor, step_n);
+                    if p.gpu_resident() {
+                        let p_lr = if p.is_eh_or_norm { lr } else { lr * 0.1 };
+                        unsafe {
+                            k.launch_adamw(d_gpu, p, p_lr, 0.9, 0.95, 1e-8, l2_anchor, step_n);
+                        }
+                    } else {
+                        p.push_f16_async_only(d_gpu);
                     }
                 }
                 let _ = d_gpu.raw_stream_sync();
