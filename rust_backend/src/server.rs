@@ -1504,9 +1504,11 @@ fn spawn_auto_mtp_daemon(state: Arc<ServerState>) {
                         let should_yield = || auto_mtp_busy(&state);
                         let metrics = tr.train_loop(dev, &samples, train_steps, 16, 2e-4, 4, &should_yield);
                         eprintln!(
-                            "ferrum auto-mtp: train cycle steps={} gpu={} ms/step={:.1} eval_s={:.2} val_kl={:.4} tau={:.4} preempted={}",
+                            "ferrum auto-mtp: train cycle steps={} gpu={} gpu_adamw={} micro_batch={} ms/step={:.1} eval_s={:.2} val_kl={:.4} tau={:.4} preempted={}",
                             metrics.steps_done,
                             metrics.used_gpu,
+                            metrics.gpu_adamw,
+                            metrics.micro_batch,
                             metrics.ms_per_step(),
                             metrics.eval_s,
                             metrics.val_kl,
@@ -1530,7 +1532,7 @@ fn spawn_auto_mtp_daemon(state: Arc<ServerState>) {
                         let disk_ok = crate::os::disk_free_bytes(&work_dir)
                             .map(|b| b > crate::tiered_store::DISK_FREE_WATERMARK_BYTES)
                             .unwrap_or(false);
-                        if metrics.steps_done < 8 || !kl_ok || !tau_ok || !tr.params_all_finite() || !disk_ok {
+                        if metrics.steps_done < 8 || !kl_ok || !tau_ok || !tr.params_all_finite(dev) || !disk_ok {
                             // Keep training from the in-memory weights; the
                             // next idle cycle continues where this left off.
                             std::thread::sleep(std::time::Duration::from_secs(1));
@@ -1540,6 +1542,7 @@ fn spawn_auto_mtp_daemon(state: Arc<ServerState>) {
                         let gen = persisted.generation;
                         let cand = candidate_path(&work_dir, gen);
                         if let Err(e) = tr.save_sidecar(
+                            dev,
                             &cand,
                             &[
                                 ("ferrum.auto_mtp.val_kl", metrics.val_kl),
@@ -1627,6 +1630,16 @@ fn finish_gate(
             eprintln!("ferrum auto-mtp: gate rejected gen {} (parity): {}", gen, reason);
             // Seed must not advance; drop the in-memory trainer so the
             // next cycle restarts from the last accepted seed file.
+            // Release device buffers first: resident optimizer state is
+            // ~16 bytes/param and would leak on every parity rejection.
+            if let Some(tr) = trainer.as_mut() {
+                let dev = if tr.use_gpu {
+                    state.model.engine.gpu.as_ref().and_then(|g| g.as_stream_device())
+                } else {
+                    None
+                };
+                tr.release_gpu(dev);
+            }
             *trainer = None;
             persisted.rejections += 1;
             ("rejected_parity", "gate_rejected")

@@ -9778,6 +9778,8 @@ pub mod tests {
             if has_gpu {
                 let rel = crate::auto_mtp_train::check_gpu_vs_cpu_grad_parity(&model, &init_p, &samples[0]).unwrap();
                 assert!(rel < 2e-2, "GPU FP16 vs CPU FP32 grad parity rel_err={rel} >= 2e-2");
+                let rel_a = crate::auto_mtp_train::check_gpu_adamw_parity(&model).unwrap();
+                assert!(rel_a < 1e-5, "GPU-resident AdamW vs CPU parity rel_err={rel_a} >= 1e-5");
             }
 
             let mut trainer = crate::auto_mtp_train::HybridCpuGpuTrainer::from_model(&model, &init_p, false, 2).unwrap();
@@ -9791,11 +9793,11 @@ pub mod tests {
                 samples.len(), init_kl_tr, after_kl_tr, after_tau_tr, m.initial_kl, m.final_kl, m.val_kl, m.tau_sim, m.used_gpu
             );
             trainer.release_gpu(dev);
-            assert!(trainer.params_all_finite());
+            assert!(trainer.params_all_finite(None));
             assert!(m.steps_done == 30);
             assert!(after_kl_tr < init_kl_tr, "expected train KL drop: init_tr={init_kl_tr} after_tr={after_kl_tr}");
             assert!(m.val_kl < 0.05 && m.tau_sim >= 0.8, "val regression: val_kl={} tau_sim={}", m.val_kl, m.tau_sim);
-            trainer.save_sidecar(&gen1_p, &[("ferrum.auto_mtp.val_kl", m.val_kl)]).unwrap();
+            trainer.save_sidecar(None, &gen1_p, &[("ferrum.auto_mtp.val_kl", m.val_kl)]).unwrap();
 
             // Live hot-swap gen_001.gguf and confirm 100% greedy parity
             if model.has_gpu_stream() {
