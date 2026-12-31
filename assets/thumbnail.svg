@@ -60,12 +60,12 @@
     <!-- Main wordmark + version pill -->
     <text x="0" y="190" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="74" font-weight="800" fill="#F8FAFC" letter-spacing="-2.4">Ferrum</text>
     <g transform="translate(268, 146)">
-      <rect x="0" y="0" width="76" height="30" rx="15" fill="#1C2434" stroke="#F59E0B" stroke-opacity="0.45" stroke-width="1.2"/>
-      <text x="38" y="20" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700" fill="#FBBF24">v0.10.0</text>
+      <rect x="0" y="0" width="134" height="30" rx="15" fill="#1C2434" stroke="#F59E0B" stroke-opacity="0.45" stroke-width="1.2"/>
+      <text x="67" y="20" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700" fill="#FBBF24">v0.31.0-main</text>
     </g>
 
     <!-- Subtitle -->
-    <text x="2" y="238" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="20" font-weight="400" fill="#94A3B8">Hybrid CUDA · ROCm · Vulkan · CPU inference fused with a verification-first coding agent.</text>
+    <text x="2" y="238" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="20" font-weight="400" fill="#94A3B8">Hybrid CUDA · ROCm · Vulkan · CPU inference, self-accelerating auto-MTP, verification-first agent.</text>
 
     <!-- Four balanced stat pills -->
     <g transform="translate(0, 286)">
@@ -86,8 +86,8 @@
 
       <!-- Pill 4 -->
       <rect x="610" y="0" width="222" height="60" rx="12" fill="#111827" stroke="#243044" stroke-width="1.2"/>
-      <text x="626" y="26" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#F8FAFC">In-Process Agent</text>
-      <text x="626" y="46" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" fill="#64748B">Ledger · RL · 28+ Tools · TUI</text>
+      <text x="626" y="26" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#F8FAFC">Auto-MTP Loop</text>
+      <text x="626" y="46" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" fill="#64748B">Capture · Self-Play · Gate ≥1.03×</text>
     </g>
   </g>
 </svg>

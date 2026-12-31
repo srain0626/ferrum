@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/thumbnail.svg" alt="Ferrum — Zero-Dependency LLM Inference Engine & Autonomous Agent Harness" width="840"/>
+  <img src="assets/thumbnail.svg" alt="Ferrum v0.31.0-main — Zero-Dependency LLM Inference Engine, auto-MTP Loop & Autonomous Agent Harness" width="840"/>
 </p>
 
 <p align="center">
@@ -29,7 +29,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/hero-benchmarks.svg" alt="Ferrum Measured Benchmarks, Engine-Harness Co-Design & Radical Lightweighting" width="880"/>
+  <img src="assets/hero-benchmarks.svg" alt="Ferrum Measured Benchmarks (PC decode 139.2 t/s, lab avg 135.0 t/s), Engine-Harness Co-Design & Radical Lightweighting" width="880"/>
 </p>
 
 ---
@@ -95,7 +95,7 @@ Measured on `2× NVIDIA GeForce RTX 2080 Ti 11 GB (sm_75, 68 SMs/GPU, asymmetric
 ### 3. Co-Design in Action: KV Stability & Zero-Timeout Async Execution
 
 <p align="center">
-  <img src="assets/codesign-timeline.svg" alt="40-Step KV Cache Stability and Zero-Timeout Async Background Handoff" width="880"/>
+  <img src="assets/codesign-timeline.svg" alt="40-Step KV Cache Stability, Zero-Timeout Async Handoff and auto-MTP Capture/Self-Play/Gated Promotion" width="880"/>
 </p>
 
 ### 4. Architecture Stack & Harness Evolution (`Early Prototype` → `Ferrum v0.31.0` on main)

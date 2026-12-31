@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/thumbnail.svg" alt="Ferrum — 무의존성 LLM 추론 엔진 & 자율 에이전트 하네스" width="840"/>
+  <img src="assets/thumbnail.svg" alt="Ferrum v0.31.0-main — 무의존성 LLM 추론 엔진, auto-MTP 루프 & 자율 에이전트 하네스" width="840"/>
 </p>
 
 <p align="center">
@@ -29,7 +29,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/hero-benchmarks.ko.svg" alt="Ferrum 실측 벤치마크, 엔진-하네스 공동 최적화 및 극한 경량화 그래프" width="880"/>
+  <img src="assets/hero-benchmarks.ko.svg" alt="Ferrum 실측 벤치마크 (PC 디코드 139.2 t/s, lab 평균 135.0 t/s), 엔진-하네스 공동 최적화 및 극한 경량화 그래프" width="880"/>
 </p>
 
 ---
@@ -95,7 +95,7 @@
 ### 3. 공동 설계 동작: KV 캐시 안정성 & 무타임아웃 비동기 실행
 
 <p align="center">
-  <img src="assets/codesign-timeline.ko.svg" alt="40스텝 KV 캐시 유지율 및 무타임아웃 비동기 백그라운드 전환 타임라인" width="880"/>
+  <img src="assets/codesign-timeline.ko.svg" alt="40스텝 KV 캐시 유지율, 무타임아웃 비동기 전환 및 auto-MTP 포집·self-play·게이트 승격 타임라인" width="880"/>
 </p>
 
 ### 4. 아키텍처 스택 & 하네스 진화 (초기 프로토타입 → `Ferrum v0.31.0` main)
