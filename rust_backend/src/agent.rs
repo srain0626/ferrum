@@ -8364,6 +8364,39 @@ pub fn deep_merge_json(base: &mut json::Val, ovr: json::Val) {
     }
 }
 
+/// Project root for `start`: nearest ancestor containing `.git`
+/// (directory or worktree file), else `start` itself.
+pub fn detect_project_root(start: &Path) -> PathBuf {
+    let mut cur: Option<&Path> = Some(start);
+    while let Some(d) = cur {
+        if d.join(".git").exists() {
+            return d.to_path_buf();
+        }
+        cur = d.parent();
+    }
+    start.to_path_buf()
+}
+
+/// Config for interactive agent (coding) mode: no directory setting
+/// needed. Without an explicit workspace, the workspace is the
+/// project root detected from the caller's cwd, overriding any
+/// `write_root` pinned in a global harness config (that pin remains
+/// in effect for the non-interactive harness/peerlink path, which
+/// uses `load_agent_config` directly).
+pub fn load_coding_agent_config(
+    explicit_path: Option<&str>,
+    workspace: Option<&str>,
+) -> (json::Val, PathBuf) {
+    match workspace.filter(|w| !w.trim().is_empty()) {
+        Some(ws) => load_agent_config(explicit_path, Some(ws)),
+        None => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let root = detect_project_root(&cwd);
+            load_agent_config(explicit_path, Some(&root.to_string_lossy()))
+        }
+    }
+}
+
 pub fn load_agent_config(explicit_path: Option<&str>, workspace: Option<&str>) -> (json::Val, PathBuf) {
     let mut cfg = default_agent_config();
     let mut found_path: Option<PathBuf> = None;
@@ -9310,6 +9343,34 @@ pub fn run_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coding_mode_workspace_defaults_to_project_root() {
+        let base = std::env::temp_dir().join(format!("ferrum_proj_root_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let sub = base.join("repo").join("src").join("deep");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(base.join("repo").join(".git")).unwrap();
+        assert_eq!(detect_project_root(&sub), base.join("repo"));
+        // No .git anywhere above the temp dir itself: start is kept.
+        let plain = base.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        assert_eq!(detect_project_root(&plain), plain);
+
+        // A global config pinning write_root must not pull interactive
+        // agent mode out of the detected project root.
+        let cfg_p = base.join("ferrum-harness.json");
+        fs::write(&cfg_p, r#"{"write_root":"/pinned/elsewhere"}"#).unwrap();
+        let (cfg, _) = load_coding_agent_config(
+            Some(&cfg_p.to_string_lossy()),
+            Some(&base.join("repo").to_string_lossy()),
+        );
+        assert_eq!(
+            cfg.get("write_root").and_then(|v| v.as_str()),
+            Some(base.join("repo").to_string_lossy().as_ref())
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn evidence_gate_accepts_verify_and_pl2_ev_and_rejects_weak() {

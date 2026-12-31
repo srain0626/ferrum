@@ -16,7 +16,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::agent::{load_agent_config, probe_backend, resolve_api_key, run_agent, AgentSession, RunRequest};
+use crate::agent::{
+    load_agent_config, load_coding_agent_config, probe_backend,
+    resolve_api_key, run_agent, AgentSession, RunRequest,
+};
 use crate::agent_tools::{atomic_write_str, expand_tilde, headless_command, http_request, redact_secrets};
 use crate::chat::json;
 use crate::os::{enable_console_vt, poll_console_key, terminal_size, ConsoleKey, SysCollector, SysSnapshot, TtyRawGuard};
@@ -3452,6 +3455,7 @@ pub fn run_tui_with_options(
         return 0;
     }
     let mut cfg_path: Option<String> = None;
+    let mut ws_ovr: Option<String> = None;
     let mut api_base_ovr: Option<String> = None;
     let mut status_ovr: Option<String> = None;
     let mut live_ovr: Option<String> = None;
@@ -3478,6 +3482,7 @@ pub fn run_tui_with_options(
         };
         match a {
             "-c" | "--config" => cfg_path = Some(next(&mut i)),
+            "-w" | "--workspace" => ws_ovr = Some(next(&mut i)),
             "--api-base" => api_base_ovr = Some(next(&mut i)),
             "--status-file" => status_ovr = Some(next(&mut i)),
             "--live-file" => live_ovr = Some(next(&mut i)),
@@ -3495,7 +3500,14 @@ pub fn run_tui_with_options(
         i += 1;
     }
 
-    let (cfg, cfg_dir) = load_agent_config(cfg_path.as_deref(), None);
+    // Agent (code) mode needs no directory setting: workspace is the
+    // explicit -w or the git project root of cwd. The plain dashboard
+    // keeps the harness config's write_root (peerlink monitor).
+    let (cfg, cfg_dir) = if code_opts.is_some() || ws_ovr.is_some() {
+        load_coding_agent_config(cfg_path.as_deref(), ws_ovr.as_deref())
+    } else {
+        load_agent_config(cfg_path.as_deref(), None)
+    };
     let api_base = api_base_ovr
         .or_else(|| {
             cfg.get("backend")

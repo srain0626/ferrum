@@ -21,7 +21,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::agent::{
-    compact_messages_extractive, load_agent_config, observe_mask_aligned_with_budget,
+    compact_messages_extractive, detect_project_root, load_coding_agent_config,
+    observe_mask_aligned_with_budget,
     probe_backend, probe_inprocess, resolve_api_key, AgentSession, BackendProbe, ContextBudgets,
     FerrumTelemetry, ThinkLevel,
 };
@@ -2649,7 +2650,8 @@ pub fn print_code_help() {
         "ferrum code (chat) v{} — unified interactive coding agent + Continuum 4-tier memory + TUI\n\
          \n\
          Usage:\n\
-           ferrum code [WORKSPACE_DIR] [options]      (launches FERRUM · STUDIO on Tab [2] Code Agent)\n\
+           ferrum code [WORKSPACE_DIR] [options]      (launches FERRUM · STUDIO on Tab [2] Code Agent;\n\
+                                              workspace defaults to the git project root of cwd)\n\
            ferrum code --repl [options]               (streaming terminal REPL)\n\
            ferrum code -p \"<prompt>\" [options]        (single persistent turn, prints answer & exits)\n\
          \n\
@@ -2742,7 +2744,7 @@ pub fn run_cli_code(args: &[String]) -> i32 {
     }
 
     if acp_stdio {
-        let (mut cfg, cfg_dir) = load_agent_config(cfg_path.as_deref(), ws_ovr.as_deref());
+        let (mut cfg, cfg_dir) = load_coding_agent_config(cfg_path.as_deref(), ws_ovr.as_deref());
         if let json::Val::Obj(ref mut cm) = cfg {
             if let Some(ws) = ws_ovr {
                 let w = expand_tilde(&ws).to_string_lossy().into_owned();
@@ -2786,13 +2788,22 @@ pub fn run_cli_code(args: &[String]) -> i32 {
             output_lang,
             inprocess_server: inproc,
         };
-        if let Some(ws) = ws_ovr {
-            let _ = std::env::set_current_dir(expand_tilde(&ws));
-        }
+        // No directory setting needed: default to the project root
+        // detected from cwd; an explicit DIR/-w still wins.
+        let ws = ws_ovr
+            .map(|w| expand_tilde(&w))
+            .unwrap_or_else(|| {
+                detect_project_root(
+                    &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                )
+            });
+        let _ = std::env::set_current_dir(&ws);
+        tui_pass.push("-w".into());
+        tui_pass.push(ws.to_string_lossy().into_owned());
         return crate::tui::run_tui_with_options(&tui_pass, 1, true, Some(launch));
     }
 
-    let (mut cfg, cfg_dir) = load_agent_config(cfg_path.as_deref(), ws_ovr.as_deref());
+    let (mut cfg, cfg_dir) = load_coding_agent_config(cfg_path.as_deref(), ws_ovr.as_deref());
     if let json::Val::Obj(ref mut cm) = cfg {
         if let Some(u) = api_base_ovr { cm.insert("api_base".to_string(), jstr(u)); }
         if let Some(m) = model_ovr { cm.insert("model".to_string(), jstr(m)); }
