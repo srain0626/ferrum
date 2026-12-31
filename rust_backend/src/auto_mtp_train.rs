@@ -239,8 +239,11 @@ extern "C" __global__ void amtp_f16_gemm_tn_k(
     float* __restrict__ dW,
     int M, int N, int K, float scale, int accum
 ) {
-    int k = blockIdx.x * 256 + threadIdx.x;
-    int n = blockIdx.y;
+    int tid = threadIdx.x;
+    int tile_k = (K <= 32) ? 32 : ((K <= 64) ? 64 : 256);
+    int rows_per_cta = 256 / tile_k;
+    int k = blockIdx.x * tile_k + (tid & (tile_k - 1));
+    int n = blockIdx.y * rows_per_cta + (tid / tile_k);
     if (n >= N || k >= K) return;
     float sum = 0.0f;
     for (int m = 0; m < M; ++m) {
@@ -1593,6 +1596,39 @@ impl GpuTrainKernels {
         let _ = dev.raw_launch(self.f32_to_f16, ((total as u32) + 255) / 256, 1, 1, 256, 1, 1, 0, &mut ps);
     }
 
+    unsafe fn launch_gemm_tn(
+        &self,
+        dev: &dyn StreamGpuDevice,
+        mut dyp: *mut c_void,
+        mut xp: *mut c_void,
+        mut dwp: *mut c_void,
+        m: usize,
+        n: usize,
+        k: usize,
+        mut scale: f32,
+        mut accum: i32,
+    ) {
+        if m == 0 || n == 0 || k == 0 {
+            return;
+        }
+        let tile_k: u32 = if k <= 32 { 32 } else if k <= 64 { 64 } else { 256 };
+        let rows_per_cta: u32 = 256 / tile_k;
+        let gx = ((k as u32) + tile_k - 1) / tile_k;
+        let gy = ((n as u32) + rows_per_cta - 1) / rows_per_cta;
+        let (mut mi, mut ni, mut ki) = (m as i32, n as i32, k as i32);
+        let mut ps: [*mut c_void; 8] = [
+            &mut dyp as *mut _ as *mut _,
+            &mut xp as *mut _ as *mut _,
+            &mut dwp as *mut _ as *mut _,
+            &mut mi as *mut _ as *mut _,
+            &mut ni as *mut _ as *mut _,
+            &mut ki as *mut _ as *mut _,
+            &mut scale as *mut _ as *mut _,
+            &mut accum as *mut _ as *mut _,
+        ];
+        let _ = dev.raw_launch(self.gemm_tn, gx, gy, 1, 256, 1, 1, 0, &mut ps);
+    }
+
     unsafe fn linear_fwd_adapted(&self, dev: &dyn StreamGpuDevice, x: &[f32], ad: &Q8LoraAdapter, params: &[ParamOptBuf], m: usize) -> Result<Vec<f32>, String> {
         let (k, n, r) = (ad.cols, ad.rows, ad.rank);
         if m * k > self.buf_elems || m * n > self.buf_elems || m * r > self.buf_elems {
@@ -1711,34 +1747,25 @@ impl GpuTrainKernels {
             ];
             let _ = dev.raw_launch(self.gemm_nt, ((r as u32) + 3) / 4, ((m as u32) + 15) / 16, 1, 128, 1, 1, 0, &mut ps_z);
 
-            let (mut dyp, mut zp2, mut dbp) = (self.d_buf_b, self.d_buf_d, pb.d_dw_f32);
-            let (mut ni, mut scb, mut acc1) = (n as i32, ad.lora_scale, 1i32);
-            let mut ps_db: [*mut c_void; 8] = [
-                &mut dyp as *mut _ as *mut _, &mut zp2 as *mut _ as *mut _, &mut dbp as *mut _ as *mut _,
-                &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ri as *mut _ as *mut _,
-                &mut scb as *mut _ as *mut _, &mut acc1 as *mut _ as *mut _,
-            ];
-            let _ = dev.raw_launch(self.gemm_tn, ((r as u32) + 255) / 256, n as u32, 1, 256, 1, 1, 0, &mut ps_db);
+            self.launch_gemm_tn(dev, self.d_buf_b, self.d_buf_d, pb.d_dw_f32, m, n, r, ad.lora_scale, 1);
         }
         {
             let (mut dyp, mut bwp, mut dzp) = (self.d_buf_b, pb.d_w_f16, self.d_buf_e);
             let (mut mi, mut ni, mut ri, mut scb, mut acc0) = (m as i32, n as i32, r as i32, ad.lora_scale, 0i32);
+            let n_tiles_dz = ((n as u32) + 63) / 64;
+            let split_dz = if n >= 512 && r <= 256 { n_tiles_dz.min(16).max(1) } else { 1 };
+            if split_dz > 1 {
+                let _ = dev.raw_memset_async(self.d_buf_e, 0, m * r * 4);
+            }
             let mut ps_dz: [*mut c_void; 8] = [
                 &mut dyp as *mut _ as *mut _, &mut bwp as *mut _ as *mut _, &mut dzp as *mut _ as *mut _,
                 &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ri as *mut _ as *mut _,
                 &mut scb as *mut _ as *mut _, &mut acc0 as *mut _ as *mut _,
             ];
-            let _ = dev.raw_launch(self.gemm_nn, ((r as u32) + 255) / 256, ((m as u32) + 15) / 16, 1, 256, 1, 1, 0, &mut ps_dz);
+            let _ = dev.raw_launch(self.gemm_nn, ((r as u32) + 255) / 256, ((m as u32) + 15) / 16, split_dz, 256, 1, 1, 0, &mut ps_dz);
         }
         if compute_dw {
-            let (mut dzp, mut xp, mut dap) = (self.d_buf_e, self.d_buf_a, pa.d_dw_f32);
-            let (mut mi, mut ri, mut ki, mut sc1, mut acc1) = (m as i32, r as i32, k as i32, 1.0f32, 1i32);
-            let mut ps_da: [*mut c_void; 8] = [
-                &mut dzp as *mut _ as *mut _, &mut xp as *mut _ as *mut _, &mut dap as *mut _ as *mut _,
-                &mut mi as *mut _ as *mut _, &mut ri as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
-                &mut sc1 as *mut _ as *mut _, &mut acc1 as *mut _ as *mut _,
-            ];
-            let _ = dev.raw_launch(self.gemm_tn, ((k as u32) + 255) / 256, r as u32, 1, 256, 1, 1, 0, &mut ps_da);
+            self.launch_gemm_tn(dev, self.d_buf_e, self.d_buf_a, pa.d_dw_f32, m, r, k, 1.0, 1);
         }
         {
             let (mut dzp, mut awp, mut dxp) = (self.d_buf_e, pa.d_w_f16, self.d_buf_c);
@@ -1759,13 +1786,14 @@ impl GpuTrainKernels {
     unsafe fn linear_fwd(&self, dev: &dyn StreamGpuDevice, x: &[f32], p: &ParamOptBuf, m: usize) -> Result<Vec<f32>, String> {
         let k = p.cols;
         let n = p.rows;
-        if m * k > self.buf_elems * 2 || m * n > self.buf_elems {
+        if m * k > self.buf_elems || m * n > self.buf_elems {
             return Err("scratch overflow".to_string());
         }
-        let x_f16: Vec<u16> = x.iter().map(|&v| f32_to_f16(v)).collect();
-        let d_x = self.d_buf_a;
+        dev.set_device_active();
+        let _ = dev.raw_h2d_async(self.d_buf_a, x.as_ptr() as *const _, m * k * 4);
+        self.launch_f32_to_f16(dev, self.d_buf_a, self.d_buf_c, m * k);
+        let d_x = self.d_buf_c;
         let d_y = self.d_buf_b;
-        let _ = dev.raw_h2d_async(d_x, x_f16.as_ptr() as *const _, m * k * 2);
         if p.d_w_f16.is_null() {
             // Streaming: upload the FP16 weight in row chunks through the
             // bounded scratch, one GEMM per chunk. Output columns are
@@ -1905,15 +1933,7 @@ impl GpuTrainKernels {
                 let _ = dev.raw_launch(self.gemm_nn, ((k as u32) + 255) / 256, ((m as u32) + 15) / 16, 1, 256, 1, 1, 0, &mut ps1);
                 if let Some(dw) = host_dw.as_mut() {
                     let d_dw = self.d_buf_d;
-                    let mut xp = d_x;
-                    let mut dwp = d_dw;
-                    let mut acc_dw = 0i32;
-                    let mut ps2: [*mut c_void; 8] = [
-                        &mut dyp as *mut _ as *mut _, &mut xp as *mut _ as *mut _, &mut dwp as *mut _ as *mut _,
-                        &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
-                        &mut sc1 as *mut _ as *mut _, &mut acc_dw as *mut _ as *mut _,
-                    ];
-                    let _ = dev.raw_launch(self.gemm_tn, ((k as u32) + 255) / 256, cn as u32, 1, 256, 1, 1, 0, &mut ps2);
+                    self.launch_gemm_tn(dev, d_dy, d_x, d_dw, m, cn, k, 1.0, 0);
                     let _ = dev.raw_d2h_async(
                         dw[a * k..].as_mut_ptr() as *mut _,
                         d_dw,
@@ -1947,15 +1967,7 @@ impl GpuTrainKernels {
         let _ = dev.raw_launch(self.gemm_nn, ((k as u32) + 255) / 256, ((m as u32) + 15) / 16, 1, 256, 1, 1, 0, &mut ps1);
 
         if compute_dw {
-            let mut xp = d_x;
-            let mut dwp = p.d_dw_f32;
-            let mut acc_dw = 1i32;
-            let mut ps2: [*mut c_void; 8] = [
-                &mut dyp as *mut _ as *mut _, &mut xp as *mut _ as *mut _, &mut dwp as *mut _ as *mut _,
-                &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
-                &mut sc1 as *mut _ as *mut _, &mut acc_dw as *mut _ as *mut _,
-            ];
-            let _ = dev.raw_launch(self.gemm_tn, ((k as u32) + 255) / 256, n as u32, 1, 256, 1, 1, 0, &mut ps2);
+            self.launch_gemm_tn(dev, d_dy, d_x, p.d_dw_f32, m, n, k, 1.0, 1);
         }
 
         let mut dx = vec![0.0f32; m * k];
@@ -2231,34 +2243,25 @@ impl GpuTrainKernels {
                     ];
                     let _ = dev.raw_launch(self.gemm_nt, ((r as u32) + 3) / 4, ((m as u32) + 15) / 16, 1, 128, 1, 1, 0, &mut ps_z);
 
-                    let (mut dyp, mut zp2, mut dbp) = (self.d_buf_b, self.d_buf_d, pb.d_dw_f32);
-                    let (mut ni, mut scb, mut acc1) = (n as i32, ad.lora_scale, 1i32);
-                    let mut ps_db: [*mut c_void; 8] = [
-                        &mut dyp as *mut _ as *mut _, &mut zp2 as *mut _ as *mut _, &mut dbp as *mut _ as *mut _,
-                        &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ri as *mut _ as *mut _,
-                        &mut scb as *mut _ as *mut _, &mut acc1 as *mut _ as *mut _,
-                    ];
-                    let _ = dev.raw_launch(self.gemm_tn, ((r as u32) + 255) / 256, n as u32, 1, 256, 1, 1, 0, &mut ps_db);
+                    self.launch_gemm_tn(dev, self.d_buf_b, self.d_buf_d, pb.d_dw_f32, m, n, r, ad.lora_scale, 1);
                 }
                 {
                     let (mut dyp, mut bwp, mut dzp) = (self.d_buf_b, pb.d_w_f16, self.d_buf_e);
                     let (mut mi, mut ni, mut ri, mut scb, mut acc0) = (m as i32, n as i32, r as i32, ad.lora_scale, 0i32);
+                    let n_tiles_dz = ((n as u32) + 63) / 64;
+                    let split_dz = if n >= 512 && r <= 256 { n_tiles_dz.min(16).max(1) } else { 1 };
+                    if split_dz > 1 {
+                        let _ = dev.raw_memset_async(self.d_buf_e, 0, m * r * 4);
+                    }
                     let mut ps_dz: [*mut c_void; 8] = [
                         &mut dyp as *mut _ as *mut _, &mut bwp as *mut _ as *mut _, &mut dzp as *mut _ as *mut _,
                         &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ri as *mut _ as *mut _,
                         &mut scb as *mut _ as *mut _, &mut acc0 as *mut _ as *mut _,
                     ];
-                    let _ = dev.raw_launch(self.gemm_nn, ((r as u32) + 255) / 256, ((m as u32) + 15) / 16, 1, 256, 1, 1, 0, &mut ps_dz);
+                    let _ = dev.raw_launch(self.gemm_nn, ((r as u32) + 255) / 256, ((m as u32) + 15) / 16, split_dz, 256, 1, 1, 0, &mut ps_dz);
                 }
                 if compute_dw {
-                    let (mut dzp, mut xp, mut dap) = (self.d_buf_e, self.d_buf_a, pa.d_dw_f32);
-                    let (mut mi, mut ri, mut ki, mut sc1, mut acc1) = (m as i32, r as i32, k as i32, 1.0f32, 1i32);
-                    let mut ps_da: [*mut c_void; 8] = [
-                        &mut dzp as *mut _ as *mut _, &mut xp as *mut _ as *mut _, &mut dap as *mut _ as *mut _,
-                        &mut mi as *mut _ as *mut _, &mut ri as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
-                        &mut sc1 as *mut _ as *mut _, &mut acc1 as *mut _ as *mut _,
-                    ];
-                    let _ = dev.raw_launch(self.gemm_tn, ((k as u32) + 255) / 256, r as u32, 1, 256, 1, 1, 0, &mut ps_da);
+                    self.launch_gemm_tn(dev, self.d_buf_e, self.d_buf_a, pa.d_dw_f32, m, r, k, 1.0, 1);
                 }
                 {
                     let (mut dzp, mut awp, mut dxp) = (self.d_buf_e, pa.d_w_f16, self.d_buf_c);
@@ -2285,13 +2288,7 @@ impl GpuTrainKernels {
                 let _ = dev.raw_launch(self.gemm_nn, ((k as u32) + 255) / 256, ((m as u32) + 15) / 16, 1, 256, 1, 1, 0, &mut ps1);
                 dx_init = true;
                 if compute_dw {
-                    let (mut xp, mut dwp, mut acc_dw) = (self.d_buf_a, p.d_dw_f32, 1i32);
-                    let mut ps2: [*mut c_void; 8] = [
-                        &mut dyp as *mut _ as *mut _, &mut xp as *mut _ as *mut _, &mut dwp as *mut _ as *mut _,
-                        &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
-                        &mut sc1 as *mut _ as *mut _, &mut acc_dw as *mut _ as *mut _,
-                    ];
-                    let _ = dev.raw_launch(self.gemm_tn, ((k as u32) + 255) / 256, n as u32, 1, 256, 1, 1, 0, &mut ps2);
+                    self.launch_gemm_tn(dev, self.d_buf_b, self.d_buf_a, p.d_dw_f32, m, n, k, 1.0, 1);
                 }
             }
         }
@@ -3011,6 +3008,9 @@ pub struct HybridCpuGpuTrainer {
     pub gpu_adamw: bool,
     resident_dirty: bool,
     micro_batch: usize,
+    emb_cache: std::collections::HashMap<u32, Vec<f32>>,
+    out_f16_cache: std::collections::HashMap<u32, Vec<u16>>,
+    out_f32_cache: std::collections::HashMap<u32, Vec<f32>>,
 }
 
 impl HybridCpuGpuTrainer {
@@ -3213,7 +3213,7 @@ impl HybridCpuGpuTrainer {
 
             let lora_scale = 1.0f32;
             let diag_idx = params.len();
-            params.push(ParamOptBuf::new_with_lr("eh_diag", true, 1.0, 4 * d, 1, eh_diag));
+            params.push(ParamOptBuf::new_with_lr("eh_diag", true, 1.5, 4 * d, 1, eh_diag));
             let (eh_q8, eh_a_init, eh_b_init) = if keep_eh_q8 {
                 (encode_q8_0_matrix(&eh_res, 4 * d, d), kaiming_lora_a(eh_rank, 4 * d, 0x1002), vec![0.0f32; d * eh_rank])
             } else if has_offdiag {
@@ -3223,9 +3223,9 @@ impl HybridCpuGpuTrainer {
                 (Vec::new(), kaiming_lora_a(eh_rank, 4 * d, 0x1002), vec![0.0f32; d * eh_rank])
             };
             let eh_a_idx = params.len();
-            params.push(ParamOptBuf::new_with_lr("eh_lora_a", true, 1.0, 4 * d, eh_rank, eh_a_init));
+            params.push(ParamOptBuf::new_with_lr("eh_lora_a", true, 1.25, 4 * d, eh_rank, eh_a_init));
             let eh_b_idx = params.len();
-            params.push(ParamOptBuf::new_with_lr("eh_lora_b", true, 1.0, eh_rank, d, eh_b_init));
+            params.push(ParamOptBuf::new_with_lr("eh_lora_b", true, 1.75, eh_rank, d, eh_b_init));
             q8_adapters.push(Q8LoraAdapter {
                 slot_idx: 2, cols: 4 * d, rows: d, q8_bytes: eh_q8, d_w_q8: std::ptr::null_mut(),
                 diag_idx: Some(diag_idx), lora_a_idx: eh_a_idx, lora_b_idx: eh_b_idx, rank: eh_rank, lora_scale,
@@ -3234,9 +3234,9 @@ impl HybridCpuGpuTrainer {
             let mut add_donor_lora = |slot: usize, tag: &str, suffix: &str, cols: usize, rows: usize, f32_w: &[f32], seed: u64| {
                 let q8 = raw_q8_or_encode(suffix, f32_w, cols, rows);
                 let ia = params.len();
-                params.push(ParamOptBuf::new_with_lr(&format!("{}_lora_a", tag), false, 1.0, cols, lora_rank, kaiming_lora_a(lora_rank, cols, seed)));
+                params.push(ParamOptBuf::new_with_lr(&format!("{}_lora_a", tag), false, 1.25, cols, lora_rank, kaiming_lora_a(lora_rank, cols, seed)));
                 let ib = params.len();
-                params.push(ParamOptBuf::new_with_lr(&format!("{}_lora_b", tag), false, 1.0, lora_rank, rows, vec![0.0f32; rows * lora_rank]));
+                params.push(ParamOptBuf::new_with_lr(&format!("{}_lora_b", tag), false, 1.75, lora_rank, rows, vec![0.0f32; rows * lora_rank]));
                 q8_adapters.push(Q8LoraAdapter {
                     slot_idx: slot, cols, rows, q8_bytes: q8, d_w_q8: std::ptr::null_mut(),
                     diag_idx: None, lora_a_idx: ia, lora_b_idx: ib, rank: lora_rank, lora_scale,
@@ -3285,6 +3285,9 @@ impl HybridCpuGpuTrainer {
             base_gguf: Arc::clone(&model.gguf), vocab_size: model.cfg.vocab_size, out_tensor_name,
             neg_pool: Vec::new(), step_count: 0, gpu_k: None, force_cpu, use_gpu: false, gpu_adamw: false,
             resident_dirty: false, micro_batch: mb,
+            emb_cache: std::collections::HashMap::new(),
+            out_f16_cache: std::collections::HashMap::new(),
+            out_f32_cache: std::collections::HashMap::new(),
         };
         if !force_cpu { trainer.init_or_reacquire_gpu(dev_opt, true); }
         Ok(trainer)
@@ -3311,6 +3314,29 @@ impl HybridCpuGpuTrainer {
         self.use_gpu = false;
         self.gpu_adamw = false;
         self.resident_dirty = false;
+        self.clear_dequant_caches();
+    }
+
+    fn clear_dequant_caches(&mut self) {
+        self.emb_cache.clear();
+        self.emb_cache.shrink_to_fit();
+        self.out_f16_cache.clear();
+        self.out_f16_cache.shrink_to_fit();
+        self.out_f32_cache.clear();
+        self.out_f32_cache.shrink_to_fit();
+    }
+
+    fn cached_embed_vec(&mut self, tok_id: u32) -> Vec<f32> {
+        let d = self.cfg.n_embd;
+        if let Some(v) = self.emb_cache.get(&tok_id) {
+            return v.clone();
+        }
+        let mut v = vec![0.0f32; d];
+        self.embed_row(tok_id, &mut v);
+        if self.emb_cache.len() < 4096 {
+            self.emb_cache.insert(tok_id, v.clone());
+        }
+        v
     }
 
     pub fn reacquire_gpu(&mut self, dev: Option<&dyn StreamGpuDevice>) {
@@ -4030,7 +4056,7 @@ impl HybridCpuGpuTrainer {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(32);
+            .unwrap_or(16);
         let max_ctx = self.cfg.sliding_window.saturating_sub(1).min(train_cap);
         if max_ctx == 0 || indices.is_empty() {
             return vec![(Vec::new(), Vec::new()); indices.len()];
@@ -4068,29 +4094,72 @@ impl HybridCpuGpuTrainer {
         let u_len = unique_pidxs.len();
         let d = self.cfg.n_embd;
         let hd = self.cfg.head_dim;
-        let mut eh_rows: Vec<Vec<f32>> = Vec::with_capacity(u_len);
-        let mut emb = vec![0.0f32; d];
+        let mut pref_embs: Vec<Vec<f32>> = Vec::with_capacity(u_len);
         for &pi in &unique_pidxs {
-            let sp = &samples[pi];
-            let mut eh_row = vec![0.0f32; 4 * d];
-            for t in 0..3 {
-                let (yn, _) = rms_fwd_row(
-                    &sp.taps_f32[t * d..(t + 1) * d],
-                    &self.params[0].w[t * d..(t + 1) * d],
-                    self.cfg.rms_eps,
-                );
-                eh_row[t * d..(t + 1) * d].copy_from_slice(&yn);
+            pref_embs.push(self.cached_embed_vec(samples[pi].cur_tok));
+        }
+        let mut eh_rows: Vec<Vec<f32>> = vec![Vec::new(); u_len];
+        let p0_w = &self.params[0].w;
+        let p1_w = &self.params[1].w;
+        let eps = self.cfg.rms_eps;
+        let n_thr = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1).min(8).min(u_len.max(1));
+        if n_thr <= 1 || u_len < 4 {
+            for (row, &pi) in unique_pidxs.iter().enumerate() {
+                let sp = &samples[pi];
+                let mut eh_row = vec![0.0f32; 4 * d];
+                for t in 0..3 {
+                    let (yn, _) = rms_fwd_row(&sp.taps_f32[t * d..(t + 1) * d], &p0_w[t * d..(t + 1) * d], eps);
+                    eh_row[t * d..(t + 1) * d].copy_from_slice(&yn);
+                }
+                let (en, _) = rms_fwd_row(&pref_embs[row], p1_w, eps);
+                eh_row[3 * d..4 * d].copy_from_slice(&en);
+                eh_rows[row] = eh_row;
             }
-            self.embed_row(sp.cur_tok, &mut emb);
-            let (en, _) = rms_fwd_row(&emb, &self.params[1].w, self.cfg.rms_eps);
-            eh_row[3 * d..4 * d].copy_from_slice(&en);
-            eh_rows.push(eh_row);
+        } else {
+            let chunk_u = u_len.div_ceil(n_thr);
+            std::thread::scope(|sc| {
+                for (ci, eh_chunk) in eh_rows.chunks_mut(chunk_u).enumerate() {
+                    let r0 = ci * chunk_u;
+                    let pidxs = &unique_pidxs[r0..r0 + eh_chunk.len()];
+                    let embs = &pref_embs[r0..r0 + eh_chunk.len()];
+                    sc.spawn(move || {
+                        for (off, dst) in eh_chunk.iter_mut().enumerate() {
+                            let sp = &samples[pidxs[off]];
+                            let mut eh_row = vec![0.0f32; 4 * d];
+                            for t in 0..3 {
+                                let (yn, _) = rms_fwd_row(&sp.taps_f32[t * d..(t + 1) * d], &p0_w[t * d..(t + 1) * d], eps);
+                                eh_row[t * d..(t + 1) * d].copy_from_slice(&yn);
+                            }
+                            let (en, _) = rms_fwd_row(&embs[off], p1_w, eps);
+                            eh_row[3 * d..4 * d].copy_from_slice(&en);
+                            *dst = eh_row;
+                        }
+                    });
+                }
+            });
         }
         let x0_rows = self.linear_fwd_rows(dev, 2, &eh_rows);
-        let mut xn_rows: Vec<Vec<f32>> = Vec::with_capacity(u_len);
-        for x0 in &x0_rows {
-            let (xn, _) = rms_fwd_row(x0, &self.params[3].w, self.cfg.rms_eps);
-            xn_rows.push(xn);
+        let mut xn_rows: Vec<Vec<f32>> = vec![Vec::new(); u_len];
+        let p3_w = &self.params[3].w;
+        if n_thr <= 1 || u_len < 4 {
+            for (row, x0) in x0_rows.iter().enumerate() {
+                let (xn, _) = rms_fwd_row(x0, p3_w, eps);
+                xn_rows[row] = xn;
+            }
+        } else {
+            let chunk_u = u_len.div_ceil(n_thr);
+            std::thread::scope(|sc| {
+                for (ci, xn_chunk) in xn_rows.chunks_mut(chunk_u).enumerate() {
+                    let r0 = ci * chunk_u;
+                    let x0_slice = &x0_rows[r0..r0 + xn_chunk.len()];
+                    sc.spawn(move || {
+                        for (off, dst) in xn_chunk.iter_mut().enumerate() {
+                            let (xn, _) = rms_fwd_row(&x0_slice[off], p3_w, eps);
+                            *dst = xn;
+                        }
+                    });
+                }
+            });
         }
         let mut kv_outs = self.linear_fwd_shared_rows(dev, &[5, 6], &xn_rows);
         let v_rows = kv_outs.pop().unwrap();
@@ -4262,29 +4331,72 @@ impl HybridCpuGpuTrainer {
         if n == 0 {
             return caches;
         }
-        // eh_in: tap norms + embedding norm (CPU, per sample).
-        let mut eh_rows: Vec<Vec<f32>> = Vec::with_capacity(n);
-        for (c, inp) in caches.iter_mut().zip(inputs.iter()) {
-            let mut eh_in = vec![0.0f32; 4 * d];
-            for t in 0..3 {
-                let (yn, inv) = rms_fwd_row(&inp.taps[t], &self.params[0].w[t * d..(t + 1) * d], self.cfg.rms_eps);
-                eh_in[t * d..(t + 1) * d].copy_from_slice(&yn);
-                c.inv_t[t] = inv;
+        let n_thr = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1).min(8).min(n.max(1));
+        let eps = self.cfg.rms_eps;
+        let post_eps = self.cfg.post_norm_eps;
+        // eh_in: tap norms + embedding norm (parallel over samples).
+        let mut eh_rows: Vec<Vec<f32>> = vec![Vec::new(); n];
+        {
+            let p0_w = &self.params[0].w;
+            let p1_w = &self.params[1].w;
+            if n_thr <= 1 || n < 2 {
+                for ((c, inp), eh_dst) in caches.iter_mut().zip(inputs.iter()).zip(eh_rows.iter_mut()) {
+                    let mut eh_in = vec![0.0f32; 4 * d];
+                    for t in 0..3 {
+                        let (yn, inv) = rms_fwd_row(&inp.taps[t], &p0_w[t * d..(t + 1) * d], eps);
+                        eh_in[t * d..(t + 1) * d].copy_from_slice(&yn);
+                        c.inv_t[t] = inv;
+                    }
+                    let (en, inv_e) = rms_fwd_row(&inp.emb, p1_w, eps);
+                    eh_in[3 * d..4 * d].copy_from_slice(&en);
+                    c.inv_e = inv_e;
+                    c.eh_in = eh_in.clone();
+                    *eh_dst = eh_in;
+                }
+            } else {
+                let chunk_n = n.div_ceil(n_thr);
+                std::thread::scope(|sc| {
+                    let mut c_rest = caches.as_mut_slice();
+                    let mut eh_rest = eh_rows.as_mut_slice();
+                    let mut i0 = 0usize;
+                    while i0 < n {
+                        let cnt = (n - i0).min(chunk_n);
+                        let (c_ch, c_rem) = c_rest.split_at_mut(cnt);
+                        let (eh_ch, eh_rem) = eh_rest.split_at_mut(cnt);
+                        c_rest = c_rem;
+                        eh_rest = eh_rem;
+                        let inp_ch = &inputs[i0..i0 + cnt];
+                        sc.spawn(move || {
+                            for ((c, inp), eh_dst) in c_ch.iter_mut().zip(inp_ch.iter()).zip(eh_ch.iter_mut()) {
+                                let mut eh_in = vec![0.0f32; 4 * d];
+                                for t in 0..3 {
+                                    let (yn, inv) = rms_fwd_row(&inp.taps[t], &p0_w[t * d..(t + 1) * d], eps);
+                                    eh_in[t * d..(t + 1) * d].copy_from_slice(&yn);
+                                    c.inv_t[t] = inv;
+                                }
+                                let (en, inv_e) = rms_fwd_row(&inp.emb, p1_w, eps);
+                                eh_in[3 * d..4 * d].copy_from_slice(&en);
+                                c.inv_e = inv_e;
+                                c.eh_in = eh_in.clone();
+                                *eh_dst = eh_in;
+                            }
+                        });
+                        i0 += cnt;
+                    }
+                });
             }
-            let (en, inv_e) = rms_fwd_row(&inp.emb, &self.params[1].w, self.cfg.rms_eps);
-            eh_in[3 * d..4 * d].copy_from_slice(&en);
-            c.inv_e = inv_e;
-            c.eh_in = eh_in.clone();
-            eh_rows.push(eh_in);
         }
         let x0_rows = self.linear_fwd_rows(dev, 2, &eh_rows);
-        let mut xn_rows: Vec<Vec<f32>> = Vec::with_capacity(n);
-        for (c, x0) in caches.iter_mut().zip(x0_rows.into_iter()) {
-            let (xn, inv_an) = rms_fwd_row(&x0, &self.params[3].w, self.cfg.rms_eps);
-            c.x0 = x0;
-            c.inv_an = inv_an;
-            c.xn = xn.clone();
-            xn_rows.push(xn);
+        let mut xn_rows: Vec<Vec<f32>> = vec![Vec::new(); n];
+        {
+            let p3_w = &self.params[3].w;
+            for ((c, x0), xn_dst) in caches.iter_mut().zip(x0_rows.into_iter()).zip(xn_rows.iter_mut()) {
+                let (xn, inv_an) = rms_fwd_row(&x0, p3_w, eps);
+                c.x0 = x0;
+                c.inv_an = inv_an;
+                c.xn = xn.clone();
+                *xn_dst = xn;
+            }
         }
         let mut qkv_slots = vec![4usize, 5, 6];
         if let Some(ig) = self.idx_ag {
@@ -4295,130 +4407,161 @@ impl HybridCpuGpuTrainer {
         let v_rows = qkv_outs.pop().unwrap();
         let k_rows = qkv_outs.pop().unwrap();
         let q_rows = qkv_outs.pop().unwrap();
-        // Per-sample head norms, RoPE, causal attention over prefix + self.
-        for (i, c) in caches.iter_mut().enumerate() {
-            let inp = &inputs[i];
-            c.q_raw = q_rows[i].clone();
-            c.k_raw = k_rows[i].clone();
-            c.v_raw = v_rows[i].clone();
-            let mut q_normed = c.q_raw.clone();
-            c.q_inv = vec![1.0f32; self.cfg.n_heads];
-            if let Some(iq) = self.idx_qn {
-                let qw = &self.params[iq].w;
-                for h in 0..self.cfg.n_heads {
-                    let s = h * hd;
-                    let (yn, inv) = rms_fwd_row(&c.q_raw[s..s + hd], qw, self.cfg.rms_eps);
-                    q_normed[s..s + hd].copy_from_slice(&yn);
-                    c.q_inv[h] = inv;
-                }
-            }
-            let mut k_normed = c.k_raw.clone();
-            c.k_inv = vec![1.0f32; self.cfg.n_kv_heads];
-            if let Some(ik) = self.idx_kn {
-                let kw = &self.params[ik].w;
-                for h in 0..self.cfg.n_kv_heads {
-                    let s = h * hd;
-                    let (yn, inv) = rms_fwd_row(&c.k_raw[s..s + hd], kw, self.cfg.rms_eps);
-                    k_normed[s..s + hd].copy_from_slice(&yn);
-                    c.k_inv[h] = inv;
-                }
-            }
-            let mut v_normed = c.v_raw.clone();
-            c.v_inv = vec![1.0f32; self.cfg.n_kv_heads];
-            if self.cfg.v_unit_norm {
-                let ones = vec![1.0f32; hd];
-                for h in 0..self.cfg.n_kv_heads {
-                    let s = h * hd;
-                    let (yn, inv) = rms_fwd_row(&c.v_raw[s..s + hd], &ones, self.cfg.rms_eps);
-                    v_normed[s..s + hd].copy_from_slice(&yn);
-                    c.v_inv[h] = inv;
-                }
-            }
-            c.q_normed = q_normed;
-            c.k_normed = k_normed;
-            c.v_normed = v_normed;
-            c.q_roped = c.q_normed.clone();
-            c.k_roped = c.k_normed.clone();
-            if self.cfg.uses_rope && self.cfg.rope_dim > 0 {
-                for h in 0..self.cfg.n_heads {
-                    if self.cfg.rope_is_norm {
-                        apply_rope_norm(&mut c.q_roped[h * hd..(h + 1) * hd], hd, self.cfg.rope_dim, inp.pos, self.cfg.rope_freq_base);
-                    } else {
-                        apply_rope_neox(&mut c.q_roped[h * hd..(h + 1) * hd], hd, self.cfg.rope_dim, inp.pos, self.cfg.rope_freq_base);
+        // Per-sample head norms, RoPE, causal attention over prefix + self (parallel over samples!).
+        {
+            let qn_w: Option<&[f32]> = self.idx_qn.map(|iq| self.params[iq].w.as_slice());
+            let kn_w: Option<&[f32]> = self.idx_kn.map(|ik| self.params[ik].w.as_slice());
+            let cfg_ref = &self.cfg;
+            let run_sample_attn = |c: &mut BlockCache, inp: &BlockInput, qr: &[f32], kr: &[f32], vr: &[f32], gr_opt: Option<&[f32]>| {
+                c.q_raw = qr.to_vec();
+                c.k_raw = kr.to_vec();
+                c.v_raw = vr.to_vec();
+                let mut q_normed = c.q_raw.clone();
+                c.q_inv = vec![1.0f32; cfg_ref.n_heads];
+                if let Some(qw) = qn_w {
+                    for h in 0..cfg_ref.n_heads {
+                        let s = h * hd;
+                        let (yn, inv) = rms_fwd_row(&c.q_raw[s..s + hd], qw, eps);
+                        q_normed[s..s + hd].copy_from_slice(&yn);
+                        c.q_inv[h] = inv;
                     }
                 }
-                for h in 0..self.cfg.n_kv_heads {
-                    if self.cfg.rope_is_norm {
-                        apply_rope_norm(&mut c.k_roped[h * hd..(h + 1) * hd], hd, self.cfg.rope_dim, inp.pos, self.cfg.rope_freq_base);
-                    } else {
-                        apply_rope_neox(&mut c.k_roped[h * hd..(h + 1) * hd], hd, self.cfg.rope_dim, inp.pos, self.cfg.rope_freq_base);
+                let mut k_normed = c.k_raw.clone();
+                c.k_inv = vec![1.0f32; cfg_ref.n_kv_heads];
+                if let Some(kw) = kn_w {
+                    for h in 0..cfg_ref.n_kv_heads {
+                        let s = h * hd;
+                        let (yn, inv) = rms_fwd_row(&c.k_raw[s..s + hd], kw, eps);
+                        k_normed[s..s + hd].copy_from_slice(&yn);
+                        c.k_inv[h] = inv;
                     }
                 }
+                let mut v_normed = c.v_raw.clone();
+                c.v_inv = vec![1.0f32; cfg_ref.n_kv_heads];
+                if cfg_ref.v_unit_norm {
+                    let ones = vec![1.0f32; hd];
+                    for h in 0..cfg_ref.n_kv_heads {
+                        let s = h * hd;
+                        let (yn, inv) = rms_fwd_row(&c.v_raw[s..s + hd], &ones, eps);
+                        v_normed[s..s + hd].copy_from_slice(&yn);
+                        c.v_inv[h] = inv;
+                    }
+                }
+                c.q_normed = q_normed;
+                c.k_normed = k_normed;
+                c.v_normed = v_normed;
+                c.q_roped = c.q_normed.clone();
+                c.k_roped = c.k_normed.clone();
+                if cfg_ref.uses_rope && cfg_ref.rope_dim > 0 {
+                    for h in 0..cfg_ref.n_heads {
+                        if cfg_ref.rope_is_norm {
+                            apply_rope_norm(&mut c.q_roped[h * hd..(h + 1) * hd], hd, cfg_ref.rope_dim, inp.pos, cfg_ref.rope_freq_base);
+                        } else {
+                            apply_rope_neox(&mut c.q_roped[h * hd..(h + 1) * hd], hd, cfg_ref.rope_dim, inp.pos, cfg_ref.rope_freq_base);
+                        }
+                    }
+                    for h in 0..cfg_ref.n_kv_heads {
+                        if cfg_ref.rope_is_norm {
+                            apply_rope_norm(&mut c.k_roped[h * hd..(h + 1) * hd], hd, cfg_ref.rope_dim, inp.pos, cfg_ref.rope_freq_base);
+                        } else {
+                            apply_rope_neox(&mut c.k_roped[h * hd..(h + 1) * hd], hd, cfg_ref.rope_dim, inp.pos, cfg_ref.rope_freq_base);
+                        }
+                    }
+                }
+                let t_len = inp.k_hist.len() + 1;
+                let n_rep = (cfg_ref.n_heads / cfg_ref.n_kv_heads.max(1)).max(1);
+                let mut attn_out = vec![0.0f32; q_dim];
+                let mut attn_weights = Vec::with_capacity(cfg_ref.n_heads);
+                for h in 0..cfg_ref.n_heads {
+                    let kvh = (h / n_rep).min(cfg_ref.n_kv_heads.saturating_sub(1));
+                    let qh = &c.q_roped[h * hd..(h + 1) * hd];
+                    let mut sc = vec![0.0f32; t_len];
+                    for ti in 0..t_len {
+                        let ks: &[f32] = if ti < inp.k_hist.len() { &inp.k_hist[ti] } else { &c.k_roped };
+                        let kh = &ks[kvh * hd..(kvh + 1) * hd];
+                        let mut dot = 0.0f32;
+                        for j in 0..hd {
+                            dot += qh[j] * kh[j];
+                        }
+                        sc[ti] = dot * cfg_ref.attn_scale;
+                    }
+                    let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let mut sm = 0.0f32;
+                    for v in &mut sc {
+                        *v = (*v - mx).exp();
+                        sm += *v;
+                    }
+                    let inv_sm = 1.0 / sm.max(1e-20);
+                    for v in &mut sc {
+                        *v *= inv_sm;
+                    }
+                    let oh = &mut attn_out[h * hd..(h + 1) * hd];
+                    for ti in 0..t_len {
+                        let vs: &[f32] = if ti < inp.v_hist.len() { &inp.v_hist[ti] } else { &c.v_normed };
+                        let vh = &vs[kvh * hd..(kvh + 1) * hd];
+                        let wt = sc[ti];
+                        for j in 0..hd {
+                            oh[j] += wt * vh[j];
+                        }
+                    }
+                    attn_weights.push(sc);
+                }
+                c.attn_pre_gate = attn_out.clone();
+                if let Some(gr) = gr_opt {
+                    for (ao, &gv) in attn_out.iter_mut().zip(gr.iter()) {
+                        *ao *= 1.0 / (1.0 + (-gv).exp());
+                    }
+                    c.attn_gate_raw = gr.to_vec();
+                }
+                c.attn_out = attn_out;
+                c.attn_weights = attn_weights;
+            };
+            if n_thr <= 1 || n < 2 {
+                for (i, c) in caches.iter_mut().enumerate() {
+                    let gr = gate_rows_opt.as_ref().map(|g| g[i].as_slice());
+                    run_sample_attn(c, &inputs[i], &q_rows[i], &k_rows[i], &v_rows[i], gr);
+                }
+            } else {
+                let chunk_n = n.div_ceil(n_thr);
+                std::thread::scope(|sc| {
+                    let mut c_rest = caches.as_mut_slice();
+                    let mut i0 = 0usize;
+                    while i0 < n {
+                        let cnt = (n - i0).min(chunk_n);
+                        let (c_ch, c_rem) = c_rest.split_at_mut(cnt);
+                        c_rest = c_rem;
+                        let gr_ref = gate_rows_opt.as_ref();
+                        let qr_ref = &q_rows;
+                        let kr_ref = &k_rows;
+                        let vr_ref = &v_rows;
+                        let inp_ref = inputs;
+                        let base_i = i0;
+                        sc.spawn(move || {
+                            for (off, c) in c_ch.iter_mut().enumerate() {
+                                let i = base_i + off;
+                                let gr = gr_ref.map(|g| g[i].as_slice());
+                                run_sample_attn(c, &inp_ref[i], &qr_ref[i], &kr_ref[i], &vr_ref[i], gr);
+                            }
+                        });
+                        i0 += cnt;
+                    }
+                });
             }
-            let t_len = inp.k_hist.len() + 1;
-            let n_rep = (self.cfg.n_heads / self.cfg.n_kv_heads.max(1)).max(1);
-            let mut attn_out = vec![0.0f32; q_dim];
-            let mut attn_weights = Vec::with_capacity(self.cfg.n_heads);
-            for h in 0..self.cfg.n_heads {
-                let kvh = (h / n_rep).min(self.cfg.n_kv_heads.saturating_sub(1));
-                let qh = &c.q_roped[h * hd..(h + 1) * hd];
-                let mut sc = vec![0.0f32; t_len];
-                for ti in 0..t_len {
-                    let ks: &[f32] = if ti < inp.k_hist.len() { &inp.k_hist[ti] } else { &c.k_roped };
-                    let kh = &ks[kvh * hd..(kvh + 1) * hd];
-                    let mut dot = 0.0f32;
-                    for j in 0..hd {
-                        dot += qh[j] * kh[j];
-                    }
-                    sc[ti] = dot * self.cfg.attn_scale;
-                }
-                let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut sm = 0.0f32;
-                for v in &mut sc {
-                    *v = (*v - mx).exp();
-                    sm += *v;
-                }
-                let inv_sm = 1.0 / sm.max(1e-20);
-                for v in &mut sc {
-                    *v *= inv_sm;
-                }
-                let oh = &mut attn_out[h * hd..(h + 1) * hd];
-                for ti in 0..t_len {
-                    let vs: &[f32] = if ti < inp.v_hist.len() { &inp.v_hist[ti] } else { &c.v_normed };
-                    let vh = &vs[kvh * hd..(kvh + 1) * hd];
-                    let wt = sc[ti];
-                    for j in 0..hd {
-                        oh[j] += wt * vh[j];
-                    }
-                }
-                attn_weights.push(sc);
-            }
-            c.attn_pre_gate = attn_out.clone();
-            c.attn_out = attn_out;
-            c.attn_weights = attn_weights;
             let _ = kv_dim;
-        }
-        if let Some(gate_rows) = gate_rows_opt {
-            for (c, g_raw) in caches.iter_mut().zip(gate_rows.into_iter()) {
-                for (ao, &gv) in c.attn_out.iter_mut().zip(g_raw.iter()) {
-                    *ao *= 1.0 / (1.0 + (-gv).exp());
-                }
-                c.attn_gate_raw = g_raw;
-            }
         }
         let attn_rows: Vec<Vec<f32>> = caches.iter().map(|c| c.attn_out.clone()).collect();
         let ao_rows = self.linear_fwd_rows(dev, 7, &attn_rows);
         let mut fn_rows: Vec<Vec<f32>> = Vec::with_capacity(n);
         for (c, ao_raw) in caches.iter_mut().zip(ao_rows.into_iter()) {
             let (ao_proj, ao_inv) = if let Some(ip) = self.idx_pan {
-                rms_fwd_row(&ao_raw, &self.params[ip].w, self.cfg.post_norm_eps)
+                rms_fwd_row(&ao_raw, &self.params[ip].w, post_eps)
             } else {
                 (ao_raw, 1.0)
             };
             c.ao_inv = ao_inv;
             c.x1 = c.x0.iter().zip(ao_proj.iter()).map(|(a, b)| a + b).collect();
             c.ao_proj = ao_proj;
-            let (fn_in, inv_fn) = rms_fwd_row(&c.x1, &self.params[8].w, self.cfg.rms_eps);
+            let (fn_in, inv_fn) = rms_fwd_row(&c.x1, &self.params[8].w, eps);
             c.inv_fn = inv_fn;
             c.fn_in = fn_in.clone();
             fn_rows.push(fn_in);
@@ -4543,110 +4686,133 @@ impl HybridCpuGpuTrainer {
         } else {
             None
         };
-        // Per-sample attention backward -> dq/dk/dv (roped/normed space).
-        let mut dq_rows: Vec<Vec<f32>> = Vec::with_capacity(n);
-        let mut dk_rows: Vec<Vec<f32>> = Vec::with_capacity(n);
-        let mut dv_rows: Vec<Vec<f32>> = Vec::with_capacity(n);
-        let mut results: Vec<(Vec<f32>, Option<Vec<f32>>, Option<Vec<f32>>)> = Vec::with_capacity(n);
-        for i in 0..n {
-            let c = &caches[i];
-            let inp = &inputs[i];
-            let t_len = inp.k_hist.len() + 1;
-            let n_rep = (self.cfg.n_heads / self.cfg.n_kv_heads.max(1)).max(1);
-            let mut dq_roped = vec![0.0f32; q_dim];
-            let mut dk_roped = vec![0.0f32; kv_dim];
-            let mut dv_normed = vec![0.0f32; kv_dim];
-            let mut dk_prev = if !inp.k_hist.is_empty() { Some(vec![0.0f32; kv_dim]) } else { None };
-            let mut dv_prev = if !inp.v_hist.is_empty() { Some(vec![0.0f32; kv_dim]) } else { None };
-            for h in 0..self.cfg.n_heads {
-                let kvh = (h / n_rep).min(self.cfg.n_kv_heads.saturating_sub(1));
-                let do_h = &dattn_rows[i][h * hd..(h + 1) * hd];
-                let w_h = &c.attn_weights[h];
-                let mut dw_h = vec![0.0f32; t_len];
-                for ti in 0..t_len {
-                    let vs: &[f32] = if ti < inp.v_hist.len() { &inp.v_hist[ti] } else { &c.v_normed };
-                    let vh = &vs[kvh * hd..(kvh + 1) * hd];
-                    let mut dot = 0.0f32;
-                    for j in 0..hd {
-                        dot += do_h[j] * vh[j];
-                        if ti < inp.v_hist.len() {
-                            if let Some(ref mut dp) = dv_prev {
-                                dp[kvh * hd + j] += w_h[ti] * do_h[j];
+        // Per-sample attention backward -> dq/dk/dv (roped/normed space) parallelized over samples!
+        let mut dq_rows: Vec<Vec<f32>> = vec![Vec::new(); n];
+        let mut dk_rows: Vec<Vec<f32>> = vec![Vec::new(); n];
+        let mut dv_rows: Vec<Vec<f32>> = vec![Vec::new(); n];
+        let mut results: Vec<(Vec<f32>, Option<Vec<f32>>, Option<Vec<f32>>)> = vec![(Vec::new(), None, None); n];
+        {
+            let cfg_ref = &self.cfg;
+            let n_thr = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(1).min(8).min(n.max(1));
+            let compute_sample_attn_bwd = |i: usize| -> (Vec<f32>, Vec<f32>, Vec<f32>, Option<Vec<f32>>, Option<Vec<f32>>) {
+                let c = &caches[i];
+                let inp = &inputs[i];
+                let t_len = inp.k_hist.len() + 1;
+                let n_rep = (cfg_ref.n_heads / cfg_ref.n_kv_heads.max(1)).max(1);
+                let mut dq_roped = vec![0.0f32; q_dim];
+                let mut dk_roped = vec![0.0f32; kv_dim];
+                let mut dv_normed = vec![0.0f32; kv_dim];
+                let mut dk_prev = if !inp.k_hist.is_empty() { Some(vec![0.0f32; kv_dim]) } else { None };
+                let mut dv_prev = if !inp.v_hist.is_empty() { Some(vec![0.0f32; kv_dim]) } else { None };
+                for h in 0..cfg_ref.n_heads {
+                    let kvh = (h / n_rep).min(cfg_ref.n_kv_heads.saturating_sub(1));
+                    let do_h = &dattn_rows[i][h * hd..(h + 1) * hd];
+                    let w_h = &c.attn_weights[h];
+                    let mut dw_h = vec![0.0f32; t_len];
+                    for ti in 0..t_len {
+                        let vs: &[f32] = if ti < inp.v_hist.len() { &inp.v_hist[ti] } else { &c.v_normed };
+                        let vh = &vs[kvh * hd..(kvh + 1) * hd];
+                        let mut dot = 0.0f32;
+                        for j in 0..hd {
+                            dot += do_h[j] * vh[j];
+                            if ti < inp.v_hist.len() {
+                                if let Some(ref mut dp) = dv_prev {
+                                    dp[kvh * hd + j] += w_h[ti] * do_h[j];
+                                }
+                            } else {
+                                dv_normed[kvh * hd + j] += w_h[ti] * do_h[j];
                             }
-                        } else {
-                            dv_normed[kvh * hd + j] += w_h[ti] * do_h[j];
+                        }
+                        dw_h[ti] = dot;
+                    }
+                    let sum_wd: f32 = w_h.iter().zip(dw_h.iter()).map(|(a, b)| a * b).sum();
+                    let qh = &c.q_roped[h * hd..(h + 1) * hd];
+                    for ti in 0..t_len {
+                        let dsc = w_h[ti] * (dw_h[ti] - sum_wd) * cfg_ref.attn_scale;
+                        let ks: &[f32] = if ti < inp.k_hist.len() { &inp.k_hist[ti] } else { &c.k_roped };
+                        let kh = &ks[kvh * hd..(kvh + 1) * hd];
+                        for j in 0..hd {
+                            dq_roped[h * hd + j] += dsc * kh[j];
+                            if ti < inp.k_hist.len() {
+                                if let Some(ref mut dp) = dk_prev {
+                                    dp[kvh * hd + j] += dsc * qh[j];
+                                }
+                            } else {
+                                dk_roped[kvh * hd + j] += dsc * qh[j];
+                            }
                         }
                     }
-                    dw_h[ti] = dot;
                 }
-                let sum_wd: f32 = w_h.iter().zip(dw_h.iter()).map(|(a, b)| a * b).sum();
-                let qh = &c.q_roped[h * hd..(h + 1) * hd];
-                for ti in 0..t_len {
-                    let dsc = w_h[ti] * (dw_h[ti] - sum_wd) * self.cfg.attn_scale;
-                    let ks: &[f32] = if ti < inp.k_hist.len() { &inp.k_hist[ti] } else { &c.k_roped };
-                    let kh = &ks[kvh * hd..(kvh + 1) * hd];
-                    for j in 0..hd {
-                        dq_roped[h * hd + j] += dsc * kh[j];
-                        if ti < inp.k_hist.len() {
-                            if let Some(ref mut dp) = dk_prev {
-                                dp[kvh * hd + j] += dsc * qh[j];
-                            }
-                        } else {
-                            dk_roped[kvh * hd + j] += dsc * qh[j];
-                        }
+                if let Some(dke) = &dk_extras[i] {
+                    for (dst, &sv) in dk_roped.iter_mut().zip(dke.iter()) {
+                        *dst += sv;
                     }
                 }
-            }
-            if let Some(dke) = &dk_extras[i] {
-                for (dst, &sv) in dk_roped.iter_mut().zip(dke.iter()) {
-                    *dst += sv;
+                if let Some(dve) = &dv_extras[i] {
+                    for (dst, &sv) in dv_normed.iter_mut().zip(dve.iter()) {
+                        *dst += sv;
+                    }
                 }
-            }
-            if let Some(dve) = &dv_extras[i] {
-                for (dst, &sv) in dv_normed.iter_mut().zip(dve.iter()) {
-                    *dst += sv;
+                if cfg_ref.uses_rope && cfg_ref.rope_dim > 0 {
+                    for h in 0..cfg_ref.n_heads {
+                        apply_rope_transpose(&mut dq_roped[h * hd..(h + 1) * hd], inp.pos, cfg_ref.rope_dim, cfg_ref.rope_freq_base, cfg_ref.rope_is_norm);
+                    }
+                    for h in 0..cfg_ref.n_kv_heads {
+                        apply_rope_transpose(&mut dk_roped[h * hd..(h + 1) * hd], inp.pos, cfg_ref.rope_dim, cfg_ref.rope_freq_base, cfg_ref.rope_is_norm);
+                    }
                 }
-            }
-            if self.cfg.uses_rope && self.cfg.rope_dim > 0 {
-                for h in 0..self.cfg.n_heads {
-                    apply_rope_transpose(&mut dq_roped[h * hd..(h + 1) * hd], inp.pos, self.cfg.rope_dim, self.cfg.rope_freq_base, self.cfg.rope_is_norm);
+                if cfg_ref.v_unit_norm {
+                    let ones = vec![1.0f32; hd];
+                    let mut dummy = vec![0.0f32; hd];
+                    for h in 0..cfg_ref.n_kv_heads {
+                        let s = h * hd;
+                        let dx = rms_bwd_row(&dv_normed[s..s + hd], &c.v_raw[s..s + hd], &ones, c.v_inv[h], &mut dummy);
+                        dv_normed[s..s + hd].copy_from_slice(&dx);
+                    }
                 }
-                for h in 0..self.cfg.n_kv_heads {
-                    apply_rope_transpose(&mut dk_roped[h * hd..(h + 1) * hd], inp.pos, self.cfg.rope_dim, self.cfg.rope_freq_base, self.cfg.rope_is_norm);
+                (dq_roped, dk_roped, dv_normed, dk_prev, dv_prev)
+            };
+            let bwd_tuples: Vec<(Vec<f32>, Vec<f32>, Vec<f32>, Option<Vec<f32>>, Option<Vec<f32>>)> = if n_thr <= 1 || n < 2 {
+                (0..n).map(&compute_sample_attn_bwd).collect()
+            } else {
+                let mut out_t: Vec<Option<(Vec<f32>, Vec<f32>, Vec<f32>, Option<Vec<f32>>, Option<Vec<f32>>)>> = (0..n).map(|_| None).collect();
+                let chunk_n = n.div_ceil(n_thr);
+                std::thread::scope(|sc| {
+                    for (ci, slot_ch) in out_t.chunks_mut(chunk_n).enumerate() {
+                        let base_i = ci * chunk_n;
+                        let fn_ref = &compute_sample_attn_bwd;
+                        sc.spawn(move || {
+                            for (off, dst) in slot_ch.iter_mut().enumerate() {
+                                *dst = Some(fn_ref(base_i + off));
+                            }
+                        });
+                    }
+                });
+                out_t.into_iter().map(|o| o.unwrap()).collect()
+            };
+            for (i, (mut dq_raw, mut dk_raw, dv_raw, dk_prev, dv_prev)) in bwd_tuples.into_iter().enumerate() {
+                let c = &caches[i];
+                if let Some(iq) = self.idx_qn {
+                    let qw = self.params[iq].w.clone();
+                    for h in 0..self.cfg.n_heads {
+                        let s = h * hd;
+                        let dx = rms_bwd_row(&dq_raw[s..s + hd], &c.q_raw[s..s + hd], &qw, c.q_inv[h], &mut self.params[iq].g);
+                        dq_raw[s..s + hd].copy_from_slice(&dx);
+                    }
                 }
-            }
-            let mut dq_raw = dq_roped;
-            if let Some(iq) = self.idx_qn {
-                let qw = self.params[iq].w.clone();
-                for h in 0..self.cfg.n_heads {
-                    let s = h * hd;
-                    let dx = rms_bwd_row(&dq_raw[s..s + hd], &c.q_raw[s..s + hd], &qw, c.q_inv[h], &mut self.params[iq].g);
-                    dq_raw[s..s + hd].copy_from_slice(&dx);
+                if let Some(ik) = self.idx_kn {
+                    let kw = self.params[ik].w.clone();
+                    for h in 0..self.cfg.n_kv_heads {
+                        let s = h * hd;
+                        let dx = rms_bwd_row(&dk_raw[s..s + hd], &c.k_raw[s..s + hd], &kw, c.k_inv[h], &mut self.params[ik].g);
+                        dk_raw[s..s + hd].copy_from_slice(&dx);
+                    }
                 }
+                dq_rows[i] = dq_raw;
+                dk_rows[i] = dk_raw;
+                dv_rows[i] = dv_raw;
+                results[i] = (Vec::new(), dk_prev, dv_prev);
             }
-            let mut dk_raw = dk_roped;
-            if let Some(ik) = self.idx_kn {
-                let kw = self.params[ik].w.clone();
-                for h in 0..self.cfg.n_kv_heads {
-                    let s = h * hd;
-                    let dx = rms_bwd_row(&dk_raw[s..s + hd], &c.k_raw[s..s + hd], &kw, c.k_inv[h], &mut self.params[ik].g);
-                    dk_raw[s..s + hd].copy_from_slice(&dx);
-                }
-            }
-            let mut dv_raw = dv_normed;
-            if self.cfg.v_unit_norm {
-                let ones = vec![1.0f32; hd];
-                let mut dummy = vec![0.0f32; hd];
-                for h in 0..self.cfg.n_kv_heads {
-                    let s = h * hd;
-                    let dx = rms_bwd_row(&dv_raw[s..s + hd], &c.v_raw[s..s + hd], &ones, c.v_inv[h], &mut dummy);
-                    dv_raw[s..s + hd].copy_from_slice(&dx);
-                }
-            }
-            dq_rows.push(dq_raw);
-            dk_rows.push(dk_raw);
-            dv_rows.push(dv_raw);
-            results.push((Vec::new(), dk_prev, dv_prev));
         }
         let xn_rows: Vec<Vec<f32>> = caches.iter().map(|c| c.xn.clone()).collect();
         let dxn_rows = if let (Some(ig), Some(ref dg_ag)) = (self.idx_ag, &dg_ag_rows) {
@@ -5396,7 +5562,7 @@ impl HybridCpuGpuTrainer {
     /// 2 GPU FP16 GEMM launches (`amtp_f16_gemm_nt_k` + `amtp_f16_gemm_nn_k`)!
     #[allow(clippy::too_many_arguments)]
     fn subspace_kl_batch(
-        &self,
+        &mut self,
         dev: Option<&dyn StreamGpuDevice>,
         h_norms: &[&[f32]],
         samples: &[FrmtSample],
@@ -5526,7 +5692,8 @@ impl HybridCpuGpuTrainer {
                 .map(|k| nb * d <= k.buf_elems && nb * u_cnt <= k.buf_elems && u_cnt * d <= k.buf_elems * 2)
                 .unwrap_or(false);
 
-        // Parallel dequantization of the `|U|` unique rows of `output.weight` across available threads!
+        // Memoized + parallel dequantization of the `|U|` unique rows of `output.weight`!
+        // Across a 16-step..128-step `train_loop`, >90% of `top32` + shared negative rows repeat.
         let mut w_u_f32 = if want_gpu { Vec::new() } else { vec![0.0f32; u_cnt * d] };
         let mut w_u_f16 = if want_gpu { vec![0u16; u_cnt * d] } else { Vec::new() };
         if let Some(ti) = self.base_gguf.tensors.get(&self.out_tensor_name) {
@@ -5536,50 +5703,113 @@ impl HybridCpuGpuTrainer {
             let raw = self.base_gguf.tensor_bytes(ti);
             let n_copy = cols.min(d);
             let qt = ti.qtype;
-            let n_thr = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(8)
-                .min(u_cnt.max(1));
             if want_gpu {
-                let chunk_u = u_cnt.div_ceil(n_thr);
-                std::thread::scope(|sc| {
-                    for (ci, out_chunk) in w_u_f16.chunks_mut(chunk_u * d).enumerate() {
-                        let u0 = ci * chunk_u;
-                        let uids = &union_ids[u0..(u0 + out_chunk.len() / d)];
-                        sc.spawn(move || {
-                            let mut tmp = vec![0.0f32; d];
-                            for (off, &tok_id) in uids.iter().enumerate() {
-                                tmp.fill(0.0);
-                                let r_idx = (tok_id as usize).min(max_row);
-                                dequantize_row(qt, &raw[r_idx * rb..(r_idx + 1) * rb], &mut tmp[..n_copy]);
-                                let dst = &mut out_chunk[off * d..(off + 1) * d];
-                                for j in 0..d {
-                                    dst[j] = f32_to_f16(tmp[j]);
+                let mut miss_ids: Vec<u32> = union_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| !self.out_f16_cache.contains_key(id))
+                    .collect();
+                miss_ids.dedup();
+                if !miss_ids.is_empty() {
+                    let m_cnt = miss_ids.len();
+                    let n_thr = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(1)
+                        .min(8)
+                        .min(m_cnt.max(1));
+                    let mut miss_buf = vec![0u16; m_cnt * d];
+                    let chunk_u = m_cnt.div_ceil(n_thr);
+                    std::thread::scope(|sc| {
+                        for (ci, out_chunk) in miss_buf.chunks_mut(chunk_u * d).enumerate() {
+                            let u0 = ci * chunk_u;
+                            let uids = &miss_ids[u0..(u0 + out_chunk.len() / d)];
+                            sc.spawn(move || {
+                                let mut tmp = vec![0.0f32; d];
+                                for (off, &tok_id) in uids.iter().enumerate() {
+                                    tmp.fill(0.0);
+                                    let r_idx = (tok_id as usize).min(max_row);
+                                    dequantize_row(qt, &raw[r_idx * rb..(r_idx + 1) * rb], &mut tmp[..n_copy]);
+                                    let dst = &mut out_chunk[off * d..(off + 1) * d];
+                                    for j in 0..d {
+                                        dst[j] = f32_to_f16(tmp[j]);
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        }
+                    });
+                    for (mi, &tok_id) in miss_ids.iter().enumerate() {
+                        if self.out_f16_cache.len() < 4096 {
+                            self.out_f16_cache.insert(tok_id, miss_buf[mi * d..(mi + 1) * d].to_vec());
+                        }
                     }
-                });
-            } else if n_thr <= 1 {
-                for (ui, &tok_id) in union_ids.iter().enumerate() {
-                    let r_idx = (tok_id as usize).min(max_row);
-                    dequantize_row(qt, &raw[r_idx * rb..(r_idx + 1) * rb], &mut w_u_f32[ui * d..ui * d + n_copy]);
+                    for (ui, &tok_id) in union_ids.iter().enumerate() {
+                        if let Some(cached) = self.out_f16_cache.get(&tok_id) {
+                            w_u_f16[ui * d..(ui + 1) * d].copy_from_slice(cached);
+                        } else if let Ok(mi) = miss_ids.binary_search(&tok_id) {
+                            w_u_f16[ui * d..(ui + 1) * d].copy_from_slice(&miss_buf[mi * d..(mi + 1) * d]);
+                        }
+                    }
+                } else {
+                    for (ui, &tok_id) in union_ids.iter().enumerate() {
+                        if let Some(cached) = self.out_f16_cache.get(&tok_id) {
+                            w_u_f16[ui * d..(ui + 1) * d].copy_from_slice(cached);
+                        }
+                    }
                 }
             } else {
-                let chunk_u = u_cnt.div_ceil(n_thr);
-                std::thread::scope(|sc| {
-                    for (ci, out_chunk) in w_u_f32.chunks_mut(chunk_u * d).enumerate() {
-                        let u0 = ci * chunk_u;
-                        let uids = &union_ids[u0..(u0 + out_chunk.len() / d)];
-                        sc.spawn(move || {
-                            for (off, &tok_id) in uids.iter().enumerate() {
-                                let r_idx = (tok_id as usize).min(max_row);
-                                dequantize_row(qt, &raw[r_idx * rb..(r_idx + 1) * rb], &mut out_chunk[off * d..off * d + n_copy]);
+                let mut miss_ids: Vec<u32> = union_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| !self.out_f32_cache.contains_key(id))
+                    .collect();
+                miss_ids.dedup();
+                if !miss_ids.is_empty() {
+                    let m_cnt = miss_ids.len();
+                    let n_thr = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(1)
+                        .min(8)
+                        .min(m_cnt.max(1));
+                    let mut miss_buf = vec![0.0f32; m_cnt * d];
+                    if n_thr <= 1 {
+                        for (mi, &tok_id) in miss_ids.iter().enumerate() {
+                            let r_idx = (tok_id as usize).min(max_row);
+                            dequantize_row(qt, &raw[r_idx * rb..(r_idx + 1) * rb], &mut miss_buf[mi * d..mi * d + n_copy]);
+                        }
+                    } else {
+                        let chunk_u = m_cnt.div_ceil(n_thr);
+                        std::thread::scope(|sc| {
+                            for (ci, out_chunk) in miss_buf.chunks_mut(chunk_u * d).enumerate() {
+                                let u0 = ci * chunk_u;
+                                let uids = &miss_ids[u0..(u0 + out_chunk.len() / d)];
+                                sc.spawn(move || {
+                                    for (off, &tok_id) in uids.iter().enumerate() {
+                                        let r_idx = (tok_id as usize).min(max_row);
+                                        dequantize_row(qt, &raw[r_idx * rb..(r_idx + 1) * rb], &mut out_chunk[off * d..off * d + n_copy]);
+                                    }
+                                });
                             }
                         });
                     }
-                });
+                    for (mi, &tok_id) in miss_ids.iter().enumerate() {
+                        if self.out_f32_cache.len() < 4096 {
+                            self.out_f32_cache.insert(tok_id, miss_buf[mi * d..(mi + 1) * d].to_vec());
+                        }
+                    }
+                    for (ui, &tok_id) in union_ids.iter().enumerate() {
+                        if let Some(cached) = self.out_f32_cache.get(&tok_id) {
+                            w_u_f32[ui * d..(ui + 1) * d].copy_from_slice(cached);
+                        } else if let Ok(mi) = miss_ids.binary_search(&tok_id) {
+                            w_u_f32[ui * d..(ui + 1) * d].copy_from_slice(&miss_buf[mi * d..(mi + 1) * d]);
+                        }
+                    }
+                } else {
+                    for (ui, &tok_id) in union_ids.iter().enumerate() {
+                        if let Some(cached) = self.out_f32_cache.get(&tok_id) {
+                            w_u_f32[ui * d..(ui + 1) * d].copy_from_slice(cached);
+                        }
+                    }
+                }
             }
         }
 
@@ -5859,9 +6089,9 @@ impl HybridCpuGpuTrainer {
         let prefix_kvs = self.compute_batch_prefix_kv(dev, all_samples, &eval_indices);
         let mut inputs: Vec<BlockInput> = Vec::with_capacity(end - start);
         for (&idx, (k_hist, v_hist)) in eval_indices.iter().zip(prefix_kvs.into_iter()) {
+            let cur_tok = all_samples[idx].cur_tok;
+            let emb = self.cached_embed_vec(cur_tok);
             let s = &all_samples[idx];
-            let mut emb = vec![0.0f32; d];
-            self.embed_row(s.cur_tok, &mut emb);
             inputs.push(BlockInput {
                 taps: [
                     s.taps_f32[..d].to_vec(),
@@ -5921,9 +6151,9 @@ impl HybridCpuGpuTrainer {
         let prefix_kvs = self.compute_batch_prefix_kv(dev, samples, batch_indices);
         let mut inputs1: Vec<BlockInput> = Vec::with_capacity(nb);
         for (&idx, (k_hist, v_hist)) in batch_indices.iter().zip(prefix_kvs.into_iter()) {
+            let cur_tok = samples[idx].cur_tok;
+            let emb = self.cached_embed_vec(cur_tok);
             let s1 = &samples[idx];
-            let mut emb = vec![0.0f32; d];
-            self.embed_row(s1.cur_tok, &mut emb);
             inputs1.push(BlockInput {
                 taps: [
                     s1.taps_f32[..d].to_vec(),
@@ -5970,20 +6200,24 @@ impl HybridCpuGpuTrainer {
             }
         }
 
-        // ---- Rollout step-2 forward/backward (batched over subset) ----
+        // ---- Rollout step-2 forward/backward (batched over subset when `rollout_gamma > 0`) ----
         let mut dk_extra_rows: Vec<Option<Vec<f32>>> = vec![None; nb];
         let mut dv_extra_rows: Vec<Option<Vec<f32>>> = vec![None; nb];
-        let roll_bis: Vec<usize> = (0..nb).filter(|&bi| rollout_of[bi].is_some()).collect();
+        let roll_bis: Vec<usize> = if rollout_gamma > 1e-6 {
+            (0..nb).filter(|&bi| rollout_of[bi].is_some()).collect()
+        } else {
+            Vec::new()
+        };
         if !roll_bis.is_empty() {
             let mut inputs2: Vec<BlockInput> = Vec::with_capacity(roll_bis.len());
             let mut roll_s2_indices: Vec<usize> = Vec::with_capacity(roll_bis.len());
             for &bi in &roll_bis {
                 let idx = batch_indices[bi];
                 roll_s2_indices.push(idx + 1);
+                let tgt_tok = samples[idx].target_tok;
+                let emb2 = self.cached_embed_vec(tgt_tok);
                 let s1 = &samples[idx];
                 let s2 = &samples[idx + 1];
-                let mut emb2 = vec![0.0f32; d];
-                self.embed_row(s1.target_tok, &mut emb2);
                 let mut k_hist = inputs1[bi].k_hist.clone();
                 let mut v_hist = inputs1[bi].v_hist.clone();
                 k_hist.push(c1s[bi].k_roped.clone());
@@ -6205,17 +6439,28 @@ impl HybridCpuGpuTrainer {
         if rng == 0 {
             rng = 0x2545_f491_4f6c_dd1d;
         }
+        let short_budget = steps <= 32;
+        let lr_boost = if short_budget && self.step_count < 32 { 1.45f32 } else { 1.0f32 };
+        // Stage-1 d1 alignment before unrolling depth-2: during the first half of a short
+        // cold-start cycle (`step_count < 16`), skipping noisy depth-2 rollout focuses 100% of
+        // adapter capacity on top-1 depth-1 acceptance while saving ~35% wall time per step!
+        let d1_focus_steps = if short_budget && self.step_count < 16 {
+            (steps / 2).max(eff_warmup)
+        } else {
+            eff_warmup
+        };
         for step in 0..steps {
             if should_yield() {
                 preempted = true;
                 break;
             }
             let eff_lr = if step < eff_warmup {
-                (lr * 2.5).min(1.2e-3)
+                (lr * 2.5 * lr_boost).min(1.5e-3)
             } else {
                 let p = (step - eff_warmup) as f32 / (steps.saturating_sub(eff_warmup).max(1) as f32);
-                lr * (0.25 + 0.375 * (1.0 + (std::f32::consts::PI * p).cos()))
+                lr * lr_boost * (0.25 + 0.375 * (1.0 + (std::f32::consts::PI * p).cos()))
             };
+            let step_gamma = if step < d1_focus_steps { 0.0f32 } else { 0.7f32 };
             let mut bidx = Vec::with_capacity(bs);
             for _ in 0..bs {
                 rng ^= rng << 13;
@@ -6233,7 +6478,7 @@ impl HybridCpuGpuTrainer {
                 };
                 bidx.push(pick);
             }
-            let (l, _) = self.train_one_step(dev, samples, &bidx, eff_lr, eff_warmup, 0.7, 1e-4);
+            let (l, _) = self.train_one_step(dev, samples, &bidx, eff_lr, eff_warmup, step_gamma, 1e-4);
             last_kl = l;
             steps_done += 1;
             if steps >= 50 && (step + 1) % 25 == 0 {
@@ -6250,6 +6495,7 @@ impl HybridCpuGpuTrainer {
         let t_eval1 = Instant::now();
         let (val_kl, tau_sim) = self.eval_samples_in_context(dev, samples, val_start, samples.len());
         eval_s += t_eval1.elapsed().as_secs_f64();
+        self.clear_dequant_caches();
         TrainMetrics {
             steps_done,
             initial_kl: init_kl,
@@ -7543,6 +7789,9 @@ mod tests {
             gpu_adamw: false,
             resident_dirty: false,
             micro_batch: 16,
+            emb_cache: std::collections::HashMap::new(),
+            out_f16_cache: std::collections::HashMap::new(),
+            out_f32_cache: std::collections::HashMap::new(),
         };
         let mut ids = [0u32; FRMT_TOP_K];
         for k in 0..FRMT_TOP_K { ids[k] = k as u32; }
@@ -7884,7 +8133,7 @@ mod phase3_tests {
         let dev_opt = eng.gpu.as_ref().and_then(|g| g.as_stream_device());
         let gpu_k = dev_opt.and_then(|dev| GpuTrainKernels::compile(dev, 128, 16, false).ok());
 
-        let tr = HybridCpuGpuTrainer {
+        let mut tr = HybridCpuGpuTrainer {
             cfg,
             arch_str: "llama".to_string(),
             cpu_pool: Arc::new(CpuPool::new(2)),
@@ -7907,6 +8156,9 @@ mod phase3_tests {
             gpu_adamw: false,
             resident_dirty: false,
             micro_batch: 16,
+            emb_cache: std::collections::HashMap::new(),
+            out_f16_cache: std::collections::HashMap::new(),
+            out_f32_cache: std::collections::HashMap::new(),
         };
 
         let mut samples = Vec::new();
@@ -8191,5 +8443,328 @@ mod phase3_tests {
         eprintln!(
             "PHASE3_GLIMMER30B_BENCH_JSON={{\"p2_cpu_pref_ms\":{p2_pref_ms:.2},\"p2_cpu_kl_ms\":{p2_kl_ms:.2},\"p2_total_ms\":{p2_est_total_ms:.2},\"p3_gpu_pref_ms\":{p3_pref_ms:.2},\"p3_rollout_2step_ms\":{p3_rollout_ms:.2},\"p3_gpu_kl_ms\":{p3_kl_ms:.2},\"p3_adamw_ms\":{p3_adamw_ms:.2},\"p3_total_ms\":{p3_total_ms:.2}}}"
         );
+    }
+
+    #[test]
+    fn phase4_short_16step_fast_convergence_and_glimmer30b_e2e_step_bench() {
+        use crate::gguf::{GgufBuilder, GgufValue};
+        use crate::tiered_store::FrmtSample;
+
+        // Part A: Verify 16-step short-budget convergence + dequant cache population & cleanup.
+        {
+            let (d, ff, vocab) = (128usize, 256usize, 96usize);
+            let mut seed = 0x4005_9001u64;
+            let mut rf = || -> f32 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (((seed >> 33) as i32 % 1000) - 500) as f32 * 0.0005
+            };
+            let mut rvec = |n: usize| -> Vec<f32> { (0..n).map(|_| rf()).collect() };
+            let ones = |n: usize| -> Vec<f32> { vec![1.0f32; n] };
+            let toks: Vec<GgufValue> = (0..vocab).map(|i| GgufValue::Str(format!("w{i}"))).collect();
+            let dir = std::env::temp_dir().join(format!("ferrum_p4_16step_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let base_p = dir.join("base.gguf");
+            let init_p = dir.join("init.gguf");
+            let mut gb = GgufBuilder::new()
+                .kv_str("general.architecture", "muse-glimmer")
+                .kv_u32("muse-glimmer.context_length", 128)
+                .kv_u32("muse-glimmer.embedding_length", d as u32)
+                .kv_u32("muse-glimmer.block_count", 4)
+                .kv_u32("muse-glimmer.feed_forward_length", ff as u32)
+                .kv_u32("muse-glimmer.attention.head_count", 4)
+                .kv_u32("muse-glimmer.attention.head_count_kv", 2)
+                .kv_u32("muse-glimmer.attention.key_length", 32)
+                .kv_u32("muse-glimmer.attention.value_length", 32)
+                .kv_u32("muse-glimmer.rope.dimension_count", 32)
+                .kv_f32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-6)
+                .kv_u32("muse-glimmer.attention.sliding_window", 32)
+                .kv_u32("muse-glimmer.full_attention_interval", 2)
+                .kv_str("tokenizer.ggml.model", "gpt2")
+                .kv_arr("tokenizer.ggml.tokens", toks)
+                .kv_u32("tokenizer.ggml.eos_token_id", 1)
+                .tensor_f32("token_embd.weight", vec![d, vocab], &rvec(vocab * d))
+                .tensor_f32("output_norm.weight", vec![d], &ones(d))
+                .tensor_f32("output.weight", vec![d, vocab], &rvec(vocab * d));
+            for l in 0..4 {
+                let p = format!("blk.{l}");
+                gb = gb
+                    .tensor_f32(&format!("{p}.attn_norm.weight"), vec![d], &ones(d))
+                    .tensor_f32(&format!("{p}.attn_q.weight"), vec![d, d], &rvec(d * d))
+                    .tensor_f32(&format!("{p}.attn_k.weight"), vec![d, 64], &rvec(d * 64))
+                    .tensor_f32(&format!("{p}.attn_v.weight"), vec![d, 64], &rvec(d * 64))
+                    .tensor_f32(&format!("{p}.attn_gate.weight"), vec![d, d], &rvec(d * d))
+                    .tensor_f32(&format!("{p}.attn_output.weight"), vec![d, d], &rvec(d * d))
+                    .tensor_f32(&format!("{p}.ffn_norm.weight"), vec![d], &ones(d))
+                    .tensor_f32(&format!("{p}.ffn_gate.weight"), vec![d, ff], &rvec(d * ff))
+                    .tensor_f32(&format!("{p}.ffn_up.weight"), vec![d, ff], &rvec(d * ff))
+                    .tensor_f32(&format!("{p}.ffn_down.weight"), vec![ff, d], &rvec(ff * d));
+            }
+            std::fs::write(&base_p, gb.build()).unwrap();
+            crate::auto_mtp::scaffold_sidecar(&base_p, &init_p, 0.5).unwrap();
+            let eng = crate::HybridEngine::init(crate::BackendChoice::Auto, None, 1, None);
+            let mut opts = crate::model::LoadOptions::default();
+            opts.n_ctx = 128;
+            opts.n_slots = 1;
+            let model = crate::model::Model::load(&base_p, eng, opts, None).unwrap();
+            let ring_p = dir.join("ring.frmt");
+            let mut ring = crate::tiered_store::FrmtMmapRing::open_or_create(Some(&ring_p), d, 0, 4 * 1024 * 1024, 4 * 1024 * 1024).unwrap();
+            let prompts = vec!["w2 w3 w4 w5 w6".to_string(), "w7 w8 w9 w10 w11".to_string(), "w12 w13 w14 w15 w16".to_string()];
+            let _ = extract_to_ring(&model, &mut ring, &prompts, 12, 64).unwrap();
+            let samples = ring.load_all(64);
+            let mut tr = HybridCpuGpuTrainer::from_model_with_q8_lora(
+                &model,
+                &init_p,
+                false,
+                4,
+                Some(Q8LoraConfig { enabled: true, eh_rank: 16, lora_rank: 8 }),
+            ).unwrap();
+            let dev = if tr.use_gpu { model.engine.gpu.as_ref().and_then(|g| g.as_stream_device()) } else { None };
+            let m16 = tr.train_loop(dev, &samples, 16, 16, 4e-4, 2, &|| false);
+            eprintln!(
+                "PHASE4_16STEP_CONV_JSON={{\"init_kl\":{:.5},\"final_kl\":{:.5},\"val_kl\":{:.5},\"tau_sim\":{:.4},\"ms_per_step\":{:.2}}}",
+                m16.initial_kl, m16.final_kl, m16.val_kl, m16.tau_sim, m16.ms_per_step()
+            );
+            assert!(m16.val_kl < m16.initial_kl, "16-step Q8+LoRA must reduce val_kl: {} -> {}", m16.initial_kl, m16.val_kl);
+            assert!(tr.params_all_finite(dev));
+            assert!(tr.emb_cache.is_empty() && tr.out_f16_cache.is_empty(), "train_loop must release temporary dequant caches on exit");
+            tr.release_gpu(dev);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Part B: Full end-to-end `HybridCpuGpuTrainer::train_one_step` + 16-step `train_loop` benchmark
+        // at exact Muse-Glimmer 30B sidecar geometry (`d=6656, ff=7680, n_heads=52, n_kv=2, hd=128, vocab_sub=512`)!
+        let eng = crate::HybridEngine::init(crate::BackendChoice::Auto, None, 1, None);
+        let Some(dev) = eng.gpu.as_ref().and_then(|g| g.as_stream_device()) else {
+            return;
+        };
+        if dev.free_vram() < 1200 * 1024 * 1024 {
+            return;
+        }
+        let (d, ff, vocab) = (6656usize, 7680usize, 512usize);
+        let q6_row_bytes = GgmlType::Q6K.row_bytes(d);
+        let q4_row_bytes = GgmlType::Q4K.row_bytes(d);
+        let mut emb_raw = vec![0u8; vocab * q4_row_bytes];
+        let mut out_raw = vec![0u8; vocab * q6_row_bytes];
+        for (i, b) in emb_raw.iter_mut().enumerate() { *b = ((i.wrapping_mul(17)) & 0x3f) as u8; }
+        for (i, b) in out_raw.iter_mut().enumerate() { *b = ((i.wrapping_mul(29)) & 0x3f) as u8; }
+        for r in 0..vocab {
+            let e0 = r * q4_row_bytes;
+            for sb in 0..(d / 256) {
+                let o = e0 + sb * 144;
+                emb_raw[o..o + 2].copy_from_slice(&0x2400u16.to_le_bytes());
+                emb_raw[o + 2..o + 4].copy_from_slice(&0x2000u16.to_le_bytes());
+            }
+            let u0 = r * q6_row_bytes;
+            for sb in 0..(d / 256) {
+                let o = u0 + sb * 210 + 208;
+                out_raw[o..o + 2].copy_from_slice(&0x2400u16.to_le_bytes());
+            }
+        }
+        let gbytes = GgufBuilder::new()
+            .kv_str("general.architecture", "muse-glimmer")
+            .tensor_raw("token_embd.weight", vec![d, vocab], GgmlType::Q4K, emb_raw)
+            .tensor_raw("output.weight", vec![d, vocab], GgmlType::Q6K, out_raw)
+            .build();
+        let dir2 = std::env::temp_dir().join(format!("ferrum_p4_glim30b_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).unwrap();
+        let gp = dir2.join("glim30b_stub.gguf");
+        std::fs::write(&gp, gbytes).unwrap();
+        let base_gguf = Arc::new(GgufModelFile::open(&gp).unwrap());
+
+        let cfg = AutoMtpConfig {
+            arch: crate::model::ModelArch::MuseGlimmer,
+            base_layers: 52,
+            tap_layers: [2, 26, 51],
+            n_embd: d,
+            n_heads: 52,
+            n_kv_heads: 2,
+            head_dim: 128,
+            ffn_dim: ff,
+            rms_eps: 1e-6,
+            post_norm_eps: 1e-6,
+            embd_norm: false,
+            rope_freq_base: 10000.0,
+            rope_dim: 128,
+            rope_is_norm: false,
+            uses_rope: true,
+            sliding_window: 512,
+            attn_scale: 1.0 / (128.0f32).sqrt(),
+            ffn_use_gelu: false,
+            v_unit_norm: false,
+            embd_scale: 1.0,
+            logit_scale: 1.0,
+            final_logit_softcap: 0.0,
+        };
+        let (r_eh, r_lo, kv_dim) = (56usize, 28usize, 256usize);
+        let mut params = vec![
+            ParamOptBuf::new("tap_norms", true, 3 * d, 1, vec![1.0f32; 3 * d]),
+            ParamOptBuf::new("enorm", true, d, 1, vec![1.0f32; d]),
+            ParamOptBuf::placeholder("eh_proj", true),
+            ParamOptBuf::new("attn_norm", false, d, 1, vec![1.0f32; d]),
+            ParamOptBuf::placeholder("wq", false),
+            ParamOptBuf::new("wk", false, d, kv_dim, vec![0.002f32; kv_dim * d]),
+            ParamOptBuf::new("wv", false, d, kv_dim, vec![0.002f32; kv_dim * d]),
+            ParamOptBuf::placeholder("wo", false),
+            ParamOptBuf::new("ffn_norm", false, d, 1, vec![1.0f32; d]),
+            ParamOptBuf::placeholder("w_gate", false),
+            ParamOptBuf::placeholder("w_up", false),
+            ParamOptBuf::placeholder("w_down", false),
+            ParamOptBuf::new("head_norm", true, d, 1, vec![1.0f32; d]),
+            ParamOptBuf::placeholder("w_attn_gate", false),
+            ParamOptBuf::new("q_norm", false, 128, 1, vec![1.0f32; 128]),
+            ParamOptBuf::new("k_norm", false, 128, 1, vec![1.0f32; 128]),
+        ];
+        let mut q8_adapters = Vec::new();
+        let diag_idx = params.len();
+        params.push(ParamOptBuf::new_with_lr("eh_diag", true, 1.5, 4 * d, 1, vec![0.25f32; 4 * d]));
+        let eh_a = params.len();
+        params.push(ParamOptBuf::new_with_lr("eh_a", true, 1.25, 4 * d, r_eh, kaiming_lora_a(r_eh, 4 * d, 0x11)));
+        let eh_b = params.len();
+        params.push(ParamOptBuf::new_with_lr("eh_b", true, 1.75, r_eh, d, vec![0.0f32; d * r_eh]));
+        q8_adapters.push(Q8LoraAdapter {
+            slot_idx: 2, cols: 4 * d, rows: d, q8_bytes: Vec::new(), d_w_q8: std::ptr::null_mut(),
+            diag_idx: Some(diag_idx), lora_a_idx: eh_a, lora_b_idx: eh_b, rank: r_eh, lora_scale: 1.0,
+        });
+        let q8_dd = vec![0u8; d * (d / 32) * 34];
+        let q8_fd = vec![0u8; ff * (d / 32) * 34];
+        let q8_df = vec![0u8; d * (ff / 32) * 34];
+        for &(slot, cols, rows, ref q8b, sd) in &[
+            (4usize, d, d, &q8_dd, 0x21u64),
+            (7usize, d, d, &q8_dd, 0x22u64),
+            (9usize, d, ff, &q8_fd, 0x23u64),
+            (10usize, d, ff, &q8_fd, 0x24u64),
+            (11usize, ff, d, &q8_df, 0x25u64),
+            (13usize, d, d, &q8_dd, 0x26u64),
+        ] {
+            let ia = params.len();
+            params.push(ParamOptBuf::new_with_lr("la", false, 1.25, cols, r_lo, kaiming_lora_a(r_lo, cols, sd)));
+            let ib = params.len();
+            params.push(ParamOptBuf::new_with_lr("lb", false, 1.75, r_lo, rows, vec![0.0f32; rows * r_lo]));
+            q8_adapters.push(Q8LoraAdapter {
+                slot_idx: slot, cols, rows, q8_bytes: (*q8b).clone(), d_w_q8: std::ptr::null_mut(),
+                diag_idx: None, lora_a_idx: ia, lora_b_idx: ib, rank: r_lo, lora_scale: 1.0,
+            });
+        }
+        let mut tr = HybridCpuGpuTrainer {
+            cfg,
+            arch_str: "muse-glimmer".to_string(),
+            cpu_pool: Arc::new(CpuPool::new(8)),
+            params,
+            idx_ag: Some(13),
+            idx_qn: Some(14),
+            idx_kn: Some(15),
+            idx_pan: None,
+            idx_pfn: None,
+            q8_adapters,
+            q8_lora_active: true,
+            base_gguf,
+            vocab_size: vocab,
+            out_tensor_name: "output.weight".to_string(),
+            neg_pool: (64..320).collect(),
+            step_count: 0,
+            gpu_k: None,
+            force_cpu: false,
+            use_gpu: false,
+            gpu_adamw: false,
+            resident_dirty: false,
+            micro_batch: 16,
+            emb_cache: std::collections::HashMap::new(),
+            out_f16_cache: std::collections::HashMap::new(),
+            out_f32_cache: std::collections::HashMap::new(),
+        };
+        tr.init_or_reacquire_gpu(Some(dev), false);
+        assert!(tr.use_gpu && tr.gpu_adamw, "Glimmer-30B E2E trainer must engage GPU + GPU-AdamW");
+
+        let mut samples = Vec::with_capacity(96);
+        for i in 0..96usize {
+            let mut ids = [0u32; FRMT_TOP_K];
+            let mut lgs = [0.0f32; FRMT_TOP_K];
+            for k in 0..FRMT_TOP_K {
+                ids[k] = ((i * 5 + k * 7) % vocab) as u32;
+                lgs[k] = 7.0 - 0.18 * (k as f32);
+            }
+            samples.push(FrmtSample {
+                seq_id: (i / 32) as u32 + 1,
+                pos: (i % 32) as u32,
+                cur_tok: (i % vocab) as u32,
+                target_tok: ids[0],
+                next_tok: ids[1],
+                flags: 0,
+                priority: 2.0,
+                tail_lse: 3.5,
+                top32_ids: ids,
+                top32_logits: lgs,
+                taps_f32: vec![0.02f32; 3 * d],
+            });
+        }
+
+        let bidx: Vec<usize> = (16..32).collect();
+        let _ = tr.train_one_step(Some(dev), &samples, &bidx, 4e-4, 0, 0.7, 1e-4);
+
+        // Micro-profile one step by stage!
+        let t_p0 = Instant::now();
+        let pkvs = tr.compute_batch_prefix_kv(Some(dev), &samples, &bidx);
+        let ms_pref = t_p0.elapsed().as_secs_f64() * 1000.0;
+        let t_p1 = Instant::now();
+        let mut inp1 = Vec::with_capacity(16);
+        for (&idx, (kh, vh)) in bidx.iter().zip(pkvs.into_iter()) {
+            let emb = tr.cached_embed_vec(samples[idx].cur_tok);
+            let s1 = &samples[idx];
+            inp1.push(BlockInput {
+                taps: [s1.taps_f32[..d].to_vec(), s1.taps_f32[d..2 * d].to_vec(), s1.taps_f32[2 * d..3 * d].to_vec()],
+                emb, pos: s1.pos as usize, k_hist: kh, v_hist: vh,
+            });
+        }
+        let c1s = tr.forward_blocks(Some(dev), &inp1);
+        let ms_fwd1 = t_p1.elapsed().as_secs_f64() * 1000.0;
+        let t_p2 = Instant::now();
+        let hrefs: Vec<&[f32]> = c1s.iter().map(|c| c.h_norm.as_slice()).collect();
+        let (_, dh1, _) = tr.subspace_kl_batch(Some(dev), &hrefs, &samples, &bidx, 1.0 / 16.0, 0.25);
+        let ms_kl1 = t_p2.elapsed().as_secs_f64() * 1000.0;
+        let t_p3 = Instant::now();
+        let z_d = vec![vec![0.0f32; d]; 16];
+        let n_kv = vec![None; 16];
+        let _ = tr.backward_blocks(Some(dev), &c1s, &dh1, &z_d, &n_kv, &n_kv, &inp1, false);
+        let ms_bwd1 = t_p3.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "PHASE4_STAGE_PROF_JSON={{\"pref_ms\":{ms_pref:.2},\"fwd1_ms\":{ms_fwd1:.2},\"kl1_ms\":{ms_kl1:.2},\"bwd1_ms\":{ms_bwd1:.2}}}"
+        );
+
+        let t_uncached = Instant::now();
+        std::env::set_var("FERRUM_AUTO_MTP_TRAIN_SWA", "32");
+        for _ in 0..4 {
+            tr.clear_dequant_caches();
+            let _ = tr.train_one_step(Some(dev), &samples, &bidx, 4e-4, 0, 0.7, 1e-4);
+        }
+        std::env::remove_var("FERRUM_AUTO_MTP_TRAIN_SWA");
+        let e2e_uncached_swa32_ms = t_uncached.elapsed().as_secs_f64() * 1000.0 / 4.0;
+
+        let t_roll = Instant::now();
+        for _ in 0..4 {
+            let _ = tr.train_one_step(Some(dev), &samples, &bidx, 4e-4, 0, 0.7, 1e-4);
+        }
+        let e2e_2step_rollout_ms = t_roll.elapsed().as_secs_f64() * 1000.0 / 4.0;
+
+        let t_d1 = Instant::now();
+        for _ in 0..4 {
+            let _ = tr.train_one_step(Some(dev), &samples, &bidx, 4e-4, 0, 0.0, 1e-4);
+        }
+        let e2e_d1_focus_ms = t_d1.elapsed().as_secs_f64() * 1000.0 / 4.0;
+
+        tr.clear_dequant_caches();
+        tr.step_count = 0;
+        let loop_m = tr.train_loop(Some(dev), &samples, 16, 16, 4e-4, 2, &|| false);
+        eprintln!(
+            "PHASE4_GLIMMER30B_E2E_JSON={{\"e2e_uncached_swa32_ms\":{:.2},\"e2e_2step_rollout_ms\":{:.2},\"e2e_d1_focus_ms\":{:.2},\"train_loop_16step_ms_per_step\":{:.2},\"eval_s\":{:.3}}}",
+            e2e_uncached_swa32_ms,
+            e2e_2step_rollout_ms,
+            e2e_d1_focus_ms,
+            loop_m.ms_per_step(),
+            loop_m.eval_s
+        );
+        tr.release_gpu(Some(dev));
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

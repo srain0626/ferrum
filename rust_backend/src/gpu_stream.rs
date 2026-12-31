@@ -552,10 +552,20 @@ __device__ __forceinline__ uint32_t sys_load_u32(const uint32_t* p) {
 #endif
 }
 
+__device__ __forceinline__ uint16_t sys_load_cv_u16(const uint16_t* p) {
+#if defined(__CUDA_ARCH__)
+    uint16_t v;
+    asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(v) : "l"(p) : "memory");
+    return v;
+#else
+    return *(const volatile uint16_t*)p;
+#endif
+}
+
 __device__ __forceinline__ uint32_t sys_load_cv_u32(const uint32_t* p) {
 #if defined(__CUDA_ARCH__)
     uint32_t v;
-    asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
 #else
     return *(const volatile uint32_t*)p;
@@ -580,19 +590,29 @@ __device__ __forceinline__ u32x4 sys_load_u4(const u32x4* p) {
 #if defined(__CUDA_ARCH__)
     u32x4 r;
     asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p) : "memory");
     return r;
 #else
-    return *p;
+    const volatile uint32_t* vp = (const volatile uint32_t*)p;
+    u32x4 r;
+    r.x = vp[0];
+    r.y = vp[1];
+    r.z = vp[2];
+    r.w = vp[3];
+    return r;
 #endif
 }
 
 __device__ __forceinline__ void sys_store_u4(u32x4* p, u32x4 v) {
 #if defined(__CUDA_ARCH__)
     asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};"
-                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
 #else
-    *p = v;
+    volatile uint32_t* vp = (volatile uint32_t*)p;
+    vp[0] = v.x;
+    vp[1] = v.y;
+    vp[2] = v.z;
+    vp[3] = v.w;
 #endif
 }
 
@@ -605,6 +625,7 @@ __device__ __forceinline__ bool sys_wait_flag_ge(const uint32_t* p, uint32_t tar
             return false;
         }
     }
+    __threadfence_system();
     return true;
 }
 
@@ -8984,7 +9005,7 @@ extern "C" __global__ void tp_add_bf16_rms_norm_res_add_k(
             return;
         }
         for (int i = (int)threadIdx.x; i < d; i += (int)blockDim.x) {
-            res[off + i] += proj[off + i] + bf16_to_f32(peer[off + i]);
+            res[off + i] += proj[off + i] + bf16_to_f32(sys_load_cv_u16(peer + off + i));
         }
         return;
     }
@@ -9012,7 +9033,7 @@ extern "C" __global__ void tp_add_bf16_rms_norm_res_add_k(
         }
     } else {
         for (int i = (int)threadIdx.x; i < d; i += (int)blockDim.x) {
-            float v = proj[off + i] + bf16_to_f32(peer[off + i]);
+            float v = proj[off + i] + bf16_to_f32(sys_load_cv_u16(peer + off + i));
             sv[i] = v;
             if (post_norm_w) ss += v * v;
         }
@@ -9287,7 +9308,8 @@ extern "C" __global__ void pack_f32_to_bf16_flag_k(
         } else {
             uint32_t done = atomicAdd(own_blk_cnt, 1u) + 1u;
             if (done == gridDim.x) {
-                *own_blk_cnt = 0u;
+                atomicExch(own_blk_cnt, 0u);
+                __threadfence_system();
                 sys_store_release_u32(own_ready_flag, gen);
             }
         }
@@ -9341,7 +9363,7 @@ extern "C" __global__ void tp_ar_hc_combine_rms_norm_q8_1_flag_k(
     } else {
         const uint16_t* peer_bf = ((const uint16_t*)peer_buf) + bd_off;
         for (int k = 0, i = tid; i < d; i += 256, ++k) {
-            bo[k] = own_out[bd_off + i] + bf16_to_f32(peer_bf[i]);
+            bo[k] = own_out[bd_off + i] + bf16_to_f32(sys_load_cv_u16(peer_bf + i));
         }
     }
 
@@ -9473,7 +9495,7 @@ extern "C" __global__ void tp_add_bf16_rms_norm_res_add_flag_k(
             return;
         }
         for (int i = (int)threadIdx.x; i < d; i += (int)blockDim.x) {
-            res[off + i] += proj[off + i] + bf16_to_f32(peer[off + i]);
+            res[off + i] += proj[off + i] + bf16_to_f32(sys_load_cv_u16(peer + off + i));
         }
         return;
     }
@@ -9511,7 +9533,7 @@ extern "C" __global__ void tp_add_bf16_rms_norm_res_add_flag_k(
         }
     } else {
         for (int i = (int)threadIdx.x; i < d; i += (int)blockDim.x) {
-            float v = proj[off + i] + bf16_to_f32(peer[off + i]);
+            float v = proj[off + i] + bf16_to_f32(sys_load_cv_u16(peer + off + i));
             sv[i] = v;
             if (post_norm_w) ss += v * v;
         }
@@ -9657,7 +9679,8 @@ extern "C" __global__ void argmax_stage1_flag_k(
                 uint32_t total = gridDim.x * gridDim.y;
                 uint32_t done = atomicAdd(blk_cnt, 1u) + 1u;
                 if (done == total) {
-                    *blk_cnt = 0u;
+                    atomicExch(blk_cnt, 0u);
+                    __threadfence_system();
                     uint32_t gen = meta_opt ? meta_opt->lseq0 : target_gen;
                     sys_store_release_u32(out_flag, gen);
                 }
@@ -22918,8 +22941,11 @@ impl Tp2StreamPlan {
         let w = (self.flag_ring_own_dev[idx] as *mut u8).add(s * self.flag_ring_slot_bytes) as *mut core::ffi::c_void;
         let own_flag = (self.ready_flag_own_dev[idx] as *mut u32).add(s * TP_FLAG_STRIDE_U32) as *mut core::ffi::c_void;
         let blk_cnt = (self.own_blk_cnt[idx] as *mut u32).add(s) as *mut core::ffi::c_void;
-        let n8 = total_elems / 8;
-        let gx = if total_elems <= 4096 { 1u32 } else { ((n8 as u32) + 255).div_ceil(256).clamp(1, 8) };
+        // Always launch 1 CTA (`gridDim.x == 1`): 256 threads pack 2048 floats/iter
+        // (~33 iters for `b=4, d=6656` = 106 KB over PCIe), eliminating cross-CTA
+        // relaxed device-atomic vs PCIe write-through visibility races on Turing/Ampere.
+        let _ = total_elems / 8;
+        let gx = 1u32;
         let mut sp = buf;
         let mut dp = w;
         let mut n = total_elems as i32;
@@ -24048,7 +24074,8 @@ impl Tp2StreamPlan {
         out_dev0: *mut core::ffi::c_void,
         margin_dev0: *mut core::ffi::c_void,
     ) {
-        let lseq = self.logits_seq[logit_slot].fetch_add(1, Ordering::Relaxed) + 1;
+        let lseq = (self.flag_gen.fetch_add(1, Ordering::Relaxed) + 1).max(1);
+        self.logits_seq[logit_slot].store(lseq, Ordering::Relaxed);
         dev0.set_device_active();
         self.rank_launch_argmax_stage1(0, dev0, b_cnt, 256, self.ranks[0].local_cfg.vocab_size as i32, logit_slot, lseq);
         dev1.set_device_active();
@@ -24566,17 +24593,21 @@ impl Tp2StreamPlan {
                     && self.ar_mode_non_p2p(b_cnt * d) == 1
                     && fuse_ar_ok;
                 let ar_start = self.ar_seq.load(Ordering::Relaxed);
-                let lseq0 = if matches!(logit_mode, LogitMode::Argmax) && sync_now {
-                    self.logits_seq[0].load(Ordering::Relaxed) + 1
-                } else {
-                    0
-                };
                 let fgen = if use_flag_ar {
                     (self.flag_gen.fetch_add(1, Ordering::Relaxed) as u32).wrapping_add(1).max(1)
                 } else {
                     0
                 };
-                let flag_lseq = if use_flag_ar { fgen } else { lseq0 as u32 };
+                let lseq0 = if matches!(logit_mode, LogitMode::Argmax) && sync_now {
+                    if use_flag_ar {
+                        fgen as usize
+                    } else {
+                        (self.flag_gen.fetch_add(1, Ordering::Relaxed) + 1).max(1)
+                    }
+                } else {
+                    0
+                };
+                let flag_lseq = lseq0 as u32;
                 let lm_for_rank = if sync_now { logit_mode } else { LogitMode::None };
                 let head_b_req = if last_logit_only { 1 } else { b_cnt };
 
@@ -24983,9 +25014,9 @@ impl Tp2StreamPlan {
                 }
                 if !use_flag_ar {
                     self.ar_seq.store(ar_end, Ordering::Release);
-                    if lseq0 > 0 {
-                        self.logits_seq[0].store(lseq0, Ordering::Release);
-                    }
+                }
+                if lseq0 > 0 {
+                    self.logits_seq[0].store(lseq0, Ordering::Release);
                 }
                 if !sync_now || logit_mode == LogitMode::None {
                     return Ok(TrunkBatchOut::default());
@@ -25739,7 +25770,8 @@ impl Tp2StreamPlan {
             [rl0.nextn_hc_head_norm, rl1.nextn_hc_head_norm],
             fuse_head,
         );
-        let lseq = self.logits_seq[logit_slot].fetch_add(1, Ordering::Relaxed) + 1;
+        let lseq = (self.flag_gen.fetch_add(1, Ordering::Relaxed) + 1).max(1);
+        self.logits_seq[logit_slot].store(lseq, Ordering::Relaxed);
         let mut n_blks = [256u32; 2];
         for (idx, dev) in [(0usize, dev0), (1usize, dev1)] {
             dev.set_device_active();
@@ -25842,9 +25874,9 @@ impl Tp2StreamPlan {
                     0
                 };
                 let ar_start = self.ar_seq.load(Ordering::Relaxed);
-                let lseq0 = if flag_mode { fgen as usize } else { self.logits_seq[0].load(Ordering::Relaxed) + 1 };
-                let lseq1 = if flag_mode { fgen as usize } else { self.logits_seq[1].load(Ordering::Relaxed) + 1 };
-                let lseq2 = if flag_mode { fgen as usize } else { self.logits_seq[2].load(Ordering::Relaxed) + 1 };
+                let lseq0 = if flag_mode { fgen as usize } else { (self.flag_gen.fetch_add(1, Ordering::Relaxed) + 1).max(1) };
+                let lseq1 = if flag_mode { fgen as usize } else { (self.flag_gen.fetch_add(1, Ordering::Relaxed) + 1).max(1) };
+                let lseq2 = if flag_mode { fgen as usize } else { (self.flag_gen.fetch_add(1, Ordering::Relaxed) + 1).max(1) };
                 let tseq_base = if flag_mode { fgen as usize } else { self.mtp_tok_seq.load(Ordering::Relaxed) + 1 };
                 let tseq3 = if flag_mode { fgen as usize } else { tseq_base + 1 };
                 let want_d2 = eff_draft >= 2 && cur_pos + 2 < self.ranks[0].slot_ctx && self.ranks[0].w_token_embd.is_some();
@@ -26873,17 +26905,21 @@ impl Tp2StreamPlan {
             && self.ar_mode_non_p2p(total_b * d) == 1
             && fuse_hc_ok;
         let ar_start = self.ar_seq.load(Ordering::Relaxed);
-        let lseq0 = if matches!(logit_mode, LogitMode::Argmax) {
-            self.logits_seq[0].load(Ordering::Relaxed) + 1
-        } else {
-            0
-        };
         let fgen = if use_flag_ar {
             (self.flag_gen.fetch_add(1, Ordering::Relaxed) as u32).wrapping_add(1).max(1)
         } else {
             0
         };
-        let flag_lseq = if use_flag_ar { fgen as usize } else { lseq0 };
+        let lseq0 = if matches!(logit_mode, LogitMode::Argmax) {
+            if use_flag_ar {
+                fgen as usize
+            } else {
+                (self.flag_gen.fetch_add(1, Ordering::Relaxed) + 1).max(1)
+            }
+        } else {
+            0
+        };
+        let flag_lseq = lseq0;
         if use_flag_ar {
             unsafe { *(self.flag_err_host as *mut u32) = 0u32; }
         }
@@ -27141,7 +27177,7 @@ impl Tp2StreamPlan {
             0
         };
         let ar_start = self.ar_seq.load(Ordering::Relaxed);
-        let lseq0 = if use_flag_ar { fgen as usize } else { self.logits_seq[0].load(Ordering::Relaxed) + 1 };
+        let lseq0 = if use_flag_ar { fgen as usize } else { (self.flag_gen.fetch_add(1, Ordering::Relaxed) + 1).max(1) };
         let flag_base = (self.full_cfg.n_layers * 2).min(TP_FLAG_SLOTS.saturating_sub(6));
         unsafe {
             std::ptr::write_bytes(self.ranks[0].sc.draft_out_host as *mut u8, 0, 32);
@@ -27330,7 +27366,7 @@ impl Tp2StreamPlan {
                     0
                 };
                 let ar2_start = self.ar_seq.load(Ordering::Relaxed);
-                let lseq2 = if use_flag_d2 { fgen2 as usize } else { self.logits_seq[1].load(Ordering::Relaxed) + 1 };
+                let lseq2 = if use_flag_d2 { fgen2 as usize } else { (self.flag_gen.fetch_add(1, Ordering::Relaxed) + 1).max(1) };
                 let tseq2 = if use_flag_d2 { fgen2 as usize } else { self.mtp_tok_seq.load(Ordering::Relaxed) + 1 };
                 let d2_out = unsafe { (self.ranks[0].sc.draft_out_dev as *mut u8).add(16) as *mut core::ffi::c_void };
                 let d2_m = unsafe { (self.ranks[0].sc.draft_out_dev as *mut u8).add(20) as *mut core::ffi::c_void };
@@ -39791,6 +39827,177 @@ mod tests {
             });
             tp_bat.free_all(dev, d1_ref);
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn phase4_flag_ar_multi_cta_and_logits_seq_interleave_regression() {
+        let eng = crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Auto, Some(0), 2, None);
+        let Some(dev) = eng.gpu.as_ref().and_then(|g| g.as_stream_device()) else {
+            return;
+        };
+        let has_2gpus = crate::backend_cuda::enumerate_cuda_devices().len() >= 2
+            || crate::backend_rocm::enumerate_rocm_devices().len() >= 2;
+        let eng_d1 = if has_2gpus {
+            Some(crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Auto, Some(1), 2, None))
+        } else {
+            None
+        };
+        let d1_ref: &dyn StreamGpuDevice = eng_d1
+            .as_ref()
+            .and_then(|e| e.gpu.as_ref().and_then(|g| g.as_stream_device()))
+            .unwrap_or(dev);
+
+        use crate::gguf::{GgufBuilder, GgufValue};
+        let path = std::env::temp_dir().join(format!("ferrum_p4_tp2_flag_{}.gguf", std::process::id()));
+        let (d, ff, v, n_layers) = (256usize, 512usize, 128usize, 4usize);
+        let mut seed = 0x51a7_40059u64;
+        let mut rf = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (((seed >> 33) as i32 % 1000) - 500) as f32 * 0.0004
+        };
+        let mut rvec = |n: usize| -> Vec<f32> { (0..n).map(|_| rf()).collect() };
+        let ones = |n: usize| -> Vec<f32> { vec![1.0f32; n] };
+        let toks: Vec<GgufValue> = (0..v).map(|i| GgufValue::Str(format!("t{i}"))).collect();
+        let mut gb = GgufBuilder::new()
+            .kv_str("general.architecture", "muse-glimmer")
+            .kv_u32("muse-glimmer.context_length", 128)
+            .kv_u32("muse-glimmer.embedding_length", d as u32)
+            .kv_u32("muse-glimmer.block_count", n_layers as u32)
+            .kv_u32("muse-glimmer.feed_forward_length", ff as u32)
+            .kv_u32("muse-glimmer.attention.head_count", 4)
+            .kv_u32("muse-glimmer.attention.head_count_kv", 2)
+            .kv_u32("muse-glimmer.attention.key_length", 64)
+            .kv_u32("muse-glimmer.attention.value_length", 64)
+            .kv_u32("muse-glimmer.rope.dimension_count", 64)
+            .kv_f32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-6)
+            .kv_u32("muse-glimmer.attention.sliding_window", 64)
+            .kv_u32("muse-glimmer.full_attention_interval", 2)
+            .kv_str("tokenizer.ggml.model", "gpt2")
+            .kv_arr("tokenizer.ggml.tokens", toks)
+            .kv_u32("tokenizer.ggml.eos_token_id", 1)
+            .tensor_f32("token_embd.weight", vec![d, v], &rvec(v * d))
+            .tensor_f32("output_norm.weight", vec![d], &ones(d))
+            .tensor_f32("output.weight", vec![d, v], &rvec(v * d));
+        for l in 0..n_layers {
+            let p = format!("blk.{l}");
+            gb = gb
+                .tensor_f32(&format!("{p}.attn_norm.weight"), vec![d], &ones(d))
+                .tensor_f32(&format!("{p}.attn_q.weight"), vec![d, d], &rvec(d * d))
+                .tensor_f32(&format!("{p}.attn_k.weight"), vec![d, 128], &rvec(d * 128))
+                .tensor_f32(&format!("{p}.attn_v.weight"), vec![d, 128], &rvec(d * 128))
+                .tensor_f32(&format!("{p}.attn_gate.weight"), vec![d, d], &rvec(d * d))
+                .tensor_f32(&format!("{p}.attn_output.weight"), vec![d, d], &rvec(d * d))
+                .tensor_f32(&format!("{p}.ffn_norm.weight"), vec![d], &ones(d))
+                .tensor_f32(&format!("{p}.ffn_gate.weight"), vec![d, ff], &rvec(d * ff))
+                .tensor_f32(&format!("{p}.ffn_up.weight"), vec![d, ff], &rvec(d * ff))
+                .tensor_f32(&format!("{p}.ffn_down.weight"), vec![ff, d], &rvec(ff * d));
+        }
+        std::fs::write(&path, gb.build()).unwrap();
+        let gguf = GgufModelFile::open(&path).unwrap();
+        let cfg = ModelConfig::from_gguf(&gguf, v);
+
+        let mut s_plan = GpuStreamPlan::try_build(dev, &gguf, &cfg, 1, 128, 128, true, KvQuant::F16, KvQuant::F16, 64, 0).unwrap();
+        let mut tp_plan = DualStreamPlan::Tp2(Box::new(Tp2StreamPlan::try_build(dev, d1_ref, &gguf, &cfg, 1, 128, 128, true, KvQuant::F16, KvQuant::F16, 64, 0, false).unwrap()));
+
+        // Exercise `pack_f32_to_bf16_flag_k` at Glimmer-30B width (`d = 6656, b = 4 -> n = 26624`, `gx = 1` and `gx = 8`)!
+        unsafe {
+            dev.set_device_active();
+            let n_glim = 6656usize * 4;
+            let src_h: Vec<f32> = (0..n_glim).map(|i| ((i as f32) * 0.0137).sin()).collect();
+            let d_src = dev.raw_alloc_dev(n_glim * 4).unwrap();
+            let (flag_h, flag_d) = dev.raw_alloc_mapped_portable(256).unwrap();
+            let d_bc = dev.raw_alloc_dev(16).unwrap();
+            let d_bf16 = dev.raw_alloc_dev(n_glim * 2).unwrap();
+            let _ = dev.raw_h2d_async(d_src, src_h.as_ptr() as *const _, n_glim * 4);
+            let _ = dev.raw_memset_async(d_bc, 0, 16);
+            std::ptr::write_bytes(flag_h as *mut u8, 0, 256);
+            dev.raw_stream_sync().unwrap();
+
+            for (gen, gx) in [(1u32, 1u32), (2u32, 8u32), (3u32, 1u32), (4u32, 8u32)] {
+                let mut sp = d_src;
+                let mut dp = d_bf16;
+                let mut ni = n_glim as i32;
+                let mut fp = flag_d;
+                let mut bc = d_bc;
+                let mut tg = gen;
+                let mut mp: *mut core::ffi::c_void = std::ptr::null_mut();
+                let mut ps: [*mut core::ffi::c_void; 7] = [
+                    &mut sp as *mut _ as *mut _, &mut dp as *mut _ as *mut _, &mut ni as *mut _ as *mut _,
+                    &mut fp as *mut _ as *mut _, &mut bc as *mut _ as *mut _, &mut tg as *mut _ as *mut _,
+                    &mut mp as *mut _ as *mut _,
+                ];
+                let _ = dev.raw_launch(s_plan.k.pack_f32_to_bf16_flag, gx, 1, 1, 256, 1, 1, 0, &mut ps);
+                dev.raw_stream_sync().unwrap();
+                assert_eq!(*(flag_h as *const u32), gen, "flag gen mismatch at gx={gx}");
+                let mut bc_host = 99u32;
+                let _ = dev.raw_d2h_async(&mut bc_host as *mut _ as *mut _, d_bc, 4);
+                dev.raw_stream_sync().unwrap();
+                assert_eq!(bc_host, 0u32, "blk_cnt must reset cleanly to 0 after multi-CTA publish");
+            }
+            dev.raw_free_dev(d_bf16);
+            dev.raw_free_dev(d_bc);
+            dev.raw_free_host(flag_h);
+            dev.raw_free_dev(d_src);
+        }
+
+        let emb_tok = |tid: u32| -> Vec<f32> {
+            let ti = gguf.tensors.get("token_embd.weight").unwrap();
+            let raw = gguf.tensor_bytes(ti);
+            let off = (tid as usize % v) * d * 4;
+            raw[off..off + d * 4]
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect()
+        };
+        s_plan.on_slot_acquired(0, 0);
+        tp_plan.on_slot_acquired(0, 0);
+        let prompt = [0u32, 3, 7, 11, 15];
+        let mut pe = Vec::new();
+        for &t in &prompt { pe.extend_from_slice(&emb_tok(t)); }
+        let s0 = s_plan.lock_decode_step().forward_trunk_batch_tree(dev, &cfg, 0, 0, prompt.len(), &pe, &[], -1, -1, false, LogitMode::Argmax, true, false, true, 0, 0).unwrap();
+        let t0 = tp_plan.forward_trunk_batch_tree(dev, d1_ref, 0, 0, prompt.len(), &pe, &[], -1, -1, false, LogitMode::Argmax, true, false, true, 0, 0).unwrap();
+        assert_eq!(s0.argmax_ids, t0.argmax_ids);
+
+        let mut pos = prompt.len();
+        let mut cur = s0.argmax_ids[0];
+        for step in 0..16usize {
+            let mode = if step % 3 == 0 { LogitMode::TopK(16) } else { LogitMode::Argmax };
+            if step % 2 == 1 {
+                let d1a = (cur + 1) % (v as u32);
+                let d2a = (cur + 2) % (v as u32);
+                let d1b = (cur + 3) % (v as u32);
+                let mut eb = emb_tok(cur);
+                eb.extend_from_slice(&emb_tok(d1a));
+                eb.extend_from_slice(&emb_tok(d2a));
+                eb.extend_from_slice(&emb_tok(d1b));
+                let depths_p = (1u64 << 4) | (2u64 << 8) | (1u64 << 12);
+                let anc_p = 0xfu64 | (0u64 << 4) | (1u64 << 8) | (0u64 << 12);
+                let so = s_plan.lock_decode_step().forward_trunk_batch_tree(dev, &cfg, 0, pos, 4, &eb, &[], -1, -1, false, mode, false, false, true, depths_p, anc_p).unwrap();
+                let to = tp_plan.forward_trunk_batch_tree(dev, d1_ref, 0, pos, 4, &eb, &[], -1, -1, false, mode, false, false, true, depths_p, anc_p).unwrap();
+                let s_ids: Vec<u32> = if !so.argmax_ids.is_empty() { so.argmax_ids } else { so.topk.iter().map(|r| r[0].0).collect() };
+                let t_ids: Vec<u32> = if !to.argmax_ids.is_empty() { to.argmax_ids } else { to.topk.iter().map(|r| r[0].0).collect() };
+                assert_eq!(s_ids, t_ids, "TP=2 vs Single-GPU Y-tree verify mismatch at step {step}");
+                s_plan.lock_decode_step().compact_tree_kv_and_taps(dev, 0, pos, &[0, 3]);
+                tp_plan.compact_tree_kv_and_taps(dev, d1_ref, 0, pos, &[0, 3]);
+                cur = s_ids[3];
+                pos += 2;
+            } else {
+                let eb = emb_tok(cur);
+                let so = s_plan.lock_decode_step().forward_trunk_batch_tree(dev, &cfg, 0, pos, 1, &eb, &[], -1, -1, false, mode, false, false, true, 0, 0).unwrap();
+                let to = tp_plan.forward_trunk_batch_tree(dev, d1_ref, 0, pos, 1, &eb, &[], -1, -1, false, mode, false, false, true, 0, 0).unwrap();
+                let s_id = if !so.argmax_ids.is_empty() { so.argmax_ids[0] } else { so.topk[0][0].0 };
+                let t_id = if !to.argmax_ids.is_empty() { to.argmax_ids[0] } else { to.topk[0][0].0 };
+                assert_eq!(s_id, t_id, "TP=2 vs Single-GPU b=1 mismatch at step {step}");
+                cur = s_id;
+                pos += 1;
+            }
+        }
+        if let DualStreamPlan::Tp2(ref tp_inner) = tp_plan {
+            assert!(tp_inner.logits_seq[0].load(Ordering::Relaxed) > 0, "logits_seq[0] must advance monotonically");
+        }
+        tp_plan.free_all(dev, d1_ref);
+        s_plan.free_all(dev);
         let _ = std::fs::remove_file(&path);
     }
 }

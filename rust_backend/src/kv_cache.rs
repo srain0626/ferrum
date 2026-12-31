@@ -550,7 +550,7 @@ impl Slot {
             busy: false,
             draining: false,
             last_used_seq: 0,
-            mtp_accept_ema: 0.60,
+            mtp_accept_ema: 0.20,
             spec_adapt: crate::spec_adapt::SpecAdapt::default(),
             n_ctx,
             tokens: Vec::new(),
@@ -656,7 +656,7 @@ impl Slot {
         self.id_task = 0;
         self.n_prompt_tokens = 0;
         self.n_prompt_tokens_cache = 0;
-        self.mtp_accept_ema = 0.60;
+        self.mtp_accept_ema = 0.20;
         self.spec_adapt.decay_to_prior();
         self.ple_token_hist.clear();
         self.last_h_nextn.clear();

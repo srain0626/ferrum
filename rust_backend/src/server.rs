@@ -1153,9 +1153,21 @@ fn run_live_promotion_gate(
     if !incumbent_mounted {
         rollback(state);
     }
+    let reset_gate_caches = |state: &Arc<ServerState>| {
+        if let Ok(mut pool) = state.kv_pool.lock() {
+            for sl in &mut pool.slots {
+                if !sl.busy {
+                    sl.reset();
+                }
+            }
+        }
+        state.model.reset_auto_mtp_capture_state();
+    };
+
     // Warmup prompt (discarded): clock ramp / suffix cold-start would
     // otherwise bias the incumbent arm slow and inflate speedup.
     let _ = generate_for_prompt(state, SUITE[0].1, false, &params, SlotRole::Aux, None, None);
+    reset_gate_caches(state);
     let Some((inc_texts, inc_toks, inc_secs, _, _, inc_per_prompt)) = run_arm(state) else {
         return (GateOutcome::Aborted, None);
     };
@@ -1168,6 +1180,7 @@ fn run_live_promotion_gate(
         rollback(state);
         return (GateOutcome::RejectSpeed("candidate GPU mount failed (CPU reference)".to_string()), None);
     }
+    reset_gate_caches(state);
     let Some((cand_texts, cand_toks, cand_secs, dp, da, cand_per_prompt)) = run_arm(state) else {
         rollback(state);
         return (GateOutcome::Aborted, None);

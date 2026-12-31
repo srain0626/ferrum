@@ -1927,6 +1927,12 @@ impl Model {
         }
     }
 
+    pub fn reset_auto_mtp_capture_state(&self) {
+        if let Some(sink) = self.auto_mtp_capture.get() {
+            sink.per_slot.lock().unwrap().clear();
+        }
+    }
+
     pub fn auto_mtp_capture_counts(&self) -> (u64, u64) {
         match self.auto_mtp_capture.get() {
             Some(sink) => (
@@ -6992,12 +6998,18 @@ impl Model {
                     }
                 }
             }
-            let min_d1_margin = if slot.tokens.len() < 16 || slot.mtp_accept_ema >= 0.24 {
-                0.0
-            } else if slot.mtp_accept_ema >= 0.12 {
-                0.35
+            // Cold-start calibrated margin gating: a newly initialized/reset slot starts at
+            // `mtp_accept_ema = 0.20`, so an under-trained 16-step sidecar must prove itself on
+            // high-margin proposals (`>= 1.05`) before unlocking relaxed drafting, while a well-
+            // trained sidecar (`ema >= 0.40`) quickly earns `0.15` low-margin + depth-2 drafting.
+            let min_d1_margin = if slot.mtp_accept_ema >= 0.40 {
+                0.15
+            } else if slot.mtp_accept_ema >= 0.28 {
+                0.55
+            } else if slot.mtp_accept_ema >= 0.16 {
+                1.05
             } else {
-                0.75
+                1.55
             };
             if !drafts.is_empty() && d1_margin < min_d1_margin {
                 drafts.clear();
@@ -7012,7 +7024,8 @@ impl Model {
                     q_dist: Vec::new(),
                 });
                 let mut d2_opt: Option<u32> = None;
-                if drafts.len() >= 2 && eff_max >= 2 {
+                let allow_d2 = slot.mtp_accept_ema >= 0.36 && d1_margin >= 1.35;
+                if allow_d2 && drafts.len() >= 2 && eff_max >= 2 {
                     let d2 = drafts[1];
                     d2_opt = Some(d2);
                     tree_nodes.push(crate::gpu_stream::DraftTreeNode {
@@ -7072,7 +7085,10 @@ impl Model {
                             }
                         }
                     }
-                    if !grafted && (0.25..1.10).contains(&d1_margin) && (slot.tokens.len() < 16 || slot.mtp_accept_ema >= 0.20) {
+                    // Width-2 sibling (`d1_runner_up`) caps single-step accept_rate at <= 50%
+                    // (`1 / 2`) while doubling verify batch tokens; only enable when the sidecar
+                    // has demonstrated high empirical precision (`ema >= 0.52`) on a genuine tie.
+                    if !grafted && slot.mtp_accept_ema >= 0.52 && (0.12..0.55).contains(&d1_margin) {
                         if let Some(ru) = d1_runner_up.filter(|&x| x != d1) {
                             if 1 + tree_nodes.len() < MAX_LOGIT_B {
                                 tree_nodes.push(crate::gpu_stream::DraftTreeNode {
@@ -7374,13 +7390,17 @@ impl Model {
                 self.embed_row(tok, &mut committed_embs[m * d..(m + 1) * d]);
             }
             let next_pos = pos + keep_b;
-            let amtp_depth = if slot.tokens.len() >= 16 && slot.mtp_accept_ema < 0.32 {
-                1
-            } else {
+            let amtp_depth = if slot.mtp_accept_ema >= 0.36 {
                 eff_max.min(2)
+            } else {
+                1
             };
             if next_pos < slot.n_ctx {
-                if slot.tokens.len() >= 20 && slot.mtp_accept_ema < 0.10 && (slot.tokens.len() % 3 != 0) {
+                // Duty-cycle `project_top2` full-vocab `w_output` GEMV when empirical acceptance
+                // is low: `inject_only` keeps SWA KV exact at ~1/3 the sidecar step cost.
+                let skip_draft_proj = (slot.mtp_accept_ema < 0.14 && (slot.n_decoded % 4 != 0))
+                    || (slot.mtp_accept_ema < 0.22 && slot.n_decoded >= 6 && (slot.n_decoded % 2 == 1));
+                if skip_draft_proj {
                     let _ = gm.inject_only(t_single, t_dual, slot.id, pos, &committed_embs);
                 } else if let Ok((next_ds, margin, ru)) = gm.inject_and_draft(
                     t_single,
@@ -7419,9 +7439,9 @@ impl Model {
             slot.ple_token_hist.push(tree_nodes[bm - 1].tok);
         }
         slot.n_past = pos + keep_b;
-        if draft_depth_max > 0 {
-            let step_acc = (accepted > 0) as u8 as f32;
-            slot.mtp_accept_ema = 0.88 * slot.mtp_accept_ema + 0.12 * step_acc;
+        if draft_proposed > 0 {
+            let step_acc = (accepted as f32 / draft_proposed as f32).clamp(0.0, 1.0);
+            slot.mtp_accept_ema = 0.85 * slot.mtp_accept_ema + 0.15 * step_acc;
         }
         slot.spec_adapt.record(draft_depth_max, accepted);
         let tail_start = slot.tokens.len().saturating_sub(4095);
@@ -9864,6 +9884,113 @@ pub mod tests {
                     }
                 }
                 assert_eq!(mtp, raw, "live hot-swap gen_001 greedy parity mismatch");
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        res.unwrap();
+    }
+
+    #[test]
+    fn phase4_cold_start_margin_gate_and_capture_reset_regression() {
+        let dir = std::env::temp_dir().join(format!("ferrum_p4_cold_gate_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let res = std::panic::catch_unwind(|| {
+            let (bytes, _) = v030_build_dense_gguf("muse-glimmer", 0x4040_1234, false);
+            let base_p = dir.join("base.gguf");
+            let init_p = dir.join("gen_000_untrained.gguf");
+            std::fs::write(&base_p, &bytes).unwrap();
+            crate::auto_mtp::scaffold_sidecar(&base_p, &init_p, 0.5).unwrap();
+
+            let eng = HybridEngine::init(BackendChoice::Auto, None, 1, None);
+            let mut opts = LoadOptions::default();
+            opts.n_ctx = 128;
+            opts.n_slots = 1;
+            let model = Model::load(&base_p, eng, opts, None).unwrap();
+
+            let mut pool = model.new_kv_pool();
+            assert!(
+                (pool.slots[0].mtp_accept_ema - 0.20).abs() < 1e-6,
+                "cold slot mtp_accept_ema must start conservative at 0.20, got {}",
+                pool.slots[0].mtp_accept_ema
+            );
+            pool.slots[0].mtp_accept_ema = 0.85;
+            pool.slots[0].reset();
+            assert!(
+                (pool.slots[0].mtp_accept_ema - 0.20).abs() < 1e-6,
+                "slot.reset() must restore conservative mtp_accept_ema = 0.20"
+            );
+
+            if model.has_gpu_stream() {
+                let (tx, _rx) = std::sync::mpsc::sync_channel(64);
+                let _ = model.install_auto_mtp_capture(tx);
+                let pat_a: Vec<bool> = (0..24).map(|_| model.auto_mtp_capture_decide(0)).collect();
+                model.reset_auto_mtp_capture_state();
+                let pat_b: Vec<bool> = (0..24).map(|_| model.auto_mtp_capture_decide(0)).collect();
+                assert_eq!(
+                    pat_a, pat_b,
+                    "reset_auto_mtp_capture_state must produce identical TopK(32)/Argmax burst schedule across promotion gate arms"
+                );
+
+                let mut greedy = crate::sampler::SamplingParams::default();
+                greedy.temperature = 0.0;
+                let prompt = vec![0u32, 2, 3, 4, 5];
+
+                model.reset_auto_mtp_capture_state();
+                let (s0, _, _) = pool.acquire_slot(&[]).unwrap();
+                pool.slots[s0].reset();
+                model.sync_gpu_slot_after_acquire(&pool.slots[s0], 0);
+                let (f0, _) = model.eval_tokens_prefill(&mut pool.slots[s0], &prompt, false, false);
+                let mut raw = vec![f0.unwrap_or(0)];
+                let mut cur = raw[0];
+                let mut smp0 = crate::sampler::Sampler::new(1);
+                while raw.len() < 24 {
+                    let (_, _, toks) = model
+                        .gpu_auto_mtp_step_with_sampler(&mut pool.slots[s0], cur, 2, &mut smp0, &prompt, &greedy)
+                        .unwrap();
+                    for &tk in &toks {
+                        if raw.len() >= 24 {
+                            break;
+                        }
+                        raw.push(tk);
+                        cur = tk;
+                    }
+                }
+                pool.release_slot(s0);
+
+                // Mount completely untrained sidecar and run with live capture interleaving TopK(32) & Argmax!
+                model.hot_swap_dense_auto_mtp(&init_p).unwrap();
+                model.reset_auto_mtp_capture_state();
+                let (s1, _, _) = pool.acquire_slot(&[]).unwrap();
+                pool.slots[s1].reset();
+                model.sync_gpu_slot_after_acquire(&pool.slots[s1], 0);
+                let (f1, _) = model.eval_tokens_prefill(&mut pool.slots[s1], &prompt, false, false);
+                let mut cand = vec![f1.unwrap_or(0)];
+                cur = cand[0];
+                let mut smp1 = crate::sampler::Sampler::new(1);
+                let mut total_prop = 0usize;
+                while cand.len() < 24 {
+                    let (prop, _acc, toks) = model
+                        .gpu_auto_mtp_step_with_sampler(&mut pool.slots[s1], cur, 2, &mut smp1, &prompt, &greedy)
+                        .unwrap();
+                    assert!(
+                        prop <= 1,
+                        "cold untrained sidecar must not flood depth-2 or width-2 runner-up drafts (got prop={prop})"
+                    );
+                    total_prop += prop;
+                    for &tk in &toks {
+                        if cand.len() >= 24 {
+                            break;
+                        }
+                        cand.push(tk);
+                        cur = tk;
+                    }
+                }
+                assert_eq!(cand, raw, "cold sidecar with live TopK(32)/Argmax capture must preserve 100% greedy parity");
+                assert!(
+                    total_prop < 23,
+                    "cold untrained sidecar must throttle low-confidence/duty-cycled proposals (total_prop={total_prop} across 23 decode tokens)"
+                );
             }
         });
         let _ = std::fs::remove_dir_all(&dir);
