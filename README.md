@@ -104,6 +104,7 @@ Measured on the same machines this project actually runs on. Conditions differ b
 | Glimmer 30B decode (2× RTX 2080 Ti, TP=2) | llama-server baseline `26-32 tok/s` | **`84.98 tok/s`** (`v0.9.0` DFlash2, ctx `262144`, temp `0`) | `2.66-3.27x` vs baseline |
 | Cold load (early ROCm) | — | `36.2 s` → `12.2 s` | Early Ferrum versions, same machine |
 | Prefix reuse (lab) | — | 6,638-token prompt: first prefill `32.1 s` → repeat call `0.21 s` (6,637 tokens reused from cache) | `v0.12.0` release-note measurement |
+| Slot count changes | Fixed by the startup flag; changing it means restarting llama-server | **Zero-downtime hot-swap** since `v0.27.0`: `POST /slots/resize`, auto-burst under load, busy slots reclaimed by draining (`v0.27.1` fixed draining telemetry) | Grow slots for parallel work, shrink for single-stream speed — no restart. Idle burst slots return to baseline automatically |
 
 Beyond decode speed, the structural difference is scope: Ferrum is a zero-crate Rust single binary (`8.22 MB`) with the agent harness, Studio TUI, OTA updates, and the auto-MTP self-training loop built in. llama.cpp is an inference engine; it has no equivalent self-improving draft loop, so a Dense model without a native MTP head stays without speculative decode there.
 
