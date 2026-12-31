@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.10.0-f59e0b?style=flat-square" alt="Version 0.10.0"/>
+  <img src="https://img.shields.io/badge/version-0.31.0--main-f59e0b?style=flat-square" alt="Version 0.31.0 (main, unreleased)"/>
   <img src="https://img.shields.io/badge/Rust-std_only_(0_crates)-0f172a?style=flat-square&logo=rust&logoColor=f8fafc" alt="Rust std only"/>
   <img src="https://img.shields.io/badge/binary-3.26_MB-16a34a?style=flat-square" alt="3.26 MB single binary"/>
   <img src="https://img.shields.io/badge/TUI_RSS-6.32_MB-0ea5e9?style=flat-square" alt="6.32 MB TUI RSS"/>
@@ -17,6 +17,7 @@
   <a href="#benchmarks--comparison">Benchmarks</a> ·
   <a href="#how-is-a-326-mb-binary-this-fast">Why So Fast?</a> ·
   <a href="#quick-start">Quick Start</a> ·
+  <a href="#post-hoc-densemtp-grafting---auto-mtp">auto-MTP</a> ·
   <a href="#internal-architecture">Architecture</a> ·
   <a href="#agent-loop--built-in-tools">Tools</a> ·
   <a href="#configuration">Config</a>
@@ -47,6 +48,20 @@ Most local agent setups glue a multi-GB inference stack to an external Python/No
 ---
 
 ## Benchmarks & Comparison
+
+### Latest measured results (2026-12-31, separated by version and condition)
+
+These are the newest observations. They were **not** all measured under the same conditions, so do not compare rows across versions as if they were one benchmark. Older tables below keep their own version and flags.
+
+| What | Version / condition | Result | Status |
+| :--- | :--- | :--- | :--- |
+| PC Qwen4 decode, observed during real work | `v0.30.0`, ctx `49152`, 1 slot, 2026-12-31 | **`139.2 tok/s`** (vs `124.4 tok/s` observed on `v0.27.1`) | Observation, not a controlled A/B |
+| Lab Qwen4 decode | `v0.26.1` release-note measurement, ctx `65536`, 3 slots, `q4_rot` KV, MTP draft n-max `2` | **avg `135.0 tok/s`** (code `144.7`, English prose `141.7`, Korean prose `134.7`), up from avg `80.4` | Release-note measurement |
+| Muse Glimmer 30B Dense auto-MTP sidecar | Early trained sidecar, smoke training (160 steps) | Base `44.64 tok/s`, sidecar `41.01 tok/s` (**`0.919x`**); acceptance `2.31%` → `15.73%` | **Below the promotion gate — not mounted.** Break-even acceptance is roughly `50-65%+`, which needs on the order of `100k-300k` training tokens |
+| Auto-MTP daemon loop on CPU | Qwen3VL-2B, CPU backend (lab, separate port) | Self-play filled the replay ring `0` → `733` samples; gate A/B incumbent `14.51` vs candidate `14.33 tok/s`, speedup `0.988` → **rejected**; trainer `1522 ms/step` | CPU numbers — **not comparable** to GPU ms/step |
+| Trainer structure (GPU-resident AdamW + batched fwd/bwd) | Micro-batch `16`, by construction | Launches + syncs per step ~`576` → ~`38`; GEMM weight traffic ~`16x` lower | Structural count. **GPU ms/step is not measured yet** (waiting for a lab maintenance window) |
+
+> **Honest status:** `v0.31.0` and the GPU-resident AdamW commits are on `main`, but the tag, release, and OTA rollout are **on hold until GPU measurement**; lab serving is still `v0.30.0`. Neither `100+ tok/s` on Glimmer nor `0.1-0.2 s/step` training is guaranteed — both need large-scale distillation past break-even acceptance plus a faster Dense baseline.
 
 ### 1. Single-GPU ROCm Inference Speed (`Qwen4-35B-A3B-UD-IQ4_XS`)
 
@@ -83,9 +98,9 @@ Measured on `2× NVIDIA GeForce RTX 2080 Ti 11 GB (sm_75, 68 SMs/GPU, asymmetric
   <img src="assets/codesign-timeline.svg" alt="40-Step KV Cache Stability and Zero-Timeout Async Background Handoff" width="880"/>
 </p>
 
-### 4. Architecture Stack & Harness Evolution (`Early Prototype` → `Ferrum v0.10.0`)
+### 4. Architecture Stack & Harness Evolution (`Early Prototype` → `Ferrum v0.31.0` on main)
 
-| Dimension | Typical Local Stack / Early Prototype | **Ferrum `v0.10.0`** |
+| Dimension | Typical Local Stack / Early Prototype | **Ferrum `v0.31.0` (main)** |
 | :--- | :--- | :--- |
 | **External dependencies** | Dozens–hundreds of npm/pip/Cargo packages | **0 crates / 0 pip packages** (`std` + Python stdlib) |
 | **Binary / runtime footprint** | Hundreds of MB – multi-GB stack | **`3.26 MB`** single stripped binary (engine + harness + shell + TUI + installer) |
@@ -98,6 +113,7 @@ Measured on `2× NVIDIA GeForce RTX 2080 Ti 11 GB (sm_75, 68 SMs/GPU, asymmetric
 | **Execution & async jobs** | Fragile quoting; long runs die on timeout | Built-in **`lsh` (`ferrum sh`)**, **auto-background on soft timeout**, reactive `[Background Task Completed]`, `bg_process wait_any` |
 | **Remote SSH dev workflow** | One-shot SSH handshake (**`217.8 ms`** avg/call) | Pure-Rust **`SshMultiplexer`** (**`0.44 ms` warm**, **`495×`** faster) + `fast_index.rs` Bloom filter & `remote.primary` |
 | **Quality & self-improvement** | Single-pass answer, no verification gate | `todo`+`note` ledger, `head:`/`verify:` gate, `fact_log` critic, `adversarial_probe`, UCB1 + MemRL + RSI (`--evolve`) |
+| **MTP for Dense models** | No native MTP head, no speculative decode | **Post-hoc auto-MTP grafting**: live capture + self-play + gated promotion; slower sidecars are refused (Glimmer has not passed yet) |
 | **Live dashboard RSS** | Python ANSI TUI (`60.7 MB`) | Pure-Rust 4-tab **`ferrum tui`** (**`6.32 MB` WS / `1.37 MB` private**, **`9.6×`** lighter) |
 
 ---
@@ -192,6 +208,46 @@ Loopback control endpoints: `GET /ota/status`, `POST /ota/check`, `POST /ota/rei
 
 ---
 
+## Post-hoc Dense→MTP Grafting (`--auto-mtp`)
+
+Dense models without a native MTP head can grow one after the fact. `v0.30.0` added the 4-tier grafting sidecar (`auto_mtp_v1` GGUF) and cooperative suffix drafting; `v0.31.0` closed the loop so a single server command captures, self-plays, trains, and only mounts a sidecar that measurably wins:
+
+```bash
+# Dense model only (MoE models use their native MTP/DFlash paths instead)
+ferrum serve -m /path/to/dense-model.gguf --auto-mtp --auto-mtp-dir ./auto-mtp
+# Optional: --auto-mtp-ring-mb N caps the FRMT replay ring size
+```
+
+How the loop runs, with no offline preparation required:
+
+1. **Live capture.** Decode steps pair committed 3-tap hidden rows with top-32 teacher rows (same `taps(p) + logits(p+1)` rule and ring format as offline `extract`) and send them over a bounded, non-blocking channel to the `replay.frmt` ring. Capture runs in duty-cycled bursts (default 16-step bursts with cooldown); a full channel drops samples and counts the drops instead of stalling traffic.
+2. **Idle self-play.** When the ring is below target and the server has been idle for 3s+, 300 built-in seeds generate 48-token chunks in rotation to fill the ring, yielding between chunks when traffic arrives. The daemon no longer sits in `waiting_samples` forever. (On CPU-only serving, live capture is unavailable and self-play extraction fills the ring instead.)
+3. **Suffix-only start.** The untrained `gen_000_init.gguf` is a training seed only and is **never mounted**. Serving starts with the CPU `SuffixCoopDrafter`, and after a restart only a previously gate-promoted incumbent is auto-mounted.
+4. **Gated promotion.** A trained candidate must beat the incumbent (or suffix-only) in a 4-prompt greedy A/B: measured speedup **>= 1.03x**, per-prompt regression **>= 0.92x**, greedy parity, UTF-8 integrity, and an active draft (tok/step > 1.05). Failure rolls back to the incumbent; a slower sidecar never stays mounted.
+5. **Training.** Cycles accumulate (default 64 steps x batch 16 = 1024 sample-tokens per cycle) across idle time, so 100k-300k-token distillation is reachable without one huge blocking run. Large linear parameters keep FP32 master weights, anchor, `m`/`v`, and grads GPU-resident within a free-VRAM budget (minus a 768 MiB reserve; ~20 B/param), and the AdamW kernel rewrites the FP16 mirror in the same pass — resident parameters skip the per-step grad D2H + CPU AdamW + FP16 H2D + sync. Parameters that do not fit keep the CPU optimizer. Forward/backward run stage-wise over a micro-batch (default 16).
+
+Offline commands remain available for controlled runs:
+
+```bash
+ferrum auto-mtp init    -m dense.gguf -o sidecar.gguf [--ffn-ratio 0.375]
+ferrum auto-mtp extract -m dense.gguf --ring replay.frmt [--max-prompts N] [--max-tokens N]
+ferrum auto-mtp train   -m dense.gguf --in sidecar.gguf --ring replay.frmt -o out.gguf [--steps N] [--batch N]
+ferrum auto-mtp bench   -m dense.gguf --mtp-patch out.gguf [--min-speedup 1.03] [--json]
+```
+
+| Environment variable | Default | Meaning |
+| :--- | :--- | :--- |
+| `FERRUM_AUTO_MTP_CAPTURE_DUTY` | `16` | Live-capture duty denominator (`0` disables live capture; self-play still captures) |
+| `FERRUM_AUTO_MTP_TRAIN_STEPS` | `64` | Training steps per daemon cycle |
+| `FERRUM_AUTO_MTP_TRAIN_SAMPLES` | `4096` | Sample pool size per cycle (clamped `64..32768`) |
+| `FERRUM_AUTO_MTP_MICRO_BATCH` | `16` | Micro-batch rows for batched fwd/bwd (clamped `1..64`) |
+| `FERRUM_AUTO_MTP_GPU_ADAMW` | on | `0`/`false`/`off` opts out of GPU-resident AdamW |
+| `FERRUM_AUTO_MTP_RESIDENT_MB` | free VRAM - 768 MiB | Budget cap for GPU-resident optimizer state |
+
+Status (capture/drop counts, self-play position, gate result and speedup, trainer ms/step) is exposed in the server status/metrics. See the honest-status note in [Benchmarks](#benchmarks--comparison): the Glimmer sidecar has not passed the gate yet, and GPU training step time is still unmeasured.
+
+---
+
 ## Internal Architecture
 
 ```mermaid
@@ -252,31 +308,35 @@ flowchart TB
 
 | Layer | File | Lines | Responsibility |
 | :--- | :--- | ---: | :--- |
-| **Inference Core** | `rust_backend/src/main.rs` | 506 | CLI router (`serve`, `agent`, `tui`, `sh`, `bench`, `install`, `uninstall`, `run`) |
-| | `rust_backend/src/server.rs` | 1,863 | Multi-threaded HTTP/1.1 + SSE server, BPE prefix cache, `/v1/agent/*`, `/ui`, `ferrum:*` `/metrics` |
-| | `rust_backend/src/model.rs` | 4,353 | Multi-shard GGUF graph loader, priority tiering, `qwen4exp`/`muse-glimmer`/`qwen3`/`llama` forward & DFlash2 tree step |
-| | `rust_backend/src/gguf.rs` | 587 | GGUF v2/v3 parser & mmap multi-shard loader |
-| | `rust_backend/src/kv_cache.rs` | 803 | Per-layer `KvPool`, `SlotRole` isolation, Ring-Buffer SWA, Q8_0/F16 KV & recurrent checkpoints |
-| | `rust_backend/src/quant.rs` | 1,058 | Dequantization & dot products for 11 GGUF quant types |
-| | `rust_backend/src/sampler.rs` | 883 | `O(V)` / on-GPU Top-K, stochastic DFlash2 & Dirac residual tree verify, sampler-level `ThinkingGuard` |
-| | `rust_backend/src/tokenizer.rs` | 594 | Exact Qwen4 `tiktoken` BPE, SentencePiece, UTF-16 surrogates, special-token boundaries |
-| | `rust_backend/src/chat.rs` | 1,530 | Single-block Qwen4 XML & Muse Glimmer ATEM chat templates + real-time SSE splitter |
-| **GPU & Hybrid** | `rust_backend/src/gpu_stream.rs` | 13,635 | Shared single/dual-GPU (`TP=2`/`PP=2`) stream engine for `qwen4exp` & `muse-glimmer` (CUDA `dp4a`/LDS `Q4_K`, fused `qkvg` & `split-K` GQA, ROCm `sudot4`, zero-DMA `vec4` BF16 `TP=2` AR, GPU DFlash2 tree speculative decode & 1-launch KV compact, QSA, SWA ring KV, MTP & N-gram) |
-| | `rust_backend/src/backend_cuda.rs` | 1,813 | Dynamic `nvcuda` + `nvrtc`/`nvcc` JIT driver (Windows/Linux/WSL2, zero-copy mapped overflow) |
-| | `rust_backend/src/backend_rocm.rs` | 1,396 | Dynamic `amdhip64` + `hiprtc` wave-per-row GEMV JIT with `.hsaco` disk cache |
-| | `rust_backend/src/backend_vulkan.rs` | 1,025 | Dynamic Vulkan 1.2/1.3 compute backend (zero `glslc`/`shaderc`) |
-| | `rust_backend/src/spirv.rs` | 860 | Runtime in-memory SPIR-V 1.3 bytecode emitter for all 11 quant types |
-| | `rust_backend/src/backend_cpu.rs` | 491 | AVX2+FMA CPU threadpool (`IQ4_NL`/`IQ4_XS` 32-way LUT, K-quants, DeltaNet) |
-| | `rust_backend/src/hybrid.rs` | 508 | Simultaneous GPU+CPU row/MoE split & automatic ROCm-vs-Vulkan `IQ4_XS` shootout |
-| **Agent Harness** | `rust_backend/src/agent.rs` | 8,588 | Full loop: ledger, `ThinkRouter`, masking/compaction, auto-BG wakeup, gate, critic, RL/RSI, MCP/A2A |
-| | `rust_backend/src/agent_tools.rs` | 1,636 | Sandboxed FS, SSH, SSRF-guarded HTTP, archives, data query, BM25 memory, Keep-Alive client |
-| | `rust_backend/src/llm_shell.rs` | 2,167 | Stateful cross-platform `lsh` (`ferrum sh`), 18 zero-spawn POSIX built-ins, condenser, spill logs |
-| | `rust_backend/src/fast_index.rs` | 630 | In-memory + disk-cached 2048-bit trigram Bloom filter, literal grep, `repo_map`, `symbol_impact` |
-| | `rust_backend/src/ssh_mux.rs` | 1,254 | Persistent framed SSH multiplexer pool (`0.44 ms` warm RTT, auto-BG, EOF recovery) |
-| | `rust_backend/src/tui.rs` | 3,248 | Full 4-tab, 8-panel `FERRUM · STUDIO` ANSI dashboard (CJK width, log tail, `6.32 MB` WS) |
-| | `rust_backend/src/installer.rs` | 815 | Interactive & CLI installer/uninstaller (`full` vs `backend`, port check, CSPRNG API keys) |
-| | `rust_backend/src/ota.rs` | 2,890 | Release-based OTA: GitHub release polling, `SHA256SUMS` + `--version` verification, rename-swap with rollback, request-holding gateway, socket-handoff self-upgrade |
-| | `rust_backend/src/os.rs` | 1,589 | Headless flags, mmap, CSPRNG, UTF-8 console VT, zero-subprocess Windows PDH & Unix `/proc` telemetry |
+| **Inference Core** | `rust_backend/src/main.rs` | 1,118 | CLI router (`serve`, `agent`, `auto-mtp`, `tui`, `sh`, `bench`, `install`, `uninstall`, `run`) |
+| | `rust_backend/src/server.rs` | 5,560 | Multi-threaded HTTP/1.1 + SSE server, BPE prefix cache, `/v1/agent/*`, `/ui`, `ferrum:*` `/metrics` |
+| | `rust_backend/src/model.rs` | 9,844 | Multi-shard GGUF graph loader, priority tiering, `qwen4exp`/`muse-glimmer`/`qwen3`/`llama` forward & DFlash2 tree step |
+| | `rust_backend/src/gguf.rs` | 722 | GGUF v2/v3 parser & mmap multi-shard loader |
+| | `rust_backend/src/kv_cache.rs` | 1,608 | Per-layer `KvPool`, `SlotRole` isolation, Ring-Buffer SWA, Q8_0/F16 KV & recurrent checkpoints |
+| | `rust_backend/src/quant.rs` | 1,650 | Dequantization & dot products for 11 GGUF quant types |
+| | `rust_backend/src/sampler.rs` | 932 | `O(V)` / on-GPU Top-K, stochastic DFlash2 & Dirac residual tree verify, sampler-level `ThinkingGuard` |
+| | `rust_backend/src/tokenizer.rs` | 792 | Exact Qwen4 `tiktoken` BPE, SentencePiece, UTF-16 surrogates, special-token boundaries |
+| | `rust_backend/src/chat.rs` | 2,285 | Single-block Qwen4 XML & Muse Glimmer ATEM chat templates + real-time SSE splitter |
+| **Auto-MTP** | `rust_backend/src/auto_mtp.rs` | 1,034 | `auto_mtp_v1` sidecar config/weights, scaffold, CPU reference forward, `SuffixCoopDrafter` |
+| | `rust_backend/src/auto_mtp_daemon.rs` | 501 | Capture pairing, 300-seed self-play, promotion gate judging, persisted incumbent state |
+| | `rust_backend/src/auto_mtp_train.rs` | 4,630 | Hybrid CPU/GPU trainer: GPU-resident AdamW, stage-wise micro-batched fwd/bwd, offline `init/extract/train/bench` CLI |
+| | `rust_backend/src/tiered_store.rs` | 983 | FRMT v1 mmap replay ring and tiered RAM/SSD budget planning |
+| **GPU & Hybrid** | `rust_backend/src/gpu_stream.rs` | 39,046 | Shared single/dual-GPU (`TP=2`/`PP=2`) stream engine for `qwen4exp` & `muse-glimmer` (CUDA `dp4a`/LDS `Q4_K`, fused `qkvg` & `split-K` GQA, ROCm `sudot4`, zero-DMA `vec4` BF16 `TP=2` AR, GPU DFlash2 tree speculative decode & 1-launch KV compact, QSA, SWA ring KV, MTP & N-gram) |
+| | `rust_backend/src/backend_cuda.rs` | 2,254 | Dynamic `nvcuda` + `nvrtc`/`nvcc` JIT driver (Windows/Linux/WSL2, zero-copy mapped overflow) |
+| | `rust_backend/src/backend_rocm.rs` | 1,749 | Dynamic `amdhip64` + `hiprtc` wave-per-row GEMV JIT with `.hsaco` disk cache |
+| | `rust_backend/src/backend_vulkan.rs` | 1,087 | Dynamic Vulkan 1.2/1.3 compute backend (zero `glslc`/`shaderc`) |
+| | `rust_backend/src/spirv.rs` | 927 | Runtime in-memory SPIR-V 1.3 bytecode emitter for all 11 quant types |
+| | `rust_backend/src/backend_cpu.rs` | 590 | AVX2+FMA CPU threadpool (`IQ4_NL`/`IQ4_XS` 32-way LUT, K-quants, DeltaNet) |
+| | `rust_backend/src/hybrid.rs` | 1,111 | Simultaneous GPU+CPU row/MoE split & automatic ROCm-vs-Vulkan `IQ4_XS` shootout |
+| **Agent Harness** | `rust_backend/src/agent.rs` | 10,157 | Full loop: ledger, `ThinkRouter`, masking/compaction, auto-BG wakeup, gate, critic, RL/RSI, MCP/A2A |
+| | `rust_backend/src/agent_tools.rs` | 1,823 | Sandboxed FS, SSH, SSRF-guarded HTTP, archives, data query, BM25 memory, Keep-Alive client |
+| | `rust_backend/src/llm_shell.rs` | 2,251 | Stateful cross-platform `lsh` (`ferrum sh`), 18 zero-spawn POSIX built-ins, condenser, spill logs |
+| | `rust_backend/src/fast_index.rs` | 670 | In-memory + disk-cached 2048-bit trigram Bloom filter, literal grep, `repo_map`, `symbol_impact` |
+| | `rust_backend/src/ssh_mux.rs` | 1,299 | Persistent framed SSH multiplexer pool (`0.44 ms` warm RTT, auto-BG, EOF recovery) |
+| | `rust_backend/src/tui.rs` | 3,879 | Full 4-tab, 8-panel `FERRUM · STUDIO` ANSI dashboard (CJK width, log tail, `6.32 MB` WS) |
+| | `rust_backend/src/installer.rs` | 862 | Interactive & CLI installer/uninstaller (`full` vs `backend`, port check, CSPRNG API keys) |
+| | `rust_backend/src/ota.rs` | 5,130 | Release-based OTA: GitHub release polling, `SHA256SUMS` + `--version` verification, rename-swap with rollback, request-holding gateway, socket-handoff self-upgrade |
+| | `rust_backend/src/os.rs` | 2,203 | Headless flags, mmap, CSPRNG, UTF-8 console VT, zero-subprocess Windows PDH & Unix `/proc` telemetry |
 | **Companions** | `harness.py` / `harness_ui.py` | 12.2K / 4.6K | Optional Python 3.10+ stdlib-only harness, 4-tab SVG Web GUI & ANSI TUI |
 | | `native/qh_fast.c` / `.rs` | 1.1K / 0.8K | On-demand zero-dependency trigram Bloom filter + symbol table accelerator |
 
@@ -387,8 +447,8 @@ answer, summary = harness.run_agent(
 ## Testing
 
 ```bash
-# Pure-Rust unit, GPU, HTTP, agent, SSH mux, async BG, TUI & installer suite (40 tests, 0 warnings)
-cargo test --release --manifest-path rust_backend/Cargo.toml
+# Pure-Rust unit, GPU, HTTP, agent, SSH mux, async BG, TUI & installer suite (215 passed, 0 failed, 2 ignored — `cargo test --offline`)
+cargo test --offline --manifest-path rust_backend/Cargo.toml
 
 # Python stdlib-only suite (60 tests: E2E mock server, MCP, A2A, browser, TUI/GUI, leak & dep audits)
 python -m unittest discover -s tests -v

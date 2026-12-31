@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.10.0-f59e0b?style=flat-square" alt="Version 0.10.0"/>
+  <img src="https://img.shields.io/badge/version-0.31.0--main-f59e0b?style=flat-square" alt="Version 0.31.0 (main, unreleased)"/>
   <img src="https://img.shields.io/badge/Rust-std_only_(0_crates)-0f172a?style=flat-square&logo=rust&logoColor=f8fafc" alt="Rust std only"/>
   <img src="https://img.shields.io/badge/binary-3.26_MB-16a34a?style=flat-square" alt="3.26 MB single binary"/>
   <img src="https://img.shields.io/badge/TUI_RSS-6.32_MB-0ea5e9?style=flat-square" alt="6.32 MB TUI RSS"/>
@@ -17,6 +17,7 @@
   <a href="#벤치마크-및-비교-결과">성능 그래프</a> ·
   <a href="#왜-326-mb-무의존성-단일-바이너리가-더-빠를까">왜 빠른가?</a> ·
   <a href="#빠른-시작">빠른 시작</a> ·
+  <a href="#사후-densemtp-이식---auto-mtp">auto-MTP</a> ·
   <a href="#내부-구조">내부 구조</a> ·
   <a href="#에이전트-루프-및-내장-도구">도구</a> ·
   <a href="#설정">설정</a>
@@ -47,6 +48,20 @@
 ---
 
 ## 벤치마크 및 비교 결과
+
+### 최신 실측 (2026-12-31, 버전·조건별로 분리)
+
+아래는 가장 최근 관측입니다. 전부 같은 조건에서 잰 값이 아니므로, 버전이 다른 행을 하나의 벤치처럼 비교하지 마세요. 아래쪽 옛 표는 각자의 버전과 플래그를 그대로 유지합니다.
+
+| 항목 | 버전 / 조건 | 결과 | 상태 |
+| :--- | :--- | :--- | :--- |
+| PC Qwen4 디코드, 실작업 중 관측 | `v0.30.0`, ctx `49152`, 슬롯 1, 2026-12-31 | **`139.2 tok/s`** (`v0.27.1` 관측 `124.4 tok/s` 대비) | 통제된 A/B가 아닌 관측값 |
+| lab Qwen4 디코드 | `v0.26.1` 릴리즈 노트 실측, ctx `65536`, 슬롯 3, `q4_rot` KV, MTP draft n-max `2` | **평균 `135.0 tok/s`** (코드 `144.7`, 영문 산문 `141.7`, 한국어 산문 `134.7`), 이전 평균 `80.4`에서 상승 | 릴리즈 노트 실측 |
+| Muse Glimmer 30B Dense auto-MTP 사이드카 | 초기 학습 사이드카, 스모크 학습(160스텝) | 원본 `44.64 tok/s`, 사이드카 `41.01 tok/s` (**`0.919배`**); 수락률 `2.31%` → `15.73%` | **승격 게이트 미통과 — 마운트되지 않음.** 손익분기 수락률은 대략 `50~65%+`로, 10만~30만 토큰 규모 학습이 필요 |
+| CPU에서 auto-MTP 데몬 루프 | Qwen3VL-2B, CPU 백엔드(lab, 별도 포트) | self-play로 replay 링 `0` → `733` 샘플; 게이트 A/B incumbent `14.51` vs 후보 `14.33 tok/s`, speedup `0.988` → **거부**; 트레이너 `1522 ms/step` | CPU 수치 — GPU ms/step과 **비교 불가** |
+| 트레이너 구조 (GPU 상주 AdamW + 배치 fwd/bwd) | 마이크로배치 `16`, 구조상 수치 | 스텝당 런치+sync 약 `576` → 약 `38`회; GEMM 가중치 트래픽 약 `16배` 절감 | 구조 수치. **GPU ms/step은 아직 미실측** (lab 유지보수 창 대기) |
+
+> **정직한 상태:** `v0.31.0`과 GPU 상주 AdamW 커밋은 `main`에 있지만, 태그·릴리즈·OTA 배포는 **GPU 실측 전까지 보류** 중이고 lab 서빙은 아직 `v0.30.0`입니다. Glimmer `100+ tok/s`도, 학습 `0.1~0.2초/step`도 보장되지 않습니다. 둘 다 손익분기를 넘는 대량 증류와 Dense 본체 베이스라인 상향이 함께 필요합니다.
 
 ### 1. 단일 GPU ROCm 추론 속도 (`Qwen4-35B-A3B-UD-IQ4_XS`)
 
@@ -83,9 +98,9 @@
   <img src="assets/codesign-timeline.ko.svg" alt="40스텝 KV 캐시 유지율 및 무타임아웃 비동기 백그라운드 전환 타임라인" width="880"/>
 </p>
 
-### 4. 아키텍처 스택 & 하네스 진화 (초기 프로토타입 → `Ferrum v0.10.0`)
+### 4. 아키텍처 스택 & 하네스 진화 (초기 프로토타입 → `Ferrum v0.31.0` main)
 
-| 항목 | 일반 로컬 구성 / 초기 프로토타입 | **Ferrum `v0.10.0`** |
+| 항목 | 일반 로컬 구성 / 초기 프로토타입 | **Ferrum `v0.31.0` (main)** |
 | :--- | :--- | :--- |
 | **외부 의존성** | npm / pip / Cargo 패키지 수십~수백 개 | **0 크레이트 / 0 pip 패키지** (`std` + Python 표준 라이브러리) |
 | **바이너리/배포 크기** | 수백 MB ~ 수 GB 분리 스택 | **`3.26 MB`** 단일 바이너리 (엔진 + 하네스 + 쉘 + TUI + 인스톨러) |
@@ -98,6 +113,7 @@
 | **쉘 및 비동기 실행** | 쿼팅 깨짐·긴 명령 타임아웃 에러 중단 | 내장 **`lsh`(`ferrum sh`)**, **소프트 타임아웃 자동 백그라운드 전환**, `[Background Task Completed]` 자동 주입, `wait_any` |
 | **원격 SSH 병목** | 단발 SSH 핸드셰이크 (평균 **`217.8 ms`**) | 순수 Rust **`SshMultiplexer`** (**`0.44 ms` 웜**, **`495배`** 가속) + `fast_index.rs` 블룸 필터 & `remote.primary` |
 | **품질 & 자기 개선** | 단일 패스 답변, 검증 게이트 없음 | `todo`+`note` 원장, `head:`/`verify:` 게이트, `fact_log` 비평가, `adversarial_probe`, UCB1 + MemRL + RSI(`--evolve`) |
+| **Dense 모델 MTP** | 네이티브 MTP 헤드 없으면 투기 디코딩 불가 | **사후 이식 auto-MTP**: 실시간 포집 + self-play + 게이트 승격, 느린 사이드카는 마운트 거부 (Glimmer는 아직 게이트 미통과) |
 | **실시간 대시보드 RSS** | Python ANSI TUI (`60.7 MB`) | 순수 Rust 4탭 **`ferrum tui`** (**`6.32 MB` WS / `1.37 MB` private**, **`9.6배`** 경량화) |
 
 ---
@@ -192,6 +208,46 @@ ferrum ota status -c ota.json                   # 상태 파일 + 게이트웨�
 
 ---
 
+## 사후 Dense→MTP 이식 (`--auto-mtp`)
+
+네이티브 MTP 헤드가 없는 Dense 모델에 사후로 MTP를 붙입니다. `v0.30.0`에서 4-tier 이식 사이드카(`auto_mtp_v1` GGUF)와 협력형 suffix 드래프팅이 들어왔고, `v0.31.0`에서 서버 명령 하나로 포집→self-play→학습→게이트 승격까지 도는 닫힌 루프가 됐습니다. 실제로 이긴 사이드카만 마운트됩니다.
+
+```bash
+# Dense 모델 전용 (MoE 모델은 네이티브 MTP/DFlash 경로 사용)
+ferrum serve -m /path/to/dense-model.gguf --auto-mtp --auto-mtp-dir ./auto-mtp
+# 선택: --auto-mtp-ring-mb N 으로 FRMT replay 링 크기 상한 지정
+```
+
+오프라인 준비 없이 루프가 도는 방식:
+
+1. **실시간 포집.** 디코드 스텝이 커밋된 3-tap 히든 행과 top-32 teacher 행을 짝지어(오프라인 `extract`와 같은 `taps(p) + logits(p+1)` 규칙·링 포맷) bounded 비차단 채널로 `replay.frmt` 링에 보냅니다. 포집은 duty cycle 버스트(기본 16스텝 버스트 후 쿨다운)로 돌고, 채널이 차면 트래픽을 막는 대신 샘플을 버리고 드롭 카운트만 올립니다.
+2. **유휴 self-play.** 링이 목표 미만이고 3초 이상 유휴이면 내장 300시드가 48토큰 청크를 번갈아 생성해 링을 채우고, 트래픽이 오면 청크 사이에서 양보합니다. 더 이상 `waiting_samples`에 고착되지 않습니다. (CPU 전용 서빙에서는 라이브 포집이 안 돼 self-play extract가 대신 링을 채웁니다.)
+3. **suffix-only 시작.** 미학습 `gen_000_init.gguf`는 학습 시드로만 쓰고 **절대 마운트하지 않습니다.** 초기 서빙은 CPU `SuffixCoopDrafter`만으로 돌고, 재시작 시에도 게이트를 통과해 기록된 incumbent만 자동 마운트됩니다.
+4. **게이트 승격.** 학습 후보는 incumbent(없으면 suffix-only) 대비 4프롬프트 greedy A/B에서 실측 speedup **1.03배 이상**, 프롬프트별 회귀 **0.92배 이상**, greedy 패리티, UTF-8 무결성, draft 활성(tok/step > 1.05)을 모두 통과해야 마운트됩니다. 실패하면 incumbent로 롤백하고, 느린 사이드카는 서빙에 남지 않습니다.
+5. **학습.** 사이클이 누적됩니다(기본 64스텝 × 배치 16 = 사이클당 1024 샘플-토큰). 유휴 시간에 걸쳐 10만~30만 토큰 규모 증류에 닿을 수 있습니다. 큰 선형 파라미터는 여유 VRAM 예산(768 MiB reserve 제외, 약 20 B/param) 안에서 FP32 마스터 가중치·anchor·`m`/`v`·grad를 GPU에 상주시키고, AdamW 커널이 FP16 미러까지 같은 패스에서 갱신합니다. 상주 파라미터는 스텝당 grad D2H + CPU AdamW + FP16 H2D + sync를 건너뜁니다. 예산에 안 들어가는 파라미터만 CPU 옵티마이저를 씁니다. fwd/bwd는 마이크로배치(기본 16) 단위로 단계별 실행됩니다.
+
+통제된 실행을 위한 오프라인 명령도 그대로 있습니다.
+
+```bash
+ferrum auto-mtp init    -m dense.gguf -o sidecar.gguf [--ffn-ratio 0.375]
+ferrum auto-mtp extract -m dense.gguf --ring replay.frmt [--max-prompts N] [--max-tokens N]
+ferrum auto-mtp train   -m dense.gguf --in sidecar.gguf --ring replay.frmt -o out.gguf [--steps N] [--batch N]
+ferrum auto-mtp bench   -m dense.gguf --mtp-patch out.gguf [--min-speedup 1.03] [--json]
+```
+
+| 환경 변수 | 기본값 | 의미 |
+| :--- | :--- | :--- |
+| `FERRUM_AUTO_MTP_CAPTURE_DUTY` | `16` | 라이브 포집 duty 분모 (`0`이면 라이브 포집 끔, self-play 포집은 유지) |
+| `FERRUM_AUTO_MTP_TRAIN_STEPS` | `64` | 데몬 사이클당 학습 스텝 |
+| `FERRUM_AUTO_MTP_TRAIN_SAMPLES` | `4096` | 사이클당 샘플 풀 크기 (`64..32768`로 clamp) |
+| `FERRUM_AUTO_MTP_MICRO_BATCH` | `16` | 배치 fwd/bwd 마이크로배치 행 수 (`1..64`로 clamp) |
+| `FERRUM_AUTO_MTP_GPU_ADAMW` | 켜짐 | `0`/`false`/`off`면 GPU 상주 AdamW 옵트아웃 |
+| `FERRUM_AUTO_MTP_RESIDENT_MB` | 여유 VRAM - 768 MiB | GPU 상주 옵티마이저 상태 예산 상한 |
+
+상태(포집/드롭 카운트, self-play 위치, 게이트 결과와 speedup, 트레이너 ms/step)는 서버 상태/메트릭에 노출됩니다. [벤치마크](#벤치마크-및-비교-결과)의 정직한 상태 표기를 보세요. Glimmer 사이드카는 아직 게이트를 못 넘었고, GPU 학습 step 시간은 아직 미실측입니다.
+
+---
+
 ## 내부 구조
 
 ```mermaid
@@ -252,31 +308,35 @@ flowchart TB
 
 | 계층 | 파일 | 라인 수 | 역할 |
 | :--- | :--- | ---: | :--- |
-| **추론 코어** | `rust_backend/src/main.rs` | 506 | CLI 라우터 (`serve`, `agent`, `tui`, `sh`, `bench`, `install`, `uninstall`, `run`) |
-| | `rust_backend/src/server.rs` | 1,863 | 멀티스레드 HTTP/1.1 + SSE 서버, BPE 프리픽스 캐시, `/v1/agent/*`, `/ui`, `ferrum:*` `/metrics` |
-| | `rust_backend/src/model.rs` | 4,353 | 멀티 샤드 GGUF 로더, 우선순위 티어링, `qwen4exp`/`muse-glimmer`/`qwen3`/`llama` 포워드 및 DFlash2 트리 스텝 |
-| | `rust_backend/src/gguf.rs` | 587 | GGUF v2/v3 파서 및 멀티 샤드 mmap 로더 |
-| | `rust_backend/src/kv_cache.rs` | 803 | 레이어별 `KvPool`, `SlotRole` 격리, 링버퍼 SWA, Q8_0/F16 KV 및 재귀 체크포인트 |
-| | `rust_backend/src/quant.rs` | 1,058 | 11종 GGUF 양자화 포맷 역양자화 및 내적 연산 |
-| | `rust_backend/src/sampler.rs` | 883 | `O(V)` / GPU Top-K, 확률적 DFlash2·Dirac 잔차 트리 검증, 샘플러 레벨 `ThinkingGuard` |
-| | `rust_backend/src/tokenizer.rs` | 594 | Qwen4 `tiktoken` BPE, SentencePiece, UTF-16 서로게이트, 특수 토큰 경계 |
-| | `rust_backend/src/chat.rs` | 1,530 | 단일 블록 Qwen4 XML & Muse Glimmer ATEM 채팅 템플릿 + 실시간 SSE 분리기 |
-| **GPU & 하이브리드** | `rust_backend/src/gpu_stream.rs` | 13,635 | `qwen4exp`·`muse-glimmer` 공용 단일/듀얼 GPU(`TP=2`/`PP=2`) 스트림 엔진 (CUDA `dp4a`·LDS `Q4_K`, 융합 `qkvg`·`split-K` GQA, ROCm `sudot4`, 제로 DMA `vec4` BF16 `TP=2` AR, GPU DFlash2 트리 투기적 디코딩·단일 런치 KV 압축, QSA, SWA 링 KV, MTP·N-gram) |
-| | `rust_backend/src/backend_cuda.rs` | 1,813 | 동적 `nvcuda` + `nvrtc`/`nvcc` JIT 드라이버 (Windows/Linux/WSL2, 제로카피 오버플로) |
-| | `rust_backend/src/backend_rocm.rs` | 1,396 | 동적 `amdhip64` + `hiprtc` 웨이브-행 GEMV JIT 및 `.hsaco` 디스크 캐시 |
-| | `rust_backend/src/backend_vulkan.rs` | 1,025 | 동적 Vulkan 1.2/1.3 컴퓨트 백엔드 (`glslc`/`shaderc` 불필요) |
-| | `rust_backend/src/spirv.rs` | 860 | 11종 양자화용 런타임 메모리 내 SPIR-V 1.3 바이트코드 생성기 |
-| | `rust_backend/src/backend_cpu.rs` | 491 | AVX2+FMA CPU 스레드풀 (`IQ4_NL`/`IQ4_XS` 32-way LUT, K-quant, DeltaNet) |
-| | `rust_backend/src/hybrid.rs` | 508 | GPU+CPU 동시 행/MoE 분할 및 ROCm vs Vulkan `IQ4_XS` 자동 슛아웃 |
-| **에이전트 하네스** | `rust_backend/src/agent.rs` | 8,588 | 전체 루프: 원장, `ThinkRouter`, 마스킹/요약, 자동 BG 수신, 게이트, 비평가, RL/RSI, MCP/A2A |
-| | `rust_backend/src/agent_tools.rs` | 1,636 | 샌드박스 FS, SSH, SSRF 가드 HTTP, 아카이브, 데이터 질의, BM25 기억, Keep-Alive 클라이언트 |
-| | `rust_backend/src/llm_shell.rs` | 2,167 | 상태 유지형 크로스플랫폼 `lsh`(`ferrum sh`), 무스폰 POSIX 내장 18종, 압축기, 스필 로그 |
-| | `rust_backend/src/fast_index.rs` | 630 | 인메모리+디스크 캐시 2048비트 트라이그램 블룸 필터, 리터럴 검색, `repo_map`, `symbol_impact` |
-| | `rust_backend/src/ssh_mux.rs` | 1,254 | 영속 프레이밍 SSH 멀티플렉서 풀 (`0.44 ms` 웜 RTT, 자동 BG, EOF 자동 복구) |
-| | `rust_backend/src/tui.rs` | 3,248 | 4탭 8패널 `FERRUM · STUDIO` 순수 Rust TUI (CJK 폭 정렬, 로그 tail, `6.32 MB` WS) |
-| | `rust_backend/src/installer.rs` | 815 | 대화형·CLI 인스톨러/언인스톨러 (`full` vs `backend`, 포트 점검, CSPRNG API Key) |
-| | `rust_backend/src/ota.rs` | 2,890 | 릴리즈 기반 OTA: GitHub 릴리즈 감시, `SHA256SUMS`·`--version` 검증, 이름 바꾸기 교체·롤백, 요청 대기 게이트웨이, 소켓 인계 자기 업그레이드 |
-| | `rust_backend/src/os.rs` | 1,589 | 헤드리스 플래그, mmap, CSPRNG, UTF-8 콘솔 VT, 서브프로세스 없는 PDH & `/proc` 텔레메트리 |
+| **추론 코어** | `rust_backend/src/main.rs` | 1,118 | CLI 라우터 (`serve`, `agent`, `tui`, `sh`, `bench`, `install`, `uninstall`, `run`) |
+| | `rust_backend/src/server.rs` | 5,560 | 멀티스레드 HTTP/1.1 + SSE 서버, BPE 프리픽스 캐시, `/v1/agent/*`, `/ui`, `ferrum:*` `/metrics` |
+| | `rust_backend/src/model.rs` | 9,844 | 멀티 샤드 GGUF 로더, 우선순위 티어링, `qwen4exp`/`muse-glimmer`/`qwen3`/`llama` 포워드 및 DFlash2 트리 스텝 |
+| | `rust_backend/src/gguf.rs` | 722 | GGUF v2/v3 파서 및 멀티 샤드 mmap 로더 |
+| | `rust_backend/src/kv_cache.rs` | 1,608 | 레이어별 `KvPool`, `SlotRole` 격리, 링버퍼 SWA, Q8_0/F16 KV 및 재귀 체크포인트 |
+| | `rust_backend/src/quant.rs` | 1,650 | 11종 GGUF 양자화 포맷 역양자화 및 내적 연산 |
+| | `rust_backend/src/sampler.rs` | 932 | `O(V)` / GPU Top-K, 확률적 DFlash2·Dirac 잔차 트리 검증, 샘플러 레벨 `ThinkingGuard` |
+| | `rust_backend/src/tokenizer.rs` | 792 | Qwen4 `tiktoken` BPE, SentencePiece, UTF-16 서로게이트, 특수 토큰 경계 |
+| | `rust_backend/src/chat.rs` | 2,285 | 단일 블록 Qwen4 XML & Muse Glimmer ATEM 채팅 템플릿 + 실시간 SSE 분리기 |
+| **Auto-MTP** | `rust_backend/src/auto_mtp.rs` | 1,034 | `auto_mtp_v1` 사이드카 설정/가중치, scaffold, CPU 레퍼런스 forward, `SuffixCoopDrafter` |
+| | `rust_backend/src/auto_mtp_daemon.rs` | 501 | 포집 페어링, 300시드 self-play, 승격 게이트 판정, incumbent 상태 영속화 |
+| | `rust_backend/src/auto_mtp_train.rs` | 4,630 | 하이브리드 CPU/GPU 트레이너: GPU 상주 AdamW, 단계별 마이크로배치 fwd/bwd, 오프라인 `init/extract/train/bench` CLI |
+| | `rust_backend/src/tiered_store.rs` | 983 | FRMT v1 mmap replay 링과 RAM/SSD 계층 예산 계획 |
+| **GPU & 하이브리드** | `rust_backend/src/gpu_stream.rs` | 39,046 | `qwen4exp`·`muse-glimmer` 공용 단일/듀얼 GPU(`TP=2`/`PP=2`) 스트림 엔진 (CUDA `dp4a`·LDS `Q4_K`, 융합 `qkvg`·`split-K` GQA, ROCm `sudot4`, 제로 DMA `vec4` BF16 `TP=2` AR, GPU DFlash2 트리 투기적 디코딩·단일 런치 KV 압축, QSA, SWA 링 KV, MTP·N-gram) |
+| | `rust_backend/src/backend_cuda.rs` | 2,254 | 동적 `nvcuda` + `nvrtc`/`nvcc` JIT 드라이버 (Windows/Linux/WSL2, 제로카피 오버플로) |
+| | `rust_backend/src/backend_rocm.rs` | 1,749 | 동적 `amdhip64` + `hiprtc` 웨이브-행 GEMV JIT 및 `.hsaco` 디스크 캐시 |
+| | `rust_backend/src/backend_vulkan.rs` | 1,087 | 동적 Vulkan 1.2/1.3 컴퓨트 백엔드 (`glslc`/`shaderc` 불필요) |
+| | `rust_backend/src/spirv.rs` | 927 | 11종 양자화용 런타임 메모리 내 SPIR-V 1.3 바이트코드 생성기 |
+| | `rust_backend/src/backend_cpu.rs` | 590 | AVX2+FMA CPU 스레드풀 (`IQ4_NL`/`IQ4_XS` 32-way LUT, K-quant, DeltaNet) |
+| | `rust_backend/src/hybrid.rs` | 1,111 | GPU+CPU 동시 행/MoE 분할 및 ROCm vs Vulkan `IQ4_XS` 자동 슛아웃 |
+| **에이전트 하네스** | `rust_backend/src/agent.rs` | 10,157 | 전체 루프: 원장, `ThinkRouter`, 마스킹/요약, 자동 BG 수신, 게이트, 비평가, RL/RSI, MCP/A2A |
+| | `rust_backend/src/agent_tools.rs` | 1,823 | 샌드박스 FS, SSH, SSRF 가드 HTTP, 아카이브, 데이터 질의, BM25 기억, Keep-Alive 클라이언트 |
+| | `rust_backend/src/llm_shell.rs` | 2,251 | 상태 유지형 크로스플랫폼 `lsh`(`ferrum sh`), 무스폰 POSIX 내장 18종, 압축기, 스필 로그 |
+| | `rust_backend/src/fast_index.rs` | 670 | 인메모리+디스크 캐시 2048비트 트라이그램 블룸 필터, 리터럴 검색, `repo_map`, `symbol_impact` |
+| | `rust_backend/src/ssh_mux.rs` | 1,299 | 영속 프레이밍 SSH 멀티플렉서 풀 (`0.44 ms` 웜 RTT, 자동 BG, EOF 자동 복구) |
+| | `rust_backend/src/tui.rs` | 3,879 | 4탭 8패널 `FERRUM · STUDIO` 순수 Rust TUI (CJK 폭 정렬, 로그 tail, `6.32 MB` WS) |
+| | `rust_backend/src/installer.rs` | 862 | 대화형·CLI 인스톨러/언인스톨러 (`full` vs `backend`, 포트 점검, CSPRNG API Key) |
+| | `rust_backend/src/ota.rs` | 5,130 | 릴리즈 기반 OTA: GitHub 릴리즈 감시, `SHA256SUMS`·`--version` 검증, 이름 바꾸기 교체·롤백, 요청 대기 게이트웨이, 소켓 인계 자기 업그레이드 |
+| | `rust_backend/src/os.rs` | 2,203 | 헤드리스 플래그, mmap, CSPRNG, UTF-8 콘솔 VT, 서브프로세스 없는 PDH & `/proc` 텔레메트리 |
 | **컴패니언** | `harness.py` / `harness_ui.py` | 12.2K / 4.6K | 선택형 Python 3.10+ 표준 라이브러리 하네스, 4탭 SVG 웹 GUI & ANSI TUI |
 | | `native/qh_fast.c` / `.rs` | 1.1K / 0.8K | 자동 빌드 무의존성 트라이그램 블룸 필터 + 심볼 테이블 가속기 |
 
@@ -387,8 +447,8 @@ answer, summary = harness.run_agent(
 ## 테스트
 
 ```bash
-# 순수 Rust 단위 · GPU · HTTP · 에이전트 · SSH mux · 비동기 BG · TUI · 인스톨러 테스트 (40개, 경고 0개)
-cargo test --release --manifest-path rust_backend/Cargo.toml
+# 순수 Rust 단위 · GPU · HTTP · 에이전트 · SSH mux · 비동기 BG · TUI · 인스톨러 테스트 (215 passed, 0 failed, 2 ignored — `cargo test --offline`)
+cargo test --offline --manifest-path rust_backend/Cargo.toml
 
 # Python 표준 라이브러리 전용 테스트 (60개: 모의 서버, MCP, A2A, 브라우저, TUI/GUI, 누출/의존성 감사)
 python -m unittest discover -s tests -v
