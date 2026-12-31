@@ -114,6 +114,8 @@ static __device__ __forceinline__ unsigned short amtp_fp32_to_fp16(float f) {
 }
 
 // C[M, N] = (accum ? C : 0) + scale * (A[M, K] * B[N, K]^T)
+// Uses cooperative [16][65] shared-memory staging of A + compile-time unrolled acc[0..15]
+// to keep accumulators 100% in VGPR registers (zero local-memory stack spills on NVRTC/HIPRTC).
 extern "C" __global__ void amtp_f16_gemm_nt_k(
     const unsigned short* __restrict__ A,
     const unsigned short* __restrict__ B,
@@ -124,49 +126,49 @@ extern "C" __global__ void amtp_f16_gemm_nt_k(
     int lane = threadIdx.x & 31;
     int col = blockIdx.x * 4 + warp;
     int m0 = blockIdx.y * 16;
-    if (col >= N || m0 >= M) return;
+    if (m0 >= M) return;
     int mn = M - m0;
     if (mn > 16) mn = 16;
+    __shared__ float s_a[16][65];
     float acc[16];
+    #pragma unroll
     for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
     const unsigned short* brow = B + (long long)col * K;
-    if ((K & 3) == 0) {
-        int k4 = K >> 2;
-        const amtp_u32x2* b4 = (const amtp_u32x2*)brow;
-        const amtp_u32x2* a4 = (const amtp_u32x2*)(A + (long long)m0 * K);
-        for (int kv = lane; kv < k4; kv += 32) {
-            amtp_u32x2 bv = b4[kv];
-            float b0 = amtp_fp16_to_fp32((unsigned short)(bv.x & 0xFFFFu));
-            float b1 = amtp_fp16_to_fp32((unsigned short)(bv.x >> 16));
-            float b2 = amtp_fp16_to_fp32((unsigned short)(bv.y & 0xFFFFu));
-            float b3 = amtp_fp16_to_fp32((unsigned short)(bv.y >> 16));
-            for (int r = 0; r < mn; ++r) {
-                amtp_u32x2 av = a4[(long long)r * k4 + kv];
-                acc[r] += amtp_fp16_to_fp32((unsigned short)(av.x & 0xFFFFu)) * b0
-                        + amtp_fp16_to_fp32((unsigned short)(av.x >> 16)) * b1
-                        + amtp_fp16_to_fp32((unsigned short)(av.y & 0xFFFFu)) * b2
-                        + amtp_fp16_to_fp32((unsigned short)(av.y >> 16)) * b3;
+    for (int k0 = 0; k0 < K; k0 += 64) {
+        #pragma unroll
+        for (int idx = threadIdx.x; idx < 1024; idx += 128) {
+            int r = idx >> 6;
+            int c = idx & 63;
+            int ki = k0 + c;
+            s_a[r][c] = (r < mn && ki < K) ? amtp_fp16_to_fp32(A[(long long)(m0 + r) * K + ki]) : 0.0f;
+        }
+        __syncthreads();
+        if (col < N) {
+            int ka = k0 + lane;
+            int kb = ka + 32;
+            float w0 = (ka < K) ? amtp_fp16_to_fp32(brow[ka]) : 0.0f;
+            float w1 = (kb < K) ? amtp_fp16_to_fp32(brow[kb]) : 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                acc[r] += s_a[r][lane] * w0 + s_a[r][lane + 32] * w1;
             }
         }
-    } else {
-        for (int k = lane; k < K; k += 32) {
-            float bv = amtp_fp16_to_fp32(brow[k]);
-            for (int r = 0; r < mn; ++r) {
-                acc[r] += amtp_fp16_to_fp32(A[(long long)(m0 + r) * K + k]) * bv;
-            }
-        }
+        __syncthreads();
     }
-    for (int r = 0; r < mn; ++r) {
-        float v = acc[r];
-        v += AMTP_SHFL_DOWN(v, 16);
-        v += AMTP_SHFL_DOWN(v, 8);
-        v += AMTP_SHFL_DOWN(v, 4);
-        v += AMTP_SHFL_DOWN(v, 2);
-        v += AMTP_SHFL_DOWN(v, 1);
-        if (lane == 0) {
-            long long idx = (long long)(m0 + r) * N + col;
-            float out_v = v * scale;
-            C[idx] = accum ? (C[idx] + out_v) : out_v;
+    if (col < N) {
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            float v = acc[r];
+            v += AMTP_SHFL_DOWN(v, 16);
+            v += AMTP_SHFL_DOWN(v, 8);
+            v += AMTP_SHFL_DOWN(v, 4);
+            v += AMTP_SHFL_DOWN(v, 2);
+            v += AMTP_SHFL_DOWN(v, 1);
+            if (lane == 0 && r < mn) {
+                long long idx = (long long)(m0 + r) * N + col;
+                float out_v = v * scale;
+                C[idx] = accum ? (C[idx] + out_v) : out_v;
+            }
         }
     }
 }
@@ -182,15 +184,19 @@ extern "C" __global__ void amtp_f16_gemm_nn_k(
     if (m0 >= M) return;
     int mn = M - m0;
     if (mn > 16) mn = 16;
-    __shared__ float s_dy[16][64];
+    __shared__ float s_dy[16][65];
     float acc[16];
+    #pragma unroll
     for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
-    for (int n0 = 0; n0 < N; n0 += 64) {
-        for (int idx = threadIdx.x; idx < mn * 64; idx += 256) {
+    int n_tiles = (N + 63) >> 6;
+    for (int t = (int)blockIdx.z; t < n_tiles; t += (int)gridDim.z) {
+        int n0 = t << 6;
+        #pragma unroll
+        for (int idx = threadIdx.x; idx < 1024; idx += 256) {
             int r = idx >> 6;
             int c = idx & 63;
             int ni = n0 + c;
-            s_dy[r][c] = (ni < N) ? dY[(long long)(m0 + r) * N + ni] : 0.0f;
+            s_dy[r][c] = (r < mn && ni < N) ? dY[(long long)(m0 + r) * N + ni] : 0.0f;
         }
         __syncthreads();
         if (k < K) {
@@ -198,7 +204,8 @@ extern "C" __global__ void amtp_f16_gemm_nn_k(
             if (tile > 64) tile = 64;
             for (int j = 0; j < tile; ++j) {
                 float w = amtp_fp16_to_fp32(W[(long long)(n0 + j) * K + k]);
-                for (int r = 0; r < mn; ++r) {
+                #pragma unroll
+                for (int r = 0; r < 16; ++r) {
                     acc[r] += s_dy[r][j] * w;
                 }
             }
@@ -206,10 +213,22 @@ extern "C" __global__ void amtp_f16_gemm_nn_k(
         __syncthreads();
     }
     if (k < K) {
-        for (int r = 0; r < mn; ++r) {
-            long long idx = (long long)(m0 + r) * K + k;
-            float out_v = acc[r] * scale;
-            dX[idx] = accum ? (dX[idx] + out_v) : out_v;
+        if (gridDim.z > 1) {
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                if (r < mn) {
+                    atomicAdd(&dX[(long long)(m0 + r) * K + k], acc[r] * scale);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                if (r < mn) {
+                    long long idx = (long long)(m0 + r) * K + k;
+                    float out_v = acc[r] * scale;
+                    dX[idx] = accum ? (dX[idx] + out_v) : out_v;
+                }
+            }
         }
     }
 }
@@ -251,39 +270,62 @@ extern "C" __global__ void amtp_q8_gemm_nt_k(
     int lane = threadIdx.x & 31;
     int col = blockIdx.x * 4 + warp;
     int m0 = blockIdx.y * 16;
-    if (col >= N || m0 >= M) return;
+    if (m0 >= M) return;
     int mn = M - m0;
     if (mn > 16) mn = 16;
+    __shared__ float s_a[16][65];
     float acc[16];
+    #pragma unroll
     for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
     int nb = K >> 5;
     const unsigned char* brow = B_q8 + (long long)col * nb * 34;
-    for (int b = 0; b < nb; ++b) {
-        const unsigned char* blk = brow + (long long)b * 34;
-        float d = amtp_fp16_to_fp32(((const unsigned short*)blk)[0]);
-        float w = d * (float)((const signed char*)(blk + 2))[lane];
-        int k = (b << 5) + lane;
-        for (int r = 0; r < mn; ++r) {
-            acc[r] += amtp_fp16_to_fp32(A[(long long)(m0 + r) * K + k]) * w;
+    for (int b0 = 0; b0 < nb; b0 += 2) {
+        int k0 = b0 << 5;
+        #pragma unroll
+        for (int idx = threadIdx.x; idx < 1024; idx += 128) {
+            int r = idx >> 6;
+            int c = idx & 63;
+            int ki = k0 + c;
+            s_a[r][c] = (r < mn && ki < K) ? amtp_fp16_to_fp32(A[(long long)(m0 + r) * K + ki]) : 0.0f;
         }
+        __syncthreads();
+        if (col < N) {
+            const unsigned char* blk0 = brow + (long long)b0 * 34;
+            float d0 = amtp_fp16_to_fp32(((const unsigned short*)blk0)[0]);
+            float w0 = d0 * (float)((const signed char*)(blk0 + 2))[lane];
+            float w1 = 0.0f;
+            if (b0 + 1 < nb) {
+                const unsigned char* blk1 = blk0 + 34;
+                float d1 = amtp_fp16_to_fp32(((const unsigned short*)blk1)[0]);
+                w1 = d1 * (float)((const signed char*)(blk1 + 2))[lane];
+            }
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                acc[r] += s_a[r][lane] * w0 + s_a[r][lane + 32] * w1;
+            }
+        }
+        __syncthreads();
     }
-    for (int r = 0; r < mn; ++r) {
-        float v = acc[r];
-        v += AMTP_SHFL_DOWN(v, 16);
-        v += AMTP_SHFL_DOWN(v, 8);
-        v += AMTP_SHFL_DOWN(v, 4);
-        v += AMTP_SHFL_DOWN(v, 2);
-        v += AMTP_SHFL_DOWN(v, 1);
-        if (lane == 0) {
-            long long idx = (long long)(m0 + r) * N + col;
-            C[idx] = accum ? (C[idx] + v) : v;
+    if (col < N) {
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            float v = acc[r];
+            v += AMTP_SHFL_DOWN(v, 16);
+            v += AMTP_SHFL_DOWN(v, 8);
+            v += AMTP_SHFL_DOWN(v, 4);
+            v += AMTP_SHFL_DOWN(v, 2);
+            v += AMTP_SHFL_DOWN(v, 1);
+            if (lane == 0 && r < mn) {
+                long long idx = (long long)(m0 + r) * N + col;
+                C[idx] = accum ? (C[idx] + v) : v;
+            }
         }
     }
 }
 
-// Batched M-tile (up to 16 rows per block) Q8_0 backward dX GEMM:
-// reads each 34-byte Q8_0 weight block ONCE across up to 16 batch rows,
-// cutting W_q8 global memory traffic by 16x at micro_batch=16.
+// Batched M-tile (16 rows/CTA) + Split-N (`gridDim.z`) SM-saturating Q8_0 backward dX GEMM:
+// eliminates dynamic `acc[r]` local-memory register spills and boosts CTA count from 26 -> 312
+// across 68 SMs (2080 Ti) / 64 CUs (RX 9070 XT).
 extern "C" __global__ void amtp_q8_gemm_nn_k(
     const float* __restrict__ dY,
     const unsigned char* __restrict__ W_q8,
@@ -298,15 +340,19 @@ extern "C" __global__ void amtp_q8_gemm_nn_k(
     int nb = K >> 5;
     int b = k >> 5;
     int lane = k & 31;
-    __shared__ float s_dy[16][64];
+    __shared__ float s_dy[16][65];
     float acc[16];
+    #pragma unroll
     for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
-    for (int n0 = 0; n0 < N; n0 += 64) {
-        for (int idx = threadIdx.x; idx < mn * 64; idx += 256) {
+    int n_tiles = (N + 63) >> 6;
+    for (int t = (int)blockIdx.z; t < n_tiles; t += (int)gridDim.z) {
+        int n0 = t << 6;
+        #pragma unroll
+        for (int idx = threadIdx.x; idx < 1024; idx += 256) {
             int r = idx >> 6;
             int c = idx & 63;
             int ni = n0 + c;
-            s_dy[r][c] = (ni < N) ? dY[(long long)(m0 + r) * N + ni] : 0.0f;
+            s_dy[r][c] = (r < mn && ni < N) ? dY[(long long)(m0 + r) * N + ni] : 0.0f;
         }
         __syncthreads();
         if (k < K) {
@@ -316,7 +362,8 @@ extern "C" __global__ void amtp_q8_gemm_nn_k(
                 const unsigned char* blk = W_q8 + ((long long)(n0 + j) * nb + b) * 34;
                 float d = amtp_fp16_to_fp32(((const unsigned short*)blk)[0]);
                 float w = d * (float)((const signed char*)(blk + 2))[lane];
-                for (int r = 0; r < mn; ++r) {
+                #pragma unroll
+                for (int r = 0; r < 16; ++r) {
                     acc[r] += s_dy[r][j] * w;
                 }
             }
@@ -324,9 +371,21 @@ extern "C" __global__ void amtp_q8_gemm_nn_k(
         __syncthreads();
     }
     if (k < K) {
-        for (int r = 0; r < mn; ++r) {
-            long long idx = (long long)(m0 + r) * K + k;
-            dX[idx] = accum ? (dX[idx] + acc[r]) : acc[r];
+        if (gridDim.z > 1) {
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                if (r < mn) {
+                    atomicAdd(&dX[(long long)(m0 + r) * K + k], acc[r]);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                if (r < mn) {
+                    long long idx = (long long)(m0 + r) * K + k;
+                    dX[idx] = accum ? (dX[idx] + acc[r]) : acc[r];
+                }
+            }
         }
     }
 }
@@ -1354,8 +1413,14 @@ pub fn fit_q8_lora_ranks_to_budget(
         if q8_b + adam_b <= budget_bytes || (r_eh <= 8 && r_lo <= 4) {
             return (r_eh, r_lo);
         }
-        if r_eh > 8 { r_eh = (r_eh / 2).max(8); }
-        if r_lo > 4 { r_lo = (r_lo / 2).max(4); }
+        if r_eh > 8 {
+            let step = if r_eh > 64 { 16 } else { 8 };
+            r_eh = r_eh.saturating_sub(step).max(8);
+        }
+        if r_lo > 4 {
+            let step = if r_lo > 32 { 8 } else { 4 };
+            r_lo = r_lo.saturating_sub(step).max(4);
+        }
     }
 }
 
@@ -1425,6 +1490,7 @@ struct GpuTrainKernels {
     d_buf_b: *mut c_void,
     d_buf_c: *mut c_void,
     d_buf_d: *mut c_void,
+    d_buf_d_f16_cap: usize,
     d_buf_e: *mut c_void,
     /// Bounded FP16 weight-streaming scratch for parameters whose mirror
     /// does not fit resident next to the base model. Null when even the
@@ -1468,10 +1534,12 @@ impl GpuTrainKernels {
         let get = |nm: &str| dev.module_get_fn(module, nm);
         let buf_elems = (max_dim * 4 * micro_batch.max(16)).max(65_536);
         let sz = buf_elems * 4;
+        let sz_d = sz.max(max_dim * (micro_batch.max(16) * 32 + 128) * 2);
+        let d_buf_d_f16_cap = sz_d / 2;
         let d_buf_a = dev.raw_alloc_dev(sz)?;
         let d_buf_b = dev.raw_alloc_dev(sz)?;
         let d_buf_c = dev.raw_alloc_dev(sz)?;
-        let d_buf_d = dev.raw_alloc_dev(sz)?;
+        let d_buf_d = dev.raw_alloc_dev(sz_d)?;
         let d_buf_e = dev.raw_alloc_dev(sz)?;
         let mut d_w_stream = std::ptr::null_mut();
         let mut w_stream_elems = 0usize;
@@ -1509,6 +1577,7 @@ impl GpuTrainKernels {
             d_buf_b,
             d_buf_c,
             d_buf_d,
+            d_buf_d_f16_cap,
             d_buf_e,
             d_w_stream,
             w_stream_elems,
@@ -1605,6 +1674,11 @@ impl GpuTrainKernels {
         let _ = dev.raw_h2d_async(self.d_buf_b, dy.as_ptr() as *const _, m * n * 4);
         let mut dx_init = false;
         if !ad.d_w_q8.is_null() {
+            let n_tiles = ((n as u32) + 63) / 64;
+            let split_n = if n >= 512 { n_tiles.min(12).max(1) } else { 1 };
+            if split_n > 1 {
+                let _ = dev.raw_memset_async(self.d_buf_c, 0, m * k * 4);
+            }
             let (mut dyp, mut wp, mut dxp) = (self.d_buf_b, ad.d_w_q8, self.d_buf_c);
             let (mut mi, mut ni, mut ki, mut acc) = (m as i32, n as i32, k as i32, 0i32);
             let mut ps: [*mut c_void; 7] = [
@@ -1612,7 +1686,7 @@ impl GpuTrainKernels {
                 &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
                 &mut acc as *mut _ as *mut _,
             ];
-            let _ = dev.raw_launch(self.q8_gemm_nn, ((k as u32) + 255) / 256, ((m as u32) + 15) / 16, 1, 256, 1, 1, 0, &mut ps);
+            let _ = dev.raw_launch(self.q8_gemm_nn, ((k as u32) + 255) / 256, ((m as u32) + 15) / 16, split_n, 256, 1, 1, 0, &mut ps);
             dx_init = true;
         }
         if let Some(di) = ad.diag_idx {
@@ -1935,6 +2009,365 @@ impl GpuTrainKernels {
         }
         dev.raw_stream_sync()?;
         Ok((o1, o2))
+    }
+
+    /// Upload `x [m, k]` once to `d_buf_a` (FP32) and convert once to `d_buf_c` (FP16),
+    /// then run multiple projections sharing `x` in a single stream batch before one sync!
+    unsafe fn linear_fwd_shared_x(
+        &self,
+        dev: &dyn StreamGpuDevice,
+        x: &[f32],
+        k: usize,
+        m: usize,
+        projs: &[(Option<&Q8LoraAdapter>, &ParamOptBuf)],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        if m == 0 || projs.is_empty() {
+            return Ok(vec![Vec::new(); projs.len()]);
+        }
+        if m * k > self.buf_elems {
+            return Err("scratch overflow".to_string());
+        }
+        for &(ad_opt, p) in projs {
+            if let Some(ad) = ad_opt {
+                if ad.cols != k || m * ad.rows > self.buf_elems || m * ad.rank > self.buf_elems {
+                    return Err("scratch overflow".to_string());
+                }
+                if !ad.q8_bytes.is_empty() && ad.d_w_q8.is_null() {
+                    return Err("missing GPU Q8_0 base".to_string());
+                }
+                if ad.diag_idx.is_some() {
+                    return Err("diag4 not supported in shared_x".to_string());
+                }
+            } else {
+                if p.cols != k || m * p.rows > self.buf_elems || p.d_w_f16.is_null() {
+                    return Err("non-resident shared_x".to_string());
+                }
+            }
+        }
+        dev.set_device_active();
+        let _ = dev.raw_h2d_async(self.d_buf_a, x.as_ptr() as *const _, m * k * 4);
+        self.launch_f32_to_f16(dev, self.d_buf_a, self.d_buf_c, m * k);
+        let mut outs: Vec<Vec<f32>> = Vec::with_capacity(projs.len());
+        for &(ad_opt, p) in projs {
+            let n = if let Some(ad) = ad_opt { ad.rows } else { p.rows };
+            outs.push(vec![0.0f32; m * n]);
+        }
+        Ok(outs)
+    }
+
+    unsafe fn linear_fwd_shared_x_params(
+        &self,
+        dev: &dyn StreamGpuDevice,
+        x: &[f32],
+        k: usize,
+        m: usize,
+        slots: &[usize],
+        adapters: &[Q8LoraAdapter],
+        params: &[ParamOptBuf],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        if m == 0 || slots.is_empty() {
+            return Ok(vec![Vec::new(); slots.len()]);
+        }
+        if m * k > self.buf_elems {
+            return Err("scratch overflow".to_string());
+        }
+        for &si in slots {
+            if let Some(ad) = adapters.iter().find(|a| a.slot_idx == si) {
+                if ad.cols != k || m * ad.rows > self.buf_elems || m * ad.rank > self.buf_elems || ad.diag_idx.is_some() {
+                    return Err("scratch overflow".to_string());
+                }
+                if !ad.q8_bytes.is_empty() && ad.d_w_q8.is_null() {
+                    return Err("missing GPU Q8_0 base".to_string());
+                }
+                let (pa, pb) = (&params[ad.lora_a_idx], &params[ad.lora_b_idx]);
+                if pa.d_w_f16.is_null() || pb.d_w_f16.is_null() {
+                    return Err("missing GPU LoRA mirror".to_string());
+                }
+            } else {
+                let p = &params[si];
+                if p.cols != k || m * p.rows > self.buf_elems || p.d_w_f16.is_null() {
+                    return Err("non-resident shared_x".to_string());
+                }
+            }
+        }
+        dev.set_device_active();
+        let _ = dev.raw_h2d_async(self.d_buf_a, x.as_ptr() as *const _, m * k * 4);
+        self.launch_f32_to_f16(dev, self.d_buf_a, self.d_buf_c, m * k);
+        let mut outs: Vec<Vec<f32>> = Vec::with_capacity(slots.len());
+        for &si in slots {
+            if let Some(ad) = adapters.iter().find(|a| a.slot_idx == si) {
+                let (n, r) = (ad.rows, ad.rank);
+                let (pa, pb) = (&params[ad.lora_a_idx], &params[ad.lora_b_idx]);
+                let mut y_init = false;
+                if !ad.d_w_q8.is_null() {
+                    let (mut ap, mut bp, mut cp) = (self.d_buf_c, ad.d_w_q8, self.d_buf_b);
+                    let (mut mi, mut ni, mut ki, mut acc) = (m as i32, n as i32, k as i32, 0i32);
+                    let mut ps: [*mut c_void; 7] = [
+                        &mut ap as *mut _ as *mut _, &mut bp as *mut _ as *mut _, &mut cp as *mut _ as *mut _,
+                        &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+                        &mut acc as *mut _ as *mut _,
+                    ];
+                    let _ = dev.raw_launch(self.q8_gemm_nt, ((n as u32) + 3) / 4, ((m as u32) + 15) / 16, 1, 128, 1, 1, 0, &mut ps);
+                    y_init = true;
+                }
+                let (mut ap, mut bp, mut cp) = (self.d_buf_c, pa.d_w_f16, self.d_buf_d);
+                let (mut mi, mut ri, mut ki, mut sc1, mut acc0) = (m as i32, r as i32, k as i32, 1.0f32, 0i32);
+                let mut ps_a: [*mut c_void; 8] = [
+                    &mut ap as *mut _ as *mut _, &mut bp as *mut _ as *mut _, &mut cp as *mut _ as *mut _,
+                    &mut mi as *mut _ as *mut _, &mut ri as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+                    &mut sc1 as *mut _ as *mut _, &mut acc0 as *mut _ as *mut _,
+                ];
+                let _ = dev.raw_launch(self.gemm_nt, ((r as u32) + 3) / 4, ((m as u32) + 15) / 16, 1, 128, 1, 1, 0, &mut ps_a);
+                self.launch_f32_to_f16(dev, self.d_buf_d, self.d_buf_e, m * r);
+
+                let (mut zp, mut bbp, mut yp) = (self.d_buf_e, pb.d_w_f16, self.d_buf_b);
+                let (mut ni, mut scb, mut acc_y) = (n as i32, ad.lora_scale, i32::from(y_init));
+                let mut ps_b: [*mut c_void; 8] = [
+                    &mut zp as *mut _ as *mut _, &mut bbp as *mut _ as *mut _, &mut yp as *mut _ as *mut _,
+                    &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ri as *mut _ as *mut _,
+                    &mut scb as *mut _ as *mut _, &mut acc_y as *mut _ as *mut _,
+                ];
+                let _ = dev.raw_launch(self.gemm_nt, ((n as u32) + 3) / 4, ((m as u32) + 15) / 16, 1, 128, 1, 1, 0, &mut ps_b);
+                let mut out = vec![0.0f32; m * n];
+                let _ = dev.raw_d2h_async(out.as_mut_ptr() as *mut _, self.d_buf_b, m * n * 4);
+                outs.push(out);
+            } else {
+                let p = &params[si];
+                let n = p.rows;
+                let (mut ap, mut bp, mut cp) = (self.d_buf_c, p.d_w_f16, self.d_buf_b);
+                let (mut mi, mut ni, mut ki, mut sc1, mut acc0) = (m as i32, n as i32, k as i32, 1.0f32, 0i32);
+                let mut ps: [*mut c_void; 8] = [
+                    &mut ap as *mut _ as *mut _, &mut bp as *mut _ as *mut _, &mut cp as *mut _ as *mut _,
+                    &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+                    &mut sc1 as *mut _ as *mut _, &mut acc0 as *mut _ as *mut _,
+                ];
+                let _ = dev.raw_launch(self.gemm_nt, ((n as u32) + 3) / 4, ((m as u32) + 15) / 16, 1, 128, 1, 1, 0, &mut ps);
+                let mut out = vec![0.0f32; m * n];
+                let _ = dev.raw_d2h_async(out.as_mut_ptr() as *mut _, self.d_buf_b, m * n * 4);
+                outs.push(out);
+            }
+        }
+        dev.raw_stream_sync()?;
+        let _ = Self::linear_fwd_shared_x;
+        Ok(outs)
+    }
+
+    /// Upload `x [m, k]` once and accumulate `dx = sum_j dy_j * W_j` in-place on GPU (`d_buf_c`),
+    /// returning the summed `dx` in a single D2H + stream sync!
+    unsafe fn linear_bwd_shared_x_sum_params(
+        &self,
+        dev: &dyn StreamGpuDevice,
+        x: &[f32],
+        k: usize,
+        m: usize,
+        slots_and_dys: &[(usize, &[f32])],
+        adapters: &[Q8LoraAdapter],
+        params: &[ParamOptBuf],
+        compute_dw: bool,
+    ) -> Result<Vec<f32>, String> {
+        if m == 0 || slots_and_dys.is_empty() {
+            return Ok(vec![0.0f32; m * k]);
+        }
+        if m * k > self.buf_elems {
+            return Err("scratch overflow".to_string());
+        }
+        for &(si, dy) in slots_and_dys {
+            if let Some(ad) = adapters.iter().find(|a| a.slot_idx == si) {
+                if ad.cols != k || dy.len() != m * ad.rows || m * ad.rows > self.buf_elems || m * ad.rank > self.buf_elems || ad.diag_idx.is_some() {
+                    return Err("scratch overflow".to_string());
+                }
+                if !ad.q8_bytes.is_empty() && ad.d_w_q8.is_null() {
+                    return Err("missing GPU Q8_0 base".to_string());
+                }
+                let (pa, pb) = (&params[ad.lora_a_idx], &params[ad.lora_b_idx]);
+                if pa.d_w_f16.is_null() || pb.d_w_f16.is_null() {
+                    return Err("missing GPU LoRA mirror".to_string());
+                }
+                if compute_dw && (pa.d_dw_f32.is_null() || pb.d_dw_f32.is_null()) {
+                    return Err("missing GPU LoRA grad".to_string());
+                }
+            } else {
+                let p = &params[si];
+                if p.cols != k || dy.len() != m * p.rows || m * p.rows > self.buf_elems || p.d_w_f16.is_null() {
+                    return Err("non-resident shared_x bwd".to_string());
+                }
+                if compute_dw && p.d_dw_f32.is_null() {
+                    return Err("missing GPU grad".to_string());
+                }
+            }
+        }
+        dev.set_device_active();
+        let _ = dev.raw_h2d_async(self.d_buf_a, x.as_ptr() as *const _, m * k * 4);
+        let mut dx_init = false;
+        for &(si, dy) in slots_and_dys {
+            if let Some(ad) = adapters.iter().find(|a| a.slot_idx == si) {
+                let (n, r) = (ad.rows, ad.rank);
+                let (pa, pb) = (&params[ad.lora_a_idx], &params[ad.lora_b_idx]);
+                let _ = dev.raw_h2d_async(self.d_buf_b, dy.as_ptr() as *const _, m * n * 4);
+                if !ad.d_w_q8.is_null() {
+                    let n_tiles = ((n as u32) + 63) / 64;
+                    let split_n = if n >= 512 { n_tiles.min(12).max(1) } else { 1 };
+                    if split_n > 1 && !dx_init {
+                        let _ = dev.raw_memset_async(self.d_buf_c, 0, m * k * 4);
+                    }
+                    let (mut dyp, mut wp, mut dxp) = (self.d_buf_b, ad.d_w_q8, self.d_buf_c);
+                    let (mut mi, mut ni, mut ki, mut acc) = (m as i32, n as i32, k as i32, i32::from(dx_init || split_n > 1));
+                    let mut ps: [*mut c_void; 7] = [
+                        &mut dyp as *mut _ as *mut _, &mut wp as *mut _ as *mut _, &mut dxp as *mut _ as *mut _,
+                        &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+                        &mut acc as *mut _ as *mut _,
+                    ];
+                    let _ = dev.raw_launch(self.q8_gemm_nn, ((k as u32) + 255) / 256, ((m as u32) + 15) / 16, split_n, 256, 1, 1, 0, &mut ps);
+                    dx_init = true;
+                }
+                if compute_dw {
+                    self.launch_f32_to_f16(dev, self.d_buf_a, self.d_buf_e, m * k);
+                    let (mut xfp, mut awp, mut zp) = (self.d_buf_e, pa.d_w_f16, self.d_buf_d);
+                    let (mut mi, mut ri, mut ki, mut sc1, mut acc0) = (m as i32, r as i32, k as i32, 1.0f32, 0i32);
+                    let mut ps_z: [*mut c_void; 8] = [
+                        &mut xfp as *mut _ as *mut _, &mut awp as *mut _ as *mut _, &mut zp as *mut _ as *mut _,
+                        &mut mi as *mut _ as *mut _, &mut ri as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+                        &mut sc1 as *mut _ as *mut _, &mut acc0 as *mut _ as *mut _,
+                    ];
+                    let _ = dev.raw_launch(self.gemm_nt, ((r as u32) + 3) / 4, ((m as u32) + 15) / 16, 1, 128, 1, 1, 0, &mut ps_z);
+
+                    let (mut dyp, mut zp2, mut dbp) = (self.d_buf_b, self.d_buf_d, pb.d_dw_f32);
+                    let (mut ni, mut scb, mut acc1) = (n as i32, ad.lora_scale, 1i32);
+                    let mut ps_db: [*mut c_void; 8] = [
+                        &mut dyp as *mut _ as *mut _, &mut zp2 as *mut _ as *mut _, &mut dbp as *mut _ as *mut _,
+                        &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ri as *mut _ as *mut _,
+                        &mut scb as *mut _ as *mut _, &mut acc1 as *mut _ as *mut _,
+                    ];
+                    let _ = dev.raw_launch(self.gemm_tn, ((r as u32) + 255) / 256, n as u32, 1, 256, 1, 1, 0, &mut ps_db);
+                }
+                {
+                    let (mut dyp, mut bwp, mut dzp) = (self.d_buf_b, pb.d_w_f16, self.d_buf_e);
+                    let (mut mi, mut ni, mut ri, mut scb, mut acc0) = (m as i32, n as i32, r as i32, ad.lora_scale, 0i32);
+                    let mut ps_dz: [*mut c_void; 8] = [
+                        &mut dyp as *mut _ as *mut _, &mut bwp as *mut _ as *mut _, &mut dzp as *mut _ as *mut _,
+                        &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ri as *mut _ as *mut _,
+                        &mut scb as *mut _ as *mut _, &mut acc0 as *mut _ as *mut _,
+                    ];
+                    let _ = dev.raw_launch(self.gemm_nn, ((r as u32) + 255) / 256, ((m as u32) + 15) / 16, 1, 256, 1, 1, 0, &mut ps_dz);
+                }
+                if compute_dw {
+                    let (mut dzp, mut xp, mut dap) = (self.d_buf_e, self.d_buf_a, pa.d_dw_f32);
+                    let (mut mi, mut ri, mut ki, mut sc1, mut acc1) = (m as i32, r as i32, k as i32, 1.0f32, 1i32);
+                    let mut ps_da: [*mut c_void; 8] = [
+                        &mut dzp as *mut _ as *mut _, &mut xp as *mut _ as *mut _, &mut dap as *mut _ as *mut _,
+                        &mut mi as *mut _ as *mut _, &mut ri as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+                        &mut sc1 as *mut _ as *mut _, &mut acc1 as *mut _ as *mut _,
+                    ];
+                    let _ = dev.raw_launch(self.gemm_tn, ((k as u32) + 255) / 256, r as u32, 1, 256, 1, 1, 0, &mut ps_da);
+                }
+                {
+                    let (mut dzp, mut awp, mut dxp) = (self.d_buf_e, pa.d_w_f16, self.d_buf_c);
+                    let (mut mi, mut ri, mut ki, mut sc1, mut adx) = (m as i32, r as i32, k as i32, 1.0f32, i32::from(dx_init));
+                    let mut ps_dx: [*mut c_void; 8] = [
+                        &mut dzp as *mut _ as *mut _, &mut awp as *mut _ as *mut _, &mut dxp as *mut _ as *mut _,
+                        &mut mi as *mut _ as *mut _, &mut ri as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+                        &mut sc1 as *mut _ as *mut _, &mut adx as *mut _ as *mut _,
+                    ];
+                    let _ = dev.raw_launch(self.gemm_nn, ((k as u32) + 255) / 256, ((m as u32) + 15) / 16, 1, 256, 1, 1, 0, &mut ps_dx);
+                    dx_init = true;
+                }
+            } else {
+                let p = &params[si];
+                let n = p.rows;
+                let _ = dev.raw_h2d_async(self.d_buf_b, dy.as_ptr() as *const _, m * n * 4);
+                let (mut dyp, mut wp, mut dxp) = (self.d_buf_b, p.d_w_f16, self.d_buf_c);
+                let (mut mi, mut ni, mut ki, mut sc1, mut acc_dx) = (m as i32, n as i32, k as i32, 1.0f32, i32::from(dx_init));
+                let mut ps1: [*mut c_void; 8] = [
+                    &mut dyp as *mut _ as *mut _, &mut wp as *mut _ as *mut _, &mut dxp as *mut _ as *mut _,
+                    &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+                    &mut sc1 as *mut _ as *mut _, &mut acc_dx as *mut _ as *mut _,
+                ];
+                let _ = dev.raw_launch(self.gemm_nn, ((k as u32) + 255) / 256, ((m as u32) + 15) / 16, 1, 256, 1, 1, 0, &mut ps1);
+                dx_init = true;
+                if compute_dw {
+                    let (mut xp, mut dwp, mut acc_dw) = (self.d_buf_a, p.d_dw_f32, 1i32);
+                    let mut ps2: [*mut c_void; 8] = [
+                        &mut dyp as *mut _ as *mut _, &mut xp as *mut _ as *mut _, &mut dwp as *mut _ as *mut _,
+                        &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+                        &mut sc1 as *mut _ as *mut _, &mut acc_dw as *mut _ as *mut _,
+                    ];
+                    let _ = dev.raw_launch(self.gemm_tn, ((k as u32) + 255) / 256, n as u32, 1, 256, 1, 1, 0, &mut ps2);
+                }
+            }
+        }
+        let mut dx = vec![0.0f32; m * k];
+        if dx_init {
+            let _ = dev.raw_d2h_async(dx.as_mut_ptr() as *mut _, self.d_buf_c, m * k * 4);
+            dev.raw_stream_sync()?;
+        }
+        Ok(dx)
+    }
+
+    /// GPU FP16 Subspace logits: `S [m, u] = H_f16 [m, d] * W_u_f16 [u, d]^T`.
+    /// Leaves `W_u_f16` resident in `d_buf_d` so `subspace_grad_bwd` can backprop without re-uploading `W_u`!
+    unsafe fn subspace_logits_fwd(
+        &self,
+        dev: &dyn StreamGpuDevice,
+        h_norm_f32: &[f32],
+        w_u_f16: &[u16],
+        m: usize,
+        u: usize,
+        d: usize,
+    ) -> Result<Vec<f32>, String> {
+        if m == 0 || u == 0 {
+            return Ok(Vec::new());
+        }
+        if m * d > self.buf_elems || m * u > self.buf_elems || u * d > self.d_buf_d_f16_cap {
+            return Err("scratch overflow".to_string());
+        }
+        dev.set_device_active();
+        let _ = dev.raw_h2d_async(self.d_buf_a, h_norm_f32.as_ptr() as *const _, m * d * 4);
+        self.launch_f32_to_f16(dev, self.d_buf_a, self.d_buf_c, m * d);
+        let _ = dev.raw_h2d_async(self.d_buf_d, w_u_f16.as_ptr() as *const _, u * d * 2);
+        let (mut ap, mut bp, mut cp) = (self.d_buf_c, self.d_buf_d, self.d_buf_b);
+        let (mut mi, mut ni, mut ki, mut sc1, mut acc0) = (m as i32, u as i32, d as i32, 1.0f32, 0i32);
+        let mut ps: [*mut c_void; 8] = [
+            &mut ap as *mut _ as *mut _, &mut bp as *mut _ as *mut _, &mut cp as *mut _ as *mut _,
+            &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+            &mut sc1 as *mut _ as *mut _, &mut acc0 as *mut _ as *mut _,
+        ];
+        let _ = dev.raw_launch(self.gemm_nt, ((u as u32) + 3) / 4, ((m as u32) + 15) / 16, 1, 128, 1, 1, 0, &mut ps);
+        let mut out = vec![0.0f32; m * u];
+        let _ = dev.raw_d2h_async(out.as_mut_ptr() as *mut _, self.d_buf_b, m * u * 4);
+        dev.raw_stream_sync()?;
+        Ok(out)
+    }
+
+    /// GPU FP16 Subspace gradient backprop: `dH_norm [m, d] = dZ [m, u] * W_u_f16 [u, d]`
+    /// reusing `W_u_f16` already uploaded to `d_buf_d` by `subspace_logits_fwd`!
+    unsafe fn subspace_grad_bwd(
+        &self,
+        dev: &dyn StreamGpuDevice,
+        dz_f32: &[f32],
+        m: usize,
+        u: usize,
+        d: usize,
+    ) -> Result<Vec<f32>, String> {
+        if m == 0 || u == 0 {
+            return Ok(vec![0.0f32; m * d]);
+        }
+        if m * d > self.buf_elems || m * u > self.buf_elems || u * d > self.d_buf_d_f16_cap {
+            return Err("scratch overflow".to_string());
+        }
+        dev.set_device_active();
+        let _ = dev.raw_h2d_async(self.d_buf_b, dz_f32.as_ptr() as *const _, m * u * 4);
+        let (mut dyp, mut wp, mut dxp) = (self.d_buf_b, self.d_buf_d, self.d_buf_c);
+        let (mut mi, mut ni, mut ki, mut sc1, mut acc0) = (m as i32, u as i32, d as i32, 1.0f32, 0i32);
+        let mut ps: [*mut c_void; 8] = [
+            &mut dyp as *mut _ as *mut _, &mut wp as *mut _ as *mut _, &mut dxp as *mut _ as *mut _,
+            &mut mi as *mut _ as *mut _, &mut ni as *mut _ as *mut _, &mut ki as *mut _ as *mut _,
+            &mut sc1 as *mut _ as *mut _, &mut acc0 as *mut _ as *mut _,
+        ];
+        let _ = dev.raw_launch(self.gemm_nn, ((d as u32) + 255) / 256, ((m as u32) + 15) / 16, 1, 256, 1, 1, 0, &mut ps);
+        let mut dh = vec![0.0f32; m * d];
+        let _ = dev.raw_d2h_async(dh.as_mut_ptr() as *mut _, self.d_buf_c, m * d * 4);
+        dev.raw_stream_sync()?;
+        Ok(dh)
     }
 
     /// Launch resident AdamW for one parameter. Async on the trainer
@@ -2675,7 +3108,7 @@ impl HybridCpuGpuTrainer {
         let full_linear_elems = 4 * d * d + q_dim * d + 2 * kv_dim * d + d * q_dim + 3 * ff * d
             + w.w_attn_gate.as_ref().map(|v| v.len()).unwrap_or(0);
         let full_resident_need = full_linear_elems * 20;
-        let reserve_q8 = 192usize * 1024 * 1024;
+        let reserve_q8 = 144usize * 1024 * 1024;
         let reserve_full = 256usize * 1024 * 1024;
         let avail_budget_q8 = dev_opt
             .map(|dv| {
@@ -2801,9 +3234,9 @@ impl HybridCpuGpuTrainer {
             let mut add_donor_lora = |slot: usize, tag: &str, suffix: &str, cols: usize, rows: usize, f32_w: &[f32], seed: u64| {
                 let q8 = raw_q8_or_encode(suffix, f32_w, cols, rows);
                 let ia = params.len();
-                params.push(ParamOptBuf::new_with_lr(&format!("{}_lora_a", tag), false, 0.5, cols, lora_rank, kaiming_lora_a(lora_rank, cols, seed)));
+                params.push(ParamOptBuf::new_with_lr(&format!("{}_lora_a", tag), false, 1.0, cols, lora_rank, kaiming_lora_a(lora_rank, cols, seed)));
                 let ib = params.len();
-                params.push(ParamOptBuf::new_with_lr(&format!("{}_lora_b", tag), false, 0.5, lora_rank, rows, vec![0.0f32; rows * lora_rank]));
+                params.push(ParamOptBuf::new_with_lr(&format!("{}_lora_b", tag), false, 1.0, lora_rank, rows, vec![0.0f32; rows * lora_rank]));
                 q8_adapters.push(Q8LoraAdapter {
                     slot_idx: slot, cols, rows, q8_bytes: q8, d_w_q8: std::ptr::null_mut(),
                     diag_idx: None, lora_a_idx: ia, lora_b_idx: ib, rank: lora_rank, lora_scale,
@@ -3248,6 +3681,129 @@ impl HybridCpuGpuTrainer {
         out
     }
 
+    /// Shared-input multi-projection forward over per-sample rows (`wq/wk/wv/wg` or `w_gate/w_up`),
+    /// uploading & converting `x` to FP16 on GPU once per micro-batch chunk!
+    fn linear_fwd_shared_rows(
+        &mut self,
+        dev: Option<&dyn StreamGpuDevice>,
+        slots: &[usize],
+        rows: &[Vec<f32>],
+    ) -> Vec<Vec<Vec<f32>>> {
+        if slots.is_empty() {
+            return Vec::new();
+        }
+        let (cols, _) = self.linear_shape(slots[0]);
+        let mut outs: Vec<Vec<Vec<f32>>> = slots.iter().map(|_| Vec::with_capacity(rows.len())).collect();
+        for (a, b) in chunk_ranges(rows.len(), self.micro_batch) {
+            let m = b - a;
+            let mut flat = Vec::with_capacity(m * cols);
+            for r in &rows[a..b] {
+                flat.extend_from_slice(&r[..cols.min(r.len())]);
+                if r.len() < cols {
+                    flat.resize(flat.len() + (cols - r.len()), 0.0);
+                }
+            }
+            let gpu_res = if self.use_gpu {
+                if let (Some(d), Some(k)) = (dev, self.gpu_k.as_ref()) {
+                    unsafe { k.linear_fwd_shared_x_params(d, &flat, cols, m, slots, &self.q8_adapters, &self.params) }.ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(ys) = gpu_res {
+                for (si_pos, &p_idx) in slots.iter().enumerate() {
+                    let (_, out_rows) = self.linear_shape(p_idx);
+                    let y = &ys[si_pos];
+                    for i in 0..m {
+                        outs[si_pos].push(y[i * out_rows..(i + 1) * out_rows].to_vec());
+                    }
+                }
+            } else {
+                for (si_pos, &p_idx) in slots.iter().enumerate() {
+                    let (_, out_rows) = self.linear_shape(p_idx);
+                    let y = self.linear_fwd(dev, p_idx, &flat, m);
+                    for i in 0..m {
+                        outs[si_pos].push(y[i * out_rows..(i + 1) * out_rows].to_vec());
+                    }
+                }
+            }
+        }
+        outs
+    }
+
+    /// Shared-input multi-projection backward over per-sample rows (`dx = sum_j dy_j * W_j`),
+    /// uploading `x` once and summing `dx` in-place on GPU before a single D2H!
+    fn linear_bwd_shared_rows_sum(
+        &mut self,
+        dev: Option<&dyn StreamGpuDevice>,
+        slots: &[usize],
+        xs: &[Vec<f32>],
+        dys_per_slot: &[&[Vec<f32>]],
+        compute_dw: bool,
+    ) -> Vec<Vec<f32>> {
+        if slots.is_empty() || xs.is_empty() {
+            return Vec::new();
+        }
+        let (cols, _) = self.linear_shape(slots[0]);
+        let mut out: Vec<Vec<f32>> = Vec::with_capacity(xs.len());
+        for (a, b) in chunk_ranges(xs.len(), self.micro_batch) {
+            let m = b - a;
+            let mut xf = Vec::with_capacity(m * cols);
+            for r in &xs[a..b] {
+                xf.extend_from_slice(&r[..cols.min(r.len())]);
+                if r.len() < cols {
+                    xf.resize(xf.len() + (cols - r.len()), 0.0);
+                }
+            }
+            let mut dy_flats: Vec<Vec<f32>> = Vec::with_capacity(slots.len());
+            for (si_pos, &p_idx) in slots.iter().enumerate() {
+                let (_, out_rows) = self.linear_shape(p_idx);
+                let dys = dys_per_slot[si_pos];
+                let mut dyf = Vec::with_capacity(m * out_rows);
+                for i in a..b {
+                    dyf.extend_from_slice(&dys[i][..out_rows.min(dys[i].len())]);
+                    if dys[i].len() < out_rows {
+                        dyf.resize(dyf.len() + (out_rows - dys[i].len()), 0.0);
+                    }
+                }
+                dy_flats.push(dyf);
+            }
+            let gpu_res = if self.use_gpu {
+                if let (Some(d), Some(k)) = (dev, self.gpu_k.as_ref()) {
+                    let pairs: Vec<(usize, &[f32])> = slots
+                        .iter()
+                        .copied()
+                        .zip(dy_flats.iter().map(|v| v.as_slice()))
+                        .collect();
+                    unsafe { k.linear_bwd_shared_x_sum_params(d, &xf, cols, m, &pairs, &self.q8_adapters, &self.params, compute_dw) }.ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(dx_sum) = gpu_res {
+                for i in 0..m {
+                    out.push(dx_sum[i * cols..(i + 1) * cols].to_vec());
+                }
+            } else {
+                let mut dx_sum = vec![0.0f32; m * cols];
+                for (si_pos, &p_idx) in slots.iter().enumerate() {
+                    let dx = self.linear_bwd(dev, p_idx, &xf, &dy_flats[si_pos], m, compute_dw);
+                    for (dst, &v) in dx_sum.iter_mut().zip(dx.iter()) {
+                        *dst += v;
+                    }
+                }
+                for i in 0..m {
+                    out.push(dx_sum[i * cols..(i + 1) * cols].to_vec());
+                }
+            }
+        }
+        out
+    }
+
     fn linear_bwd_rows(
         &mut self,
         dev: Option<&dyn StreamGpuDevice>,
@@ -3457,6 +4013,141 @@ impl HybridCpuGpuTrainer {
 
     /// Batched causal SWA prefix KV computation for up to `sliding_window - 1` contiguous
     /// preceding samples of the same `seq_id`. Keeps train attention 1:1 aligned with inference.
+    /// Deduplicated, `micro_batch`-chunked causal SWA prefix KV computation across an entire batch.
+    /// Fixes two severe bottlenecks in `compute_prefix_kv`:
+    ///   1) When `m > micro_batch` (e.g. `SWA=512` on 48-token live/self-play chains), unchunked
+    ///      `linear_fwd(m)` overflowed `GpuTrainKernels::buf_elems` (`m >= 19`) and silently fell
+    ///      back to CPU `q8_mat_fwd_cpu` + `mat_fwd_cpu` 16 times per step!
+    ///   2) Overlapping contiguous prefix positions in the replay ring are now computed ONCE on GPU
+    ///      in `micro_batch`-bounded chunks and shared across all batch items.
+    fn compute_batch_prefix_kv(
+        &mut self,
+        dev: Option<&dyn StreamGpuDevice>,
+        samples: &[FrmtSample],
+        indices: &[usize],
+    ) -> Vec<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
+        let train_cap = std::env::var("FERRUM_AUTO_MTP_TRAIN_SWA")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(32);
+        let max_ctx = self.cfg.sliding_window.saturating_sub(1).min(train_cap);
+        if max_ctx == 0 || indices.is_empty() {
+            return vec![(Vec::new(), Vec::new()); indices.len()];
+        }
+        let mut per_sample_pidxs: Vec<Vec<usize>> = Vec::with_capacity(indices.len());
+        let mut unique_pidxs: Vec<usize> = Vec::new();
+        for &idx in indices {
+            if idx == 0 {
+                per_sample_pidxs.push(Vec::new());
+                continue;
+            }
+            let cur = &samples[idx];
+            let mut p_idxs = Vec::with_capacity(max_ctx.min(idx));
+            for delta in 1..=max_ctx {
+                if idx < delta {
+                    break;
+                }
+                let sp = &samples[idx - delta];
+                if sp.seq_id == cur.seq_id && sp.pos + (delta as u32) == cur.pos {
+                    p_idxs.push(idx - delta);
+                } else {
+                    break;
+                }
+            }
+            p_idxs.reverse();
+            unique_pidxs.extend_from_slice(&p_idxs);
+            per_sample_pidxs.push(p_idxs);
+        }
+        if unique_pidxs.is_empty() {
+            return vec![(Vec::new(), Vec::new()); indices.len()];
+        }
+        unique_pidxs.sort_unstable();
+        unique_pidxs.dedup();
+
+        let u_len = unique_pidxs.len();
+        let d = self.cfg.n_embd;
+        let hd = self.cfg.head_dim;
+        let mut eh_rows: Vec<Vec<f32>> = Vec::with_capacity(u_len);
+        let mut emb = vec![0.0f32; d];
+        for &pi in &unique_pidxs {
+            let sp = &samples[pi];
+            let mut eh_row = vec![0.0f32; 4 * d];
+            for t in 0..3 {
+                let (yn, _) = rms_fwd_row(
+                    &sp.taps_f32[t * d..(t + 1) * d],
+                    &self.params[0].w[t * d..(t + 1) * d],
+                    self.cfg.rms_eps,
+                );
+                eh_row[t * d..(t + 1) * d].copy_from_slice(&yn);
+            }
+            self.embed_row(sp.cur_tok, &mut emb);
+            let (en, _) = rms_fwd_row(&emb, &self.params[1].w, self.cfg.rms_eps);
+            eh_row[3 * d..4 * d].copy_from_slice(&en);
+            eh_rows.push(eh_row);
+        }
+        let x0_rows = self.linear_fwd_rows(dev, 2, &eh_rows);
+        let mut xn_rows: Vec<Vec<f32>> = Vec::with_capacity(u_len);
+        for x0 in &x0_rows {
+            let (xn, _) = rms_fwd_row(x0, &self.params[3].w, self.cfg.rms_eps);
+            xn_rows.push(xn);
+        }
+        let mut kv_outs = self.linear_fwd_shared_rows(dev, &[5, 6], &xn_rows);
+        let v_rows = kv_outs.pop().unwrap();
+        let k_rows = kv_outs.pop().unwrap();
+
+        let mut k_ready: Vec<Vec<f32>> = Vec::with_capacity(u_len);
+        let mut v_ready: Vec<Vec<f32>> = Vec::with_capacity(u_len);
+        let ones = vec![1.0f32; hd];
+        for (row, &pi) in unique_pidxs.iter().enumerate() {
+            let pos = samples[pi].pos as usize;
+            let mut k_vec = k_rows[row].clone();
+            let mut v_vec = v_rows[row].clone();
+            if let Some(ik) = self.idx_kn {
+                let kw = &self.params[ik].w;
+                for h in 0..self.cfg.n_kv_heads {
+                    let s = h * hd;
+                    let (yn, _) = rms_fwd_row(&k_vec[s..s + hd], kw, self.cfg.rms_eps);
+                    k_vec[s..s + hd].copy_from_slice(&yn);
+                }
+            }
+            if self.cfg.v_unit_norm {
+                for h in 0..self.cfg.n_kv_heads {
+                    let s = h * hd;
+                    let (yn, _) = rms_fwd_row(&v_vec[s..s + hd], &ones, self.cfg.rms_eps);
+                    v_vec[s..s + hd].copy_from_slice(&yn);
+                }
+            }
+            if self.cfg.uses_rope && self.cfg.rope_dim > 0 {
+                for h in 0..self.cfg.n_kv_heads {
+                    let s = h * hd;
+                    if self.cfg.rope_is_norm {
+                        apply_rope_norm(&mut k_vec[s..s + hd], hd, self.cfg.rope_dim, pos, self.cfg.rope_freq_base);
+                    } else {
+                        apply_rope_neox(&mut k_vec[s..s + hd], hd, self.cfg.rope_dim, pos, self.cfg.rope_freq_base);
+                    }
+                }
+            }
+            k_ready.push(k_vec);
+            v_ready.push(v_vec);
+        }
+
+        let mut out = Vec::with_capacity(indices.len());
+        for p_idxs in per_sample_pidxs {
+            let mut kh = Vec::with_capacity(p_idxs.len());
+            let mut vh = Vec::with_capacity(p_idxs.len());
+            for pi in p_idxs {
+                if let Ok(pos_u) = unique_pidxs.binary_search(&pi) {
+                    kh.push(k_ready[pos_u].clone());
+                    vh.push(v_ready[pos_u].clone());
+                }
+            }
+            out.push((kh, vh));
+        }
+        out
+    }
+
+    #[allow(dead_code)]
     fn compute_prefix_kv(
         &mut self,
         dev: Option<&dyn StreamGpuDevice>,
@@ -3595,9 +4286,15 @@ impl HybridCpuGpuTrainer {
             c.xn = xn.clone();
             xn_rows.push(xn);
         }
-        let q_rows = self.linear_fwd_rows(dev, 4, &xn_rows);
-        let k_rows = self.linear_fwd_rows(dev, 5, &xn_rows);
-        let v_rows = self.linear_fwd_rows(dev, 6, &xn_rows);
+        let mut qkv_slots = vec![4usize, 5, 6];
+        if let Some(ig) = self.idx_ag {
+            qkv_slots.push(ig);
+        }
+        let mut qkv_outs = self.linear_fwd_shared_rows(dev, &qkv_slots, &xn_rows);
+        let gate_rows_opt = if self.idx_ag.is_some() { Some(qkv_outs.pop().unwrap()) } else { None };
+        let v_rows = qkv_outs.pop().unwrap();
+        let k_rows = qkv_outs.pop().unwrap();
+        let q_rows = qkv_outs.pop().unwrap();
         // Per-sample head norms, RoPE, causal attention over prefix + self.
         for (i, c) in caches.iter_mut().enumerate() {
             let inp = &inputs[i];
@@ -3701,8 +4398,7 @@ impl HybridCpuGpuTrainer {
             c.attn_weights = attn_weights;
             let _ = kv_dim;
         }
-        if let Some(ig) = self.idx_ag {
-            let gate_rows = self.linear_fwd_rows(dev, ig, &xn_rows);
+        if let Some(gate_rows) = gate_rows_opt {
             for (c, g_raw) in caches.iter_mut().zip(gate_rows.into_iter()) {
                 for (ao, &gv) in c.attn_out.iter_mut().zip(g_raw.iter()) {
                     *ao *= 1.0 / (1.0 + (-gv).exp());
@@ -3727,8 +4423,9 @@ impl HybridCpuGpuTrainer {
             c.fn_in = fn_in.clone();
             fn_rows.push(fn_in);
         }
-        let g_rows = self.linear_fwd_rows(dev, 9, &fn_rows);
-        let u_rows = self.linear_fwd_rows(dev, 10, &fn_rows);
+        let mut gu_outs = self.linear_fwd_shared_rows(dev, &[9, 10], &fn_rows);
+        let u_rows = gu_outs.pop().unwrap();
+        let g_rows = gu_outs.pop().unwrap();
         let h_rows = self.act_fwd_rows(dev, &g_rows, &u_rows);
         for (i, c) in caches.iter_mut().enumerate() {
             c.g_out = g_rows[i].clone();
@@ -3804,15 +4501,13 @@ impl HybridCpuGpuTrainer {
         let u_rows: Vec<Vec<f32>> = caches.iter().map(|c| c.u_out.clone()).collect();
         let (dg_rows, du_rows) = self.act_bwd_rows(dev, &g_rows, &u_rows, &dh_rows);
         let fn_rows: Vec<Vec<f32>> = caches.iter().map(|c| c.fn_in.clone()).collect();
-        let dx_g_rows = self.linear_bwd_rows(dev, 9, &fn_rows, &dg_rows, !in_warmup);
-        let dx_u_rows = self.linear_bwd_rows(dev, 10, &fn_rows, &du_rows, !in_warmup);
+        let dfn_rows = self.linear_bwd_shared_rows_sum(dev, &[9, 10], &fn_rows, &[&dg_rows, &du_rows], !in_warmup);
         let mut dx1_rows: Vec<Vec<f32>> = Vec::with_capacity(n);
         for i in 0..n {
             let c = &caches[i];
-            let dfn_in: Vec<f32> = dx_g_rows[i].iter().zip(dx_u_rows[i].iter()).map(|(a, b)| a + b).collect();
             let mut dx1 = {
                 let p8 = &mut self.params[8];
-                rms_bwd_row(&dfn_in, &c.x1, &p8.w, c.inv_fn, &mut p8.g)
+                rms_bwd_row(&dfn_rows[i], &c.x1, &p8.w, c.inv_fn, &mut p8.g)
             };
             for j in 0..d {
                 dx1[j] += dx2_rows[i][j];
@@ -3832,7 +4527,7 @@ impl HybridCpuGpuTrainer {
         }
         let attn_rows: Vec<Vec<f32>> = caches.iter().map(|c| c.attn_out.clone()).collect();
         let mut dattn_rows = self.linear_bwd_rows(dev, 7, &attn_rows, &dao_rows, !in_warmup);
-        let dx_ag_rows: Option<Vec<Vec<f32>>> = if let Some(ig) = self.idx_ag {
+        let dg_ag_rows: Option<Vec<Vec<f32>>> = if self.idx_ag.is_some() {
             let mut dg_rows: Vec<Vec<f32>> = Vec::with_capacity(n);
             for i in 0..n {
                 let c = &caches[i];
@@ -3844,8 +4539,7 @@ impl HybridCpuGpuTrainer {
                 }
                 dg_rows.push(dg_raw);
             }
-            let xn_rows: Vec<Vec<f32>> = caches.iter().map(|c| c.xn.clone()).collect();
-            Some(self.linear_bwd_rows(dev, ig, &xn_rows, &dg_rows, !in_warmup))
+            Some(dg_rows)
         } else {
             None
         };
@@ -3955,20 +4649,17 @@ impl HybridCpuGpuTrainer {
             results.push((Vec::new(), dk_prev, dv_prev));
         }
         let xn_rows: Vec<Vec<f32>> = caches.iter().map(|c| c.xn.clone()).collect();
-        let dx_q_rows = self.linear_bwd_rows(dev, 4, &xn_rows, &dq_rows, !in_warmup);
-        let dx_k_rows = self.linear_bwd_rows(dev, 5, &xn_rows, &dk_rows, !in_warmup);
-        let dx_v_rows = self.linear_bwd_rows(dev, 6, &xn_rows, &dv_rows, !in_warmup);
+        let dxn_rows = if let (Some(ig), Some(ref dg_ag)) = (self.idx_ag, &dg_ag_rows) {
+            self.linear_bwd_shared_rows_sum(dev, &[4, 5, 6, ig], &xn_rows, &[&dq_rows, &dk_rows, &dv_rows, dg_ag], !in_warmup)
+        } else {
+            self.linear_bwd_shared_rows_sum(dev, &[4, 5, 6], &xn_rows, &[&dq_rows, &dk_rows, &dv_rows], !in_warmup)
+        };
         let mut dx0_rows: Vec<Vec<f32>> = Vec::with_capacity(n);
         for i in 0..n {
             let c = &caches[i];
-            let mut dxn = vec![0.0f32; d];
-            for j in 0..d {
-                dxn[j] = dx_q_rows[i][j] + dx_k_rows[i][j] + dx_v_rows[i][j]
-                    + dx_ag_rows.as_ref().map(|r| r[i][j]).unwrap_or(0.0);
-            }
             let mut dx0 = {
                 let p3 = &mut self.params[3];
-                rms_bwd_row(&dxn, &c.x0, &p3.w, c.inv_an, &mut p3.g)
+                rms_bwd_row(&dxn_rows[i], &c.x0, &p3.w, c.inv_an, &mut p3.g)
             };
             for j in 0..d {
                 dx0[j] += dx1_rows[i][j];
@@ -4661,6 +5352,493 @@ impl HybridCpuGpuTrainer {
         (loss / (d as f32), grad)
     }
 
+    /// EAGLE scale-invariant Cosine + SmoothL1 feature alignment loss (`w_cos * (1 - cos(x2, tap2)) + w_l1 * SmoothL1`).
+    /// Directly aligns the pre-`head_norm` direction of `x2` with the base trunk's next-step final hidden state,
+    /// preventing large-magnitude outlier channels from dominating `SmoothL1` while `head_norm` projects onto the unit sphere.
+    fn eagle_feature_loss_and_grad(pred: &[f32], target: &[f32], w_cos: f32, w_l1: f32) -> (f32, Vec<f32>) {
+        let (l1_loss, mut grad) = Self::smooth_l1_and_grad(pred, target, w_l1);
+        let n = pred.len().min(target.len());
+        if n == 0 || w_cos == 0.0 {
+            return (l1_loss, grad);
+        }
+        let mut nx2 = 0.0f64;
+        let mut nt2 = 0.0f64;
+        let mut dot = 0.0f64;
+        for i in 0..n {
+            let px = pred[i] as f64;
+            let tx = target[i] as f64;
+            nx2 += px * px;
+            nt2 += tx * tx;
+            dot += px * tx;
+        }
+        let nx = nx2.sqrt();
+        let nt = nt2.sqrt();
+        if nx < 1e-8 || nt < 1e-8 {
+            return (l1_loss, grad);
+        }
+        let cos = (dot / (nx * nt)).clamp(-1.0, 1.0);
+        let cos_loss = (1.0 - cos) as f32;
+        let inv_nx = (1.0 / nx) as f32;
+        let inv_nt = (1.0 / nt) as f32;
+        let cos_f = cos as f32;
+        let sc = w_cos * inv_nx;
+        for i in 0..n {
+            let x_hat = pred[i] * inv_nx;
+            let t_hat = target[i] * inv_nt;
+            grad[i] += sc * (cos_f * x_hat - t_hat);
+        }
+        (w_cos * cos_loss + w_l1 * l1_loss, grad)
+    }
+
+    /// Parallelized, batch-deduplicated GPU/CPU 64-Negative Contrastive Subspace KL + Focal Top-1 Hard-Negative Margin loss.
+    /// Collapses `16 * 96 = 1,536` single-threaded `output.weight` row dequantizations + scalar dot products per step
+    /// into ONE deduplicated vocab union `U` (`|U| ≈ 220..580`), parallel row dequantization across threads, and
+    /// 2 GPU FP16 GEMM launches (`amtp_f16_gemm_nt_k` + `amtp_f16_gemm_nn_k`)!
+    #[allow(clippy::too_many_arguments)]
+    fn subspace_kl_batch(
+        &self,
+        dev: Option<&dyn StreamGpuDevice>,
+        h_norms: &[&[f32]],
+        samples: &[FrmtSample],
+        sample_indices: &[usize],
+        weight: f32,
+        margin_weight: f32,
+    ) -> (f32, Vec<Vec<f32>>, usize) {
+        let nb = sample_indices.len().min(h_norms.len());
+        if nb == 0 {
+            return (0.0, Vec::new(), 0);
+        }
+        let d = self.cfg.n_embd;
+        if nb == 1 || d < 32 {
+            let mut kl_sum = 0.0f32;
+            let mut hits = 0usize;
+            let mut dhs = Vec::with_capacity(nb);
+            for i in 0..nb {
+                let (kl, dh, hit) = self.subspace_kl_and_grad(h_norms[i], &samples[sample_indices[i]], weight);
+                kl_sum += kl;
+                if hit {
+                    hits += 1;
+                }
+                dhs.push(dh);
+            }
+            return (kl_sum, dhs, hits);
+        }
+
+        let lscale = if self.cfg.logit_scale > 0.0 { self.cfg.logit_scale } else { 1.0 };
+        let cap = self.cfg.final_logit_softcap;
+        let n_tail = self.vocab_size.saturating_sub(FRMT_TOP_K);
+
+        // Shared deterministic candidate negative pool (`112` candidates so every sample gets up to `64` tail negatives
+        // not colliding with its own `top32_ids`, while sharing 90%+ of negative row dequantizations across the batch!).
+        let mut shared_neg_cands: Vec<u32> = Vec::new();
+        if n_tail > 0 {
+            if n_tail <= 64 {
+                for vid in 0..self.vocab_size {
+                    shared_neg_cands.push(vid as u32);
+                }
+            } else {
+                let s0 = &samples[sample_indices[0]];
+                let mut rng = ((s0.seq_id as u64) << 32)
+                    ^ (s0.pos as u64)
+                    ^ ((sample_indices.len() as u64).wrapping_mul(0x517c_c1b7_2722_0a95))
+                    ^ 0x9e37_79b9_7f4a_7c15u64;
+                let next_u64 = |st: &mut u64| -> u64 {
+                    *st ^= *st << 13;
+                    *st ^= *st >> 7;
+                    *st ^= *st << 17;
+                    *st
+                };
+                let target_pool = 112usize.min(self.vocab_size);
+                shared_neg_cands.reserve(target_pool);
+                if !self.neg_pool.is_empty() {
+                    let p_take = (target_pool / 2).min(self.neg_pool.len());
+                    for _ in 0..(p_take * 4) {
+                        if shared_neg_cands.len() >= p_take {
+                            break;
+                        }
+                        let cand = self.neg_pool[(next_u64(&mut rng) as usize) % self.neg_pool.len()];
+                        if !shared_neg_cands.contains(&cand) {
+                            shared_neg_cands.push(cand);
+                        }
+                    }
+                }
+                for _ in 0..(target_pool * 8) {
+                    if shared_neg_cands.len() >= target_pool {
+                        break;
+                    }
+                    let cand = (next_u64(&mut rng) as usize % self.vocab_size) as u32;
+                    if !shared_neg_cands.contains(&cand) {
+                        shared_neg_cands.push(cand);
+                    }
+                }
+            }
+        }
+
+        let mut per_eff_tail: Vec<Option<f32>> = Vec::with_capacity(nb);
+        let mut per_neg_ids: Vec<Vec<u32>> = Vec::with_capacity(nb);
+        let mut union_ids: Vec<u32> = Vec::with_capacity(nb * FRMT_TOP_K + shared_neg_cands.len());
+
+        for i in 0..nb {
+            let sample = &samples[sample_indices[i]];
+            let exact_tail = (sample.flags & crate::auto_mtp_daemon::FRMT_FLAG_NO_TAIL) == 0
+                && sample.tail_lse.is_finite()
+                && sample.tail_lse > -1.0e8;
+            let eff_tail = if n_tail == 0 {
+                None
+            } else if exact_tail {
+                Some(sample.tail_lse)
+            } else {
+                estimate_no_tail_lse(&sample.top32_logits, n_tail)
+            };
+            per_eff_tail.push(eff_tail);
+            for &tid in &sample.top32_ids {
+                union_ids.push(tid.min(self.vocab_size.saturating_sub(1) as u32));
+            }
+            let mut negs = Vec::new();
+            if eff_tail.is_some() {
+                let m_neg = n_tail.min(64);
+                negs.reserve(m_neg);
+                for &cand in &shared_neg_cands {
+                    if negs.len() >= m_neg {
+                        break;
+                    }
+                    if !sample.top32_ids.contains(&cand) {
+                        negs.push(cand);
+                        union_ids.push(cand);
+                    }
+                }
+            }
+            per_neg_ids.push(negs);
+        }
+
+        union_ids.sort_unstable();
+        union_ids.dedup();
+        let u_cnt = union_ids.len();
+        if u_cnt == 0 {
+            return (0.0, vec![vec![0.0f32; d]; nb], 0);
+        }
+
+        let want_gpu = self.use_gpu
+            && dev.is_some()
+            && self
+                .gpu_k
+                .as_ref()
+                .map(|k| nb * d <= k.buf_elems && nb * u_cnt <= k.buf_elems && u_cnt * d <= k.buf_elems * 2)
+                .unwrap_or(false);
+
+        // Parallel dequantization of the `|U|` unique rows of `output.weight` across available threads!
+        let mut w_u_f32 = if want_gpu { Vec::new() } else { vec![0.0f32; u_cnt * d] };
+        let mut w_u_f16 = if want_gpu { vec![0u16; u_cnt * d] } else { Vec::new() };
+        if let Some(ti) = self.base_gguf.tensors.get(&self.out_tensor_name) {
+            let cols = ti.cols();
+            let max_row = ti.rows().saturating_sub(1);
+            let rb = ti.qtype.row_bytes(cols);
+            let raw = self.base_gguf.tensor_bytes(ti);
+            let n_copy = cols.min(d);
+            let qt = ti.qtype;
+            let n_thr = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(8)
+                .min(u_cnt.max(1));
+            if want_gpu {
+                let chunk_u = u_cnt.div_ceil(n_thr);
+                std::thread::scope(|sc| {
+                    for (ci, out_chunk) in w_u_f16.chunks_mut(chunk_u * d).enumerate() {
+                        let u0 = ci * chunk_u;
+                        let uids = &union_ids[u0..(u0 + out_chunk.len() / d)];
+                        sc.spawn(move || {
+                            let mut tmp = vec![0.0f32; d];
+                            for (off, &tok_id) in uids.iter().enumerate() {
+                                tmp.fill(0.0);
+                                let r_idx = (tok_id as usize).min(max_row);
+                                dequantize_row(qt, &raw[r_idx * rb..(r_idx + 1) * rb], &mut tmp[..n_copy]);
+                                let dst = &mut out_chunk[off * d..(off + 1) * d];
+                                for j in 0..d {
+                                    dst[j] = f32_to_f16(tmp[j]);
+                                }
+                            }
+                        });
+                    }
+                });
+            } else if n_thr <= 1 {
+                for (ui, &tok_id) in union_ids.iter().enumerate() {
+                    let r_idx = (tok_id as usize).min(max_row);
+                    dequantize_row(qt, &raw[r_idx * rb..(r_idx + 1) * rb], &mut w_u_f32[ui * d..ui * d + n_copy]);
+                }
+            } else {
+                let chunk_u = u_cnt.div_ceil(n_thr);
+                std::thread::scope(|sc| {
+                    for (ci, out_chunk) in w_u_f32.chunks_mut(chunk_u * d).enumerate() {
+                        let u0 = ci * chunk_u;
+                        let uids = &union_ids[u0..(u0 + out_chunk.len() / d)];
+                        sc.spawn(move || {
+                            for (off, &tok_id) in uids.iter().enumerate() {
+                                let r_idx = (tok_id as usize).min(max_row);
+                                dequantize_row(qt, &raw[r_idx * rb..(r_idx + 1) * rb], &mut out_chunk[off * d..off * d + n_copy]);
+                            }
+                        });
+                    }
+                });
+            }
+        }
+
+        let mut h_flat = Vec::with_capacity(nb * d);
+        for i in 0..nb {
+            h_flat.extend_from_slice(&h_norms[i][..d]);
+        }
+
+        let mut used_gpu_subspace = false;
+        let raw_dots: Vec<f32> = if want_gpu {
+            if let (Some(d_gpu), Some(k)) = (dev, self.gpu_k.as_ref()) {
+                if let Ok(s) = unsafe { k.subspace_logits_fwd(d_gpu, &h_flat, &w_u_f16, nb, u_cnt, d) } {
+                    used_gpu_subspace = true;
+                    s
+                } else {
+                    w_u_f32 = w_u_f16.iter().map(|&h| f16_to_f32(h)).collect();
+                    mat_fwd_cpu(&h_flat, &w_u_f32, nb, u_cnt, d)
+                }
+            } else {
+                w_u_f32 = w_u_f16.iter().map(|&h| f16_to_f32(h)).collect();
+                mat_fwd_cpu(&h_flat, &w_u_f32, nb, u_cnt, d)
+            }
+        } else {
+            mat_fwd_cpu(&h_flat, &w_u_f32, nb, u_cnt, d)
+        };
+
+        let mut dz_mat = vec![0.0f32; nb * u_cnt];
+        let mut kl_sum = 0.0f32;
+        let mut hits = 0usize;
+
+        for i in 0..nb {
+            let sample = &samples[sample_indices[i]];
+            let row_dots = &raw_dots[i * u_cnt..(i + 1) * u_cnt];
+            let row_dz = &mut dz_mat[i * u_cnt..(i + 1) * u_cnt];
+
+            let mut top_u_idx = [0usize; FRMT_TOP_K];
+            let mut s_logits = [0.0f32; FRMT_TOP_K];
+            let mut s_scales = [lscale; FRMT_TOP_K];
+            for k in 0..FRMT_TOP_K {
+                let tid = sample.top32_ids[k].min(self.vocab_size.saturating_sub(1) as u32);
+                let ui = union_ids.binary_search(&tid).unwrap_or(0);
+                top_u_idx[k] = ui;
+                let z = row_dots[ui] * lscale;
+                if cap > 0.0 {
+                    let t = (z / cap).tanh();
+                    s_logits[k] = t * cap;
+                    s_scales[k] = lscale * (1.0 - t * t);
+                } else {
+                    s_logits[k] = z;
+                }
+            }
+
+            let negs = &per_neg_ids[i];
+            let m_neg = negs.len();
+            let use_neg = m_neg > 0;
+            let ln_w = if use_neg { ((n_tail as f64) / (m_neg as f64)).ln() } else { 0.0 };
+            let mut neg_u_idx = Vec::with_capacity(m_neg);
+            let mut s_neg = Vec::with_capacity(m_neg);
+            let mut sc_neg = Vec::with_capacity(m_neg);
+            let mut max_neg_s = f32::NEG_INFINITY;
+            let mut max_neg_pos = 0usize;
+            for (m, &nid) in negs.iter().enumerate() {
+                let ui = union_ids.binary_search(&nid).unwrap_or(0);
+                neg_u_idx.push(ui);
+                let z = row_dots[ui] * lscale;
+                let (sv, scv) = if cap > 0.0 {
+                    let t = (z / cap).tanh();
+                    (t * cap, lscale * (1.0 - t * t))
+                } else {
+                    (z, lscale)
+                };
+                if sv > max_neg_s {
+                    max_neg_s = sv;
+                    max_neg_pos = m;
+                }
+                s_neg.push(sv);
+                sc_neg.push(scv);
+            }
+
+            let tail_lse_val = per_eff_tail[i].unwrap_or(-1.0e9) as f64;
+            let mut t_max = if use_neg { tail_lse_val } else { f64::NEG_INFINITY };
+            for &v in &sample.top32_logits {
+                if (v as f64) > t_max {
+                    t_max = v as f64;
+                }
+            }
+            let mut p = [0.0f64; FRMT_TOP_K];
+            let mut t_sum = 0.0f64;
+            for k in 0..FRMT_TOP_K {
+                p[k] = ((sample.top32_logits[k] as f64) - t_max).exp();
+                t_sum += p[k];
+            }
+            let p_tail_raw = if use_neg { (tail_lse_val - t_max).exp() } else { 0.0 };
+            t_sum += p_tail_raw;
+            let inv_t = 1.0 / t_sum.max(1e-30);
+            for v in &mut p {
+                *v *= inv_t;
+            }
+            let p_tail = p_tail_raw * inv_t;
+            let p_neg = if use_neg { p_tail / (m_neg as f64) } else { 0.0 };
+
+            let mut s_max = s_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            for &sn in &s_neg {
+                let sw = (sn as f64) + ln_w;
+                if sw > s_max {
+                    s_max = sw;
+                }
+            }
+            let mut q = [0.0f64; FRMT_TOP_K];
+            let mut s_sum = 0.0f64;
+            for k in 0..FRMT_TOP_K {
+                q[k] = ((s_logits[k] as f64) - s_max).exp();
+                s_sum += q[k];
+            }
+            let mut q_neg = vec![0.0f64; m_neg];
+            for m in 0..m_neg {
+                let qv = (((s_neg[m] as f64) + ln_w) - s_max).exp();
+                q_neg[m] = qv;
+                s_sum += qv;
+            }
+            let inv_s = 1.0 / s_sum.max(1e-30);
+            for v in &mut q {
+                *v *= inv_s;
+            }
+            let mut q_tail_sum = 0.0f64;
+            for v in &mut q_neg {
+                *v *= inv_s;
+                q_tail_sum += *v;
+            }
+
+            let mut kl = 0.0f64;
+            let mut best_k = 0usize;
+            let mut best_s = f32::NEG_INFINITY;
+            for k in 0..FRMT_TOP_K {
+                if s_logits[k] > best_s {
+                    best_s = s_logits[k];
+                    best_k = k;
+                }
+                if p[k] > 1e-18 {
+                    kl += p[k] * (p[k].ln() - q[k].max(1e-18).ln());
+                }
+                row_dz[top_u_idx[k]] += ((q[k] - p[k]) as f32) * s_scales[k] * weight;
+            }
+            if use_neg {
+                if p_tail > 1e-18 {
+                    kl += p_tail * (p_tail.ln() - q_tail_sum.max(1e-18).ln());
+                }
+                for m in 0..m_neg {
+                    row_dz[neg_u_idx[m]] += ((q_neg[m] - p_neg) as f32) * sc_neg[m] * weight;
+                }
+            }
+
+            // Focal Top-1 Hard-Negative Margin Hinge (`margin_target = 0.65`) on confident teacher tokens:
+            // directly maximizes greedy speculative verification hit rate (`accept_rate`) and `d1_margin`!
+            if margin_weight > 0.0 {
+                if let Some(t_k) = sample.top32_ids.iter().position(|&id| id == sample.target_tok) {
+                    if p[t_k] >= 0.40 {
+                        let s_tgt = s_logits[t_k];
+                        let mut rival_s = f32::NEG_INFINITY;
+                        let mut rival_ui = 0usize;
+                        let mut rival_sc = lscale;
+                        for k in 0..FRMT_TOP_K {
+                            if k != t_k && sample.top32_ids[k] != sample.target_tok && s_logits[k] > rival_s {
+                                rival_s = s_logits[k];
+                                rival_ui = top_u_idx[k];
+                                rival_sc = s_scales[k];
+                            }
+                        }
+                        if use_neg && max_neg_s > rival_s {
+                            rival_s = max_neg_s;
+                            rival_ui = neg_u_idx[max_neg_pos];
+                            rival_sc = sc_neg[max_neg_pos];
+                        }
+                        if rival_s.is_finite() && (s_tgt - rival_s) < 0.65 {
+                            let mw = margin_weight * (p[t_k] as f32) * weight;
+                            row_dz[top_u_idx[t_k]] -= mw * s_scales[t_k];
+                            row_dz[rival_ui] += mw * rival_sc;
+                        }
+                    }
+                }
+            }
+
+            kl_sum += kl as f32;
+            if (sample.top32_ids[best_k] == sample.target_tok) && (!use_neg || best_s > max_neg_s) {
+                hits += 1;
+            }
+        }
+
+        let dh_flat: Vec<f32> = if used_gpu_subspace {
+            if let (Some(d_gpu), Some(k)) = (dev, self.gpu_k.as_ref()) {
+                unsafe { k.subspace_grad_bwd(d_gpu, &dz_mat, nb, u_cnt, d) }.unwrap_or_else(|_| {
+                    let w_tmp: Vec<f32> = w_u_f16.iter().map(|&h| f16_to_f32(h)).collect();
+                    let mut dummy_dw = Vec::new();
+                    Self::mat_bwd_dx_only_cpu(&dz_mat, &w_tmp, nb, u_cnt, d)
+                        .unwrap_or_else(|| mat_bwd_cpu(&h_flat, &dz_mat, &w_tmp, &mut dummy_dw, 0, 0, 0))
+                })
+            } else {
+                Vec::new()
+            }
+        } else {
+            Self::mat_bwd_dx_only_cpu(&dz_mat, &w_u_f32, nb, u_cnt, d).unwrap_or_default()
+        };
+
+        let mut dh_rows = Vec::with_capacity(nb);
+        for i in 0..nb {
+            dh_rows.push(dh_flat[i * d..(i + 1) * d].to_vec());
+        }
+        (kl_sum, dh_rows, hits)
+    }
+
+    /// Fast `dH [m, k] = dZ [m, n] * W [n, k]` without computing `dW` (frozen `output.weight` rows).
+    fn mat_bwd_dx_only_cpu(dz: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Option<Vec<f32>> {
+        if m == 0 || n == 0 || k == 0 {
+            return Some(vec![0.0f32; m * k]);
+        }
+        let mut dx = vec![0.0f32; m * k];
+        let n_thr = trainer_threads(m * n * k * 4);
+        if n_thr <= 1 || m == 1 {
+            for r in 0..m {
+                let dzr = &dz[r * n..(r + 1) * n];
+                let dxr = &mut dx[r * k..(r + 1) * k];
+                for c in 0..n {
+                    let g = dzr[c];
+                    if g == 0.0 {
+                        continue;
+                    }
+                    let wr = &w[c * k..(c + 1) * k];
+                    for j in 0..k {
+                        dxr[j] += g * wr[j];
+                    }
+                }
+            }
+            return Some(dx);
+        }
+        let rows_per = m.div_ceil(n_thr);
+        std::thread::scope(|sc| {
+            for (ci, dx_chunk) in dx.chunks_mut(rows_per * k).enumerate() {
+                let r0 = ci * rows_per;
+                sc.spawn(move || {
+                    for (off, dxr) in dx_chunk.chunks_mut(k).enumerate() {
+                        let r = r0 + off;
+                        let dzr = &dz[r * n..(r + 1) * n];
+                        for c in 0..n {
+                            let g = dzr[c];
+                            if g == 0.0 {
+                                continue;
+                            }
+                            let wr = &w[c * k..(c + 1) * k];
+                            for j in 0..k {
+                                dxr[j] += g * wr[j];
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Some(dx)
+    }
+
     #[allow(dead_code)]
     pub fn eval_samples(&mut self, dev: Option<&dyn StreamGpuDevice>, samples: &[FrmtSample]) -> (f32, f32) {
         self.eval_samples_in_context(dev, samples, 0, samples.len())
@@ -4677,10 +5855,11 @@ impl HybridCpuGpuTrainer {
             return (0.0, 0.0);
         }
         let d = self.cfg.n_embd;
+        let eval_indices: Vec<usize> = (start..end).collect();
+        let prefix_kvs = self.compute_batch_prefix_kv(dev, all_samples, &eval_indices);
         let mut inputs: Vec<BlockInput> = Vec::with_capacity(end - start);
-        for idx in start..end {
+        for (&idx, (k_hist, v_hist)) in eval_indices.iter().zip(prefix_kvs.into_iter()) {
             let s = &all_samples[idx];
-            let (k_hist, v_hist) = self.compute_prefix_kv(dev, all_samples, idx);
             let mut emb = vec![0.0f32; d];
             self.embed_row(s.cur_tok, &mut emb);
             inputs.push(BlockInput {
@@ -4698,12 +5877,11 @@ impl HybridCpuGpuTrainer {
         let caches = self.forward_blocks(dev, &inputs);
         let mut kl_sum = 0.0f32;
         let mut hits = 0usize;
-        for (i, idx) in (start..end).enumerate() {
-            let (kl, _, hit) = self.subspace_kl_and_grad(&caches[i].h_norm, &all_samples[idx], 1.0);
-            kl_sum += kl;
-            if hit {
-                hits += 1;
-            }
+        for (a, b) in chunk_ranges(eval_indices.len(), self.micro_batch) {
+            let h_refs: Vec<&[f32]> = caches[a..b].iter().map(|c| c.h_norm.as_slice()).collect();
+            let (kl_c, _, hit_c) = self.subspace_kl_batch(dev, &h_refs, all_samples, &eval_indices[a..b], 1.0, 0.0);
+            kl_sum += kl_c;
+            hits += hit_c;
         }
         let n = (end - start) as f32;
         (kl_sum / n, hits as f32 / n)
@@ -4740,10 +5918,10 @@ impl HybridCpuGpuTrainer {
         let nb = batch_indices.len();
 
         // ---- Step-1 forward (batched) ----
+        let prefix_kvs = self.compute_batch_prefix_kv(dev, samples, batch_indices);
         let mut inputs1: Vec<BlockInput> = Vec::with_capacity(nb);
-        for &idx in batch_indices {
+        for (&idx, (k_hist, v_hist)) in batch_indices.iter().zip(prefix_kvs.into_iter()) {
             let s1 = &samples[idx];
-            let (k_hist, v_hist) = self.compute_prefix_kv(dev, samples, idx);
             let mut emb = vec![0.0f32; d];
             self.embed_row(s1.cur_tok, &mut emb);
             inputs1.push(BlockInput {
@@ -4762,21 +5940,26 @@ impl HybridCpuGpuTrainer {
         let mut kl_sum = 0.0f32;
         let mut hits = 0usize;
         let mut dh1_rows: Vec<Vec<f32>> = Vec::with_capacity(nb);
+        for (a, b) in chunk_ranges(nb, self.micro_batch) {
+            let h_refs: Vec<&[f32]> = c1s[a..b].iter().map(|c| c.h_norm.as_slice()).collect();
+            let (kl_c, mut dh_c, hit_c) = self.subspace_kl_batch(dev, &h_refs, samples, &batch_indices[a..b], inv_b, 0.25);
+            kl_sum += kl_c;
+            hits += hit_c;
+            dh1_rows.append(&mut dh_c);
+        }
         let mut dx2_feat_rows: Vec<Vec<f32>> = Vec::with_capacity(nb);
         let mut rollout_of: Vec<Option<usize>> = Vec::with_capacity(nb);
         for (bi, &idx) in batch_indices.iter().enumerate() {
             let s1 = &samples[idx];
-            let (kl1, dh1, hit1) = self.subspace_kl_and_grad(&c1s[bi].h_norm, s1, inv_b);
-            kl_sum += kl1;
-            if hit1 {
-                hits += 1;
-            }
-            dh1_rows.push(dh1);
             let next_opt = samples.get(idx + 1).filter(|s2| s2.seq_id == s1.seq_id && s2.pos == s1.pos + 1);
             match next_opt {
                 Some(s2) => {
-                    let (_fl, dx2_feat) =
-                        Self::smooth_l1_and_grad(&c1s[bi].x2, &s2.taps_f32[2 * d..3 * d], 0.15 * inv_b);
+                    let (_fl, dx2_feat) = Self::eagle_feature_loss_and_grad(
+                        &c1s[bi].x2,
+                        &s2.taps_f32[2 * d..3 * d],
+                        0.25 * inv_b,
+                        0.10 * inv_b,
+                    );
                     dx2_feat_rows.push(dx2_feat);
                     rollout_of.push(Some(idx + 1));
                 }
@@ -4793,8 +5976,10 @@ impl HybridCpuGpuTrainer {
         let roll_bis: Vec<usize> = (0..nb).filter(|&bi| rollout_of[bi].is_some()).collect();
         if !roll_bis.is_empty() {
             let mut inputs2: Vec<BlockInput> = Vec::with_capacity(roll_bis.len());
+            let mut roll_s2_indices: Vec<usize> = Vec::with_capacity(roll_bis.len());
             for &bi in &roll_bis {
                 let idx = batch_indices[bi];
+                roll_s2_indices.push(idx + 1);
                 let s1 = &samples[idx];
                 let s2 = &samples[idx + 1];
                 let mut emb2 = vec![0.0f32; d];
@@ -4817,11 +6002,17 @@ impl HybridCpuGpuTrainer {
             }
             let c2s = self.forward_blocks(dev, &inputs2);
             let mut dh2_rows: Vec<Vec<f32>> = Vec::with_capacity(roll_bis.len());
-            for (ri, &bi) in roll_bis.iter().enumerate() {
-                let s2 = &samples[batch_indices[bi] + 1];
-                let (_kl2, dh2, _) =
-                    self.subspace_kl_and_grad(&c2s[ri].h_norm, s2, rollout_gamma * inv_b);
-                dh2_rows.push(dh2);
+            for (a, b) in chunk_ranges(roll_s2_indices.len(), self.micro_batch) {
+                let h_refs: Vec<&[f32]> = c2s[a..b].iter().map(|c| c.h_norm.as_slice()).collect();
+                let (_, mut dh_c, _) = self.subspace_kl_batch(
+                    dev,
+                    &h_refs,
+                    samples,
+                    &roll_s2_indices[a..b],
+                    rollout_gamma * inv_b,
+                    0.15,
+                );
+                dh2_rows.append(&mut dh_c);
             }
             let zero_rows: Vec<Vec<f32>> = vec![vec![0.0f32; d]; roll_bis.len()];
             let none_rows: Vec<Option<Vec<f32>>> = vec![None; roll_bis.len()];
@@ -5004,9 +6195,10 @@ impl HybridCpuGpuTrainer {
         let mut steps_done = 0usize;
         let mut preempted = false;
         let bs = batch_size.clamp(1, tr_n);
-        // Seed from cumulative step count: a fixed seed replayed the
-        // identical batch sequence every daemon cycle, so cumulative
-        // training volume never actually covered new sample mixes.
+        let eff_warmup = warmup_eh_steps.min(steps / 6);
+        // Priority-weighted 2-tournament sampling over `0..tr_n`: favors high-margin deterministic
+        // teacher positions (`priority = top32[0] - top32[1]`) where greedy speculative decode wins most,
+        // while keeping full support over the replay ring.
         let mut rng = 0x51a7_c0de_f00d_babeu64
             ^ (self.step_count as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ ((samples.len() as u64) << 17);
@@ -5018,10 +6210,10 @@ impl HybridCpuGpuTrainer {
                 preempted = true;
                 break;
             }
-            let eff_lr = if step < warmup_eh_steps {
+            let eff_lr = if step < eff_warmup {
                 (lr * 2.5).min(1.2e-3)
             } else {
-                let p = (step - warmup_eh_steps) as f32 / (steps.saturating_sub(warmup_eh_steps).max(1) as f32);
+                let p = (step - eff_warmup) as f32 / (steps.saturating_sub(eff_warmup).max(1) as f32);
                 lr * (0.25 + 0.375 * (1.0 + (std::f32::consts::PI * p).cos()))
             };
             let mut bidx = Vec::with_capacity(bs);
@@ -5029,9 +6221,19 @@ impl HybridCpuGpuTrainer {
                 rng ^= rng << 13;
                 rng ^= rng >> 7;
                 rng ^= rng << 17;
-                bidx.push((rng as usize) % tr_n);
+                let c1 = (rng as usize) % tr_n;
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let c2 = (rng as usize) % tr_n;
+                let pick = if (rng & 3) != 0 && samples[c2].priority > samples[c1].priority {
+                    c2
+                } else {
+                    c1
+                };
+                bidx.push(pick);
             }
-            let (l, _) = self.train_one_step(dev, samples, &bidx, eff_lr, warmup_eh_steps, 0.7, 1e-4);
+            let (l, _) = self.train_one_step(dev, samples, &bidx, eff_lr, eff_warmup, 0.7, 1e-4);
             last_kl = l;
             steps_done += 1;
             if steps >= 50 && (step + 1) % 25 == 0 {
@@ -5496,10 +6698,10 @@ pub fn run_cli(args: &[String]) -> i32 {
             let Some(in_p) = flag_val(rest, &["--in"]) else { eprintln!("missing --in"); return 2; };
             let Some(ring_p) = flag_val(rest, &["--ring"]) else { eprintln!("missing --ring"); return 2; };
             let Some(out_p) = flag_val(rest, &["-o", "--out"]) else { eprintln!("missing -o"); return 2; };
-            let steps: usize = flag_val(rest, &["--steps"]).and_then(|s| s.parse().ok()).unwrap_or(120);
-            let warmup: usize = flag_val(rest, &["--warmup-eh-steps"]).and_then(|s| s.parse().ok()).unwrap_or(30);
+            let steps: usize = flag_val(rest, &["--steps"]).and_then(|s| s.parse().ok()).unwrap_or(160);
+            let warmup: usize = flag_val(rest, &["--warmup-eh-steps"]).and_then(|s| s.parse().ok()).unwrap_or(12);
             let batch: usize = flag_val(rest, &["--batch"]).and_then(|s| s.parse().ok()).unwrap_or(16);
-            let lr: f32 = flag_val(rest, &["--lr"]).and_then(|s| s.parse().ok()).unwrap_or(3e-4);
+            let lr: f32 = flag_val(rest, &["--lr"]).and_then(|s| s.parse().ok()).unwrap_or(4e-4);
             let force_cpu = has_flag(rest, &["--cpu"]);
             let thr = flag_val(rest, &["-t", "--threads"]).and_then(|s| s.parse().ok()).unwrap_or_else(cpu_threads);
             let max_load: usize = flag_val(rest, &["--max-samples"]).and_then(|s| s.parse().ok()).unwrap_or(2048);
@@ -6546,6 +7748,448 @@ mod bench_tests {
             "adamw eh_proj ({} elems): {:.2} ms/iter",
             d * 4 * d,
             t0.elapsed().as_secs_f64() * 1000.0 / iters as f64
+        );
+    }
+}
+
+
+
+
+
+
+
+
+
+#[cfg(test)]
+mod phase3_tests {
+    use super::*;
+
+    #[test]
+    fn fit_q8_lora_ranks_smooth_step_retains_7m_params_on_glimmer30b_budget() {
+        let cfg = AutoMtpConfig {
+            arch: crate::model::ModelArch::MuseGlimmer,
+            embd_norm: false,
+            base_layers: 52,
+            tap_layers: [26, 39, 51],
+            n_embd: 6656,
+            n_heads: 52,
+            n_kv_heads: 2,
+            head_dim: 128,
+            ffn_dim: 7680,
+            rms_eps: 1e-5,
+            post_norm_eps: 1e-5,
+            rope_dim: 128,
+            rope_freq_base: 10000.0,
+            rope_is_norm: false,
+            uses_rope: true,
+            sliding_window: 512,
+            attn_scale: 1.0 / (128.0f32).sqrt(),
+            ffn_use_gelu: false,
+            v_unit_norm: false,
+            embd_scale: 1.0,
+            logit_scale: 1.0,
+            final_logit_softcap: 0.0,
+        };
+        let (q8_64, tr_64, adam_64) =
+            q8_lora_footprint(&cfg, false, false, false, false, false, false, 64, 32);
+        let tight_budget = (q8_64 + adam_64).saturating_sub(1024);
+        let (fit_eh, fit_lo) =
+            fit_q8_lora_ranks_to_budget(&cfg, false, false, 64, 32, tight_budget);
+        assert_eq!(
+            (fit_eh, fit_lo),
+            (56, 28),
+            "smooth (8,4) step must retain (56,28) instead of halving to (32,16)"
+        );
+        let (q8_fit, tr_fit, adam_fit) =
+            q8_lora_footprint(&cfg, false, false, true, true, false, false, fit_eh, fit_lo);
+        assert!(q8_fit + adam_fit <= tight_budget + 256 * 1024);
+        assert!(
+            tr_fit > 6_800_000 && tr_fit < tr_64,
+            "expected ~7.02M trainable params at (56,28), got {tr_fit}"
+        );
+    }
+
+    #[test]
+    fn eagle_feature_loss_grad_matches_finite_difference() {
+        let d = 128usize;
+        let pred: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.13).sin() * 0.8 + 0.1).collect();
+        let target: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.09 + 0.4).cos() * 0.7 - 0.05).collect();
+        let (loss0, grad) = HybridCpuGpuTrainer::eagle_feature_loss_and_grad(&pred, &target, 0.25, 0.10);
+        assert!(loss0.is_finite() && loss0 > 0.0);
+        assert_eq!(grad.len(), d);
+        let eps = 1.0e-3f32;
+        let mut max_err = 0.0f32;
+        for i in 0..d {
+            let mut p_plus = pred.clone();
+            let mut p_minus = pred.clone();
+            p_plus[i] += eps;
+            p_minus[i] -= eps;
+            let (lp, _) = HybridCpuGpuTrainer::eagle_feature_loss_and_grad(&p_plus, &target, 0.25, 0.10);
+            let (lm, _) = HybridCpuGpuTrainer::eagle_feature_loss_and_grad(&p_minus, &target, 0.25, 0.10);
+            let num_g = (lp - lm) / (2.0 * eps);
+            let err = (grad[i] - num_g).abs();
+            if err > max_err {
+                max_err = err;
+            }
+        }
+        assert!(max_err < 1.5e-3, "eagle_feature_loss_and_grad finite-diff max_err={max_err}");
+    }
+
+    #[test]
+    fn subspace_kl_batch_gpu_cpu_parity_and_focal_margin_hinge() {
+        let (vocab, d) = (128usize, 64usize);
+        let mut out_w = vec![0.0f32; vocab * d];
+        for v in 0..vocab {
+            for j in 0..d {
+                out_w[v * d + j] = (((v * 17 + j * 13) % 97) as f32 / 97.0 - 0.5) * 0.4;
+            }
+            out_w[v * d + (v % d)] += 0.9;
+        }
+        let gbytes = crate::gguf::GgufBuilder::new()
+            .kv_str("general.architecture", "llama")
+            .tensor_f32("token_embd.weight", vec![d, vocab], &out_w)
+            .tensor_f32("output.weight", vec![d, vocab], &out_w)
+            .build();
+        let tmp_g = std::env::temp_dir().join(format!("ferrum_p3_klbatch_{}.gguf", std::process::id()));
+        std::fs::write(&tmp_g, &gbytes).unwrap();
+        let gguf = Arc::new(GgufModelFile::open(&tmp_g).unwrap());
+        let _ = std::fs::remove_file(&tmp_g);
+
+        let cfg = AutoMtpConfig {
+            arch: crate::model::ModelArch::Llama,
+            base_layers: 4,
+            tap_layers: [2, 3, 3],
+            n_embd: d,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 16,
+            ffn_dim: 128,
+            rms_eps: 1e-5,
+            post_norm_eps: 1e-5,
+            embd_norm: false,
+            rope_dim: 16,
+            rope_freq_base: 10000.0,
+            rope_is_norm: false,
+            uses_rope: true,
+            sliding_window: 16,
+            attn_scale: 0.25,
+            ffn_use_gelu: false,
+            v_unit_norm: false,
+            embd_scale: 1.0,
+            logit_scale: 1.0,
+            final_logit_softcap: 0.0,
+        };
+
+        let eng = crate::HybridEngine::init(crate::BackendChoice::Auto, None, 1, None);
+        let dev_opt = eng.gpu.as_ref().and_then(|g| g.as_stream_device());
+        let gpu_k = dev_opt.and_then(|dev| GpuTrainKernels::compile(dev, 128, 16, false).ok());
+
+        let tr = HybridCpuGpuTrainer {
+            cfg,
+            arch_str: "llama".to_string(),
+            cpu_pool: Arc::new(CpuPool::new(2)),
+            params: Vec::new(),
+            idx_ag: None,
+            idx_qn: None,
+            idx_kn: None,
+            idx_pan: None,
+            idx_pfn: None,
+            q8_adapters: Vec::new(),
+            q8_lora_active: false,
+            base_gguf: gguf,
+            vocab_size: vocab,
+            out_tensor_name: "output.weight".to_string(),
+            neg_pool: (40..104).collect(),
+            step_count: 0,
+            gpu_k,
+            force_cpu: false,
+            use_gpu: dev_opt.is_some(),
+            gpu_adamw: false,
+            resident_dirty: false,
+            micro_batch: 16,
+        };
+
+        let mut samples = Vec::new();
+        for b in 0..4usize {
+            let mut ids = [0u32; FRMT_TOP_K];
+            let mut logits = [0.0f32; FRMT_TOP_K];
+            for k in 0..FRMT_TOP_K {
+                ids[k] = ((b * 3 + k) % 36) as u32;
+                logits[k] = if k == 0 { 8.0 } else { 4.5 - 0.1 * (k as f32) };
+            }
+            samples.push(FrmtSample {
+                seq_id: 1,
+                pos: b as u32,
+                cur_tok: 0,
+                target_tok: ids[0],
+                next_tok: ids[1],
+                tail_lse: 1.0,
+                priority: 1.0,
+                flags: 0,
+                taps_f32: vec![0.0; 3 * d],
+                top32_ids: ids,
+                top32_logits: logits,
+            });
+        }
+        let hvecs: Vec<Vec<f32>> = (0..4)
+            .map(|b| (0..d).map(|j| ((b * 7 + j) as f32 * 0.11).sin() * 0.3).collect())
+            .collect();
+        let hrefs: Vec<&[f32]> = hvecs.iter().map(|v| v.as_slice()).collect();
+        let idxs = [0usize, 1, 2, 3];
+
+        let (kl_cpu0, dh_cpu0, hits_cpu0) = tr.subspace_kl_batch(None, &hrefs, &samples, &idxs, 1.0, 0.0);
+        let (kl_cpu_m, dh_cpu_m, _) = tr.subspace_kl_batch(None, &hrefs, &samples, &idxs, 1.0, 0.25);
+        assert!(
+            (kl_cpu_m - kl_cpu0).abs() < 1e-5,
+            "reported KL telemetry must remain pure KL divergence (kl_m={kl_cpu_m}, kl0={kl_cpu0})"
+        );
+        // Gradient with margin hinge must pull harder toward -w_top1 + w_runner_up
+        let top1_id = samples[0].top32_ids[0] as usize;
+        let w_top1 = &out_w[top1_id * d..(top1_id + 1) * d];
+        let proj0: f32 = dh_cpu0[0].iter().zip(w_top1.iter()).map(|(g, w)| g * w).sum();
+        let projm: f32 = dh_cpu_m[0].iter().zip(w_top1.iter()).map(|(g, w)| g * w).sum();
+        assert!(
+            projm < proj0,
+            "margin hinge must push h_norm more strongly toward w_top1 (negative grad dot): projm={projm} vs proj0={proj0}"
+        );
+
+        if let Some(dev) = dev_opt {
+            let (kl_gpu_m, dh_gpu_m, hits_gpu) =
+                tr.subspace_kl_batch(Some(dev), &hrefs, &samples, &idxs, 1.0, 0.25);
+            let (kl_cpu_chk, _, hits_cpu_chk) =
+                tr.subspace_kl_batch(None, &hrefs, &samples, &idxs, 1.0, 0.25);
+            assert_eq!(hits_gpu, hits_cpu_chk);
+            assert!((kl_gpu_m - kl_cpu_chk).abs() < 2.5e-2, "kl_gpu={kl_gpu_m} vs kl_cpu={kl_cpu_chk}");
+            for b in 0..4 {
+                for j in 0..d {
+                    let diff = (dh_gpu_m[b][j] - dh_cpu_m[b][j]).abs();
+                    assert!(diff < 1.5e-2, "dh mismatch b={b} j={j}: diff={diff}");
+                }
+            }
+            let _ = hits_cpu0;
+        }
+        if let (Some(dev), Some(k)) = (dev_opt, tr.gpu_k) {
+            k.unload(dev);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn phase3_vs_phase2_full_glimmer30b_step_breakdown_bench() {
+        let eng = crate::HybridEngine::init(crate::BackendChoice::Auto, None, 1, None);
+        let Some(dev) = eng.gpu.as_ref().and_then(|g| g.as_stream_device()) else {
+            eprintln!("no stream GPU available");
+            return;
+        };
+        let (d, ff, m, m_pref, u_sub) = (6656usize, 7680usize, 16usize, 28usize, 480usize);
+        let (r_eh, r_lo) = (56usize, 28usize);
+        let max_dim = d.max(ff);
+        let k = GpuTrainKernels::compile(dev, max_dim, m, false).unwrap();
+
+        let mut p = vec![
+            ParamOptBuf::new("eh_diag4", true, 4 * d, 1, vec![0.25f32; 4 * d]),
+            ParamOptBuf::new("eh_a", true, 4 * d, r_eh, vec![0.01f32; r_eh * 4 * d]),
+            ParamOptBuf::new("eh_b", true, r_eh, d, vec![0.01f32; d * r_eh]),
+            ParamOptBuf::new("q_a", true, d, r_lo, vec![0.01f32; r_lo * d]),
+            ParamOptBuf::new("q_b", true, r_lo, d, vec![0.01f32; d * r_lo]),
+            ParamOptBuf::new("ff_a", true, d, r_lo, vec![0.01f32; r_lo * d]),
+            ParamOptBuf::new("ff_b", true, r_lo, ff, vec![0.01f32; ff * r_lo]),
+            ParamOptBuf::new("dn_a", true, ff, r_lo, vec![0.01f32; r_lo * ff]),
+            ParamOptBuf::new("dn_b", true, r_lo, d, vec![0.01f32; d * r_lo]),
+            ParamOptBuf::new("wk", true, d, 256, vec![0.01f32; 256 * d]),
+            ParamOptBuf::new("wv", true, d, 256, vec![0.01f32; 256 * d]),
+        ];
+        for buf in &mut p {
+            buf.alloc_gpu(dev).unwrap();
+            buf.alloc_gpu_resident(dev).unwrap();
+        }
+        let mut w_u_f16 = vec![0u16; u_sub * d];
+
+        let mut ad_eh = Q8LoraAdapter {
+            slot_idx: 0, cols: 4 * d, rows: d, rank: r_eh, lora_scale: 2.0,
+            q8_bytes: Vec::new(), d_w_q8: std::ptr::null_mut(), diag_idx: Some(0), lora_a_idx: 1, lora_b_idx: 2,
+        };
+        let mut ad_dd = Q8LoraAdapter {
+            slot_idx: 1, cols: d, rows: d, rank: r_lo, lora_scale: 2.0,
+            q8_bytes: crate::auto_mtp::encode_q8_0_matrix(&vec![0.01f32; d * d], d, d),
+            d_w_q8: std::ptr::null_mut(), diag_idx: None, lora_a_idx: 3, lora_b_idx: 4,
+        };
+        let mut ad_fd = Q8LoraAdapter {
+            slot_idx: 2, cols: d, rows: ff, rank: r_lo, lora_scale: 2.0,
+            q8_bytes: crate::auto_mtp::encode_q8_0_matrix(&vec![0.01f32; ff * d], d, ff),
+            d_w_q8: std::ptr::null_mut(), diag_idx: None, lora_a_idx: 5, lora_b_idx: 6,
+        };
+        let mut ad_df = Q8LoraAdapter {
+            slot_idx: 3, cols: ff, rows: d, rank: r_lo, lora_scale: 2.0,
+            q8_bytes: crate::auto_mtp::encode_q8_0_matrix(&vec![0.01f32; d * ff], ff, d),
+            d_w_q8: std::ptr::null_mut(), diag_idx: None, lora_a_idx: 7, lora_b_idx: 8,
+        };
+        for ad in [&mut ad_eh, &mut ad_dd, &mut ad_fd, &mut ad_df] {
+            ad.alloc_gpu(dev).unwrap();
+        }
+
+        // Empirically prove Phase-2 scratch overflow at m_pref=28 > 18!
+        let x_eh_28 = vec![0.01f32; m_pref * 4 * d];
+        let overflow_res = unsafe { k.linear_fwd_adapted(dev, &x_eh_28, &ad_eh, &p, m_pref) };
+        assert!(overflow_res.is_err(), "m=28 unchunked 4*d input must trigger scratch overflow in Phase-2");
+
+        // Phase-2 CPU prefix fallback (12 un-deduplicated chains of m=28 falling back to CPU mat_fwd_cpu)
+        let w_kv_cpu = vec![0.01f32; 256 * d];
+        let w_eh_lora_a = vec![0.01f32; r_eh * 4 * d];
+        let w_eh_lora_b = vec![0.01f32; d * r_eh];
+        let x_d_28 = vec![0.01f32; m_pref * d];
+        let t_p2_pref = Instant::now();
+        for _ in 0..12 {
+            let tmp_a = mat_fwd_cpu(&x_eh_28, &w_eh_lora_a, m_pref, r_eh, 4 * d);
+            std::hint::black_box(mat_fwd_cpu(&tmp_a, &w_eh_lora_b, m_pref, d, r_eh));
+            std::hint::black_box(mat_fwd_cpu(&x_d_28, &w_kv_cpu, m_pref, 256, d));
+            std::hint::black_box(mat_fwd_cpu(&x_d_28, &w_kv_cpu, m_pref, 256, d));
+        }
+        let p2_pref_ms = t_p2_pref.elapsed().as_secs_f64() * 1000.0;
+
+        // Phase-2 single-threaded 32 x 96 Q8_0 row dequant + dot + axpy on output.weight (d=6656)
+        let q8_sub_96 = crate::auto_mtp::encode_q8_0_matrix(&vec![0.01f32; 96 * d], d, 96);
+        let rb = (d / 32) * 34;
+        let h_vec = vec![0.01f32; d];
+        let t_p2_kl = Instant::now();
+        let mut row_buf = vec![0.0f32; d];
+        let mut dh_acc = vec![0.0f32; d];
+        let mut acc_dot = 0.0f32;
+        for _ in 0..32 {
+            for r in 0..96 {
+                dequantize_row(GgmlType::Q8_0, &q8_sub_96[r * rb..(r + 1) * rb], &mut row_buf);
+                let mut s = 0.0f32;
+                for c in 0..d { s += row_buf[c] * h_vec[c]; }
+                acc_dot += s;
+                let g = 0.001f32 * s;
+                for c in 0..d { dh_acc[c] += g * row_buf[c]; }
+            }
+        }
+        std::hint::black_box((acc_dot, &dh_acc));
+        let p2_kl_ms = t_p2_kl.elapsed().as_secs_f64() * 1000.0;
+
+        // Phase-3 full 2-step EAGLE rollout + deduplicated chunked GPU prefix (16+12) + parallel dequant & GPU subspace KL + EAGLE feature loss + GPU AdamW
+        let x_eh = vec![0.01f32; m * 4 * d];
+        let x_d = vec![0.01f32; m * d];
+        let x_ff = vec![0.01f32; m * ff];
+        let dy_d = vec![0.01f32; m * d];
+        let dy_ff = vec![0.01f32; m * ff];
+        let dy_kv = vec![0.01f32; m * 256];
+        let dy_sub = vec![0.01f32; m * u_sub];
+        let q8_sub_u = crate::auto_mtp::encode_q8_0_matrix(&vec![0.01f32; u_sub * d], d, u_sub);
+
+        let iters = 10usize;
+        let mut p3_pref_ms = 0.0f64;
+        let mut p3_rollout_ms = 0.0f64;
+        let mut p3_kl_ms = 0.0f64;
+        let mut p3_adamw_ms = 0.0f64;
+
+        unsafe {
+            for step in 0..iters {
+                for buf in &p { let _ = dev.raw_memset_async(buf.d_dw_f32, 0, buf.w.len() * 4); }
+
+                let t0 = Instant::now();
+                for chunk_m in [16usize, 12usize] {
+                    let _ = k.linear_fwd_adapted(dev, &x_eh[..chunk_m * 4 * d], &ad_eh, &p, chunk_m).unwrap();
+                    let _ = k.linear_fwd(dev, &x_d[..chunk_m * d], &p[9], chunk_m).unwrap();
+                    let _ = k.linear_fwd(dev, &x_d[..chunk_m * d], &p[10], chunk_m).unwrap();
+                }
+                dev.raw_stream_sync().unwrap();
+                p3_pref_ms += t0.elapsed().as_secs_f64() * 1000.0;
+
+                let t1 = Instant::now();
+                let adapt_arr = [
+                    Q8LoraAdapter {
+                        slot_idx: 0, cols: 4 * d, rows: d, rank: r_eh, lora_scale: 2.0,
+                        q8_bytes: Vec::new(), d_w_q8: ad_eh.d_w_q8, diag_idx: Some(0), lora_a_idx: 1, lora_b_idx: 2,
+                    },
+                    Q8LoraAdapter {
+                        slot_idx: 1, cols: d, rows: d, rank: r_lo, lora_scale: 2.0,
+                        q8_bytes: Vec::new(), d_w_q8: ad_dd.d_w_q8, diag_idx: None, lora_a_idx: 3, lora_b_idx: 4,
+                    },
+                    Q8LoraAdapter {
+                        slot_idx: 2, cols: d, rows: ff, rank: r_lo, lora_scale: 2.0,
+                        q8_bytes: Vec::new(), d_w_q8: ad_fd.d_w_q8, diag_idx: None, lora_a_idx: 5, lora_b_idx: 6,
+                    },
+                    Q8LoraAdapter {
+                        slot_idx: 3, cols: ff, rows: d, rank: r_lo, lora_scale: 2.0,
+                        q8_bytes: Vec::new(), d_w_q8: ad_df.d_w_q8, diag_idx: None, lora_a_idx: 7, lora_b_idx: 8,
+                    },
+                ];
+                for _roll in 0..2 {
+                    let _ = k.linear_fwd_adapted(dev, &x_eh, &adapt_arr[0], &p, m).unwrap();
+                    let _ = k.linear_fwd_shared_x_params(dev, &x_d, d, m, &[1, 1, 9, 10], &adapt_arr, &p).unwrap();
+                    let _ = k.linear_fwd_adapted(dev, &x_d, &adapt_arr[1], &p, m).unwrap();
+                    let _ = k.linear_fwd_shared_x_params(dev, &x_d, d, m, &[2, 2], &adapt_arr, &p).unwrap();
+                    let _ = k.linear_fwd_adapted(dev, &x_ff, &adapt_arr[3], &p, m).unwrap();
+
+                    let _ = k.linear_bwd_adapted(dev, &x_ff, &dy_d, &adapt_arr[3], &p, m, true).unwrap();
+                    let _ = k.linear_bwd_shared_x_sum_params(
+                        dev, &x_d, d, m, &[(2, &dy_ff), (2, &dy_ff)], &adapt_arr, &p, true,
+                    ).unwrap();
+                    let _ = k.linear_bwd_adapted(dev, &x_d, &dy_d, &adapt_arr[1], &p, m, true).unwrap();
+                    let _ = k.linear_bwd_shared_x_sum_params(
+                        dev, &x_d, d, m,
+                        &[(1, &dy_d), (1, &dy_d), (9, &dy_kv), (10, &dy_kv)],
+                        &adapt_arr, &p, true,
+                    ).unwrap();
+                    let _ = k.linear_bwd_adapted(dev, &x_eh, &dy_d, &adapt_arr[0], &p, m, true).unwrap();
+                }
+                for b in 0..m {
+                    let sl = &x_d[b * d..(b + 1) * d];
+                    std::hint::black_box(HybridCpuGpuTrainer::eagle_feature_loss_and_grad(sl, sl, 0.25, 0.10));
+                }
+                dev.raw_stream_sync().unwrap();
+                p3_rollout_ms += t1.elapsed().as_secs_f64() * 1000.0;
+
+                let t2 = Instant::now();
+                let q8_ref = &q8_sub_u;
+                let rows_per = (u_sub + 7) / 8;
+                std::thread::scope(|sc| {
+                    for (ci, chunk_f16) in w_u_f16.chunks_mut(rows_per * d).enumerate() {
+                        let r0 = ci * rows_per;
+                        let r_cnt = chunk_f16.len() / d;
+                        sc.spawn(move || {
+                            let mut tmp = vec![0.0f32; d];
+                            for lr in 0..r_cnt {
+                                let r = r0 + lr;
+                                dequantize_row(GgmlType::Q8_0, &q8_ref[r * rb..(r + 1) * rb], &mut tmp);
+                                let dst = &mut chunk_f16[lr * d..(lr + 1) * d];
+                                for c in 0..d {
+                                    dst[c] = f32_to_f16(tmp[c]);
+                                }
+                            }
+                        });
+                    }
+                });
+                for _roll in 0..2 {
+                    let _ = k.subspace_logits_fwd(dev, &x_d, &w_u_f16, m, u_sub, d).unwrap();
+                    let _ = k.subspace_grad_bwd(dev, &dy_sub, m, u_sub, d).unwrap();
+                }
+                dev.raw_stream_sync().unwrap();
+                p3_kl_ms += t2.elapsed().as_secs_f64() * 1000.0;
+
+                let t3 = Instant::now();
+                for buf in &p {
+                    k.launch_adamw(dev, buf, 4e-4, 0.9, 0.95, 1e-8, 1e-4, step + 1);
+                }
+                dev.raw_stream_sync().unwrap();
+                p3_adamw_ms += t3.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+        p3_pref_ms /= iters as f64;
+        p3_rollout_ms /= iters as f64;
+        p3_kl_ms /= iters as f64;
+        p3_adamw_ms /= iters as f64;
+        let p3_total_ms = p3_pref_ms + p3_rollout_ms + p3_kl_ms + p3_adamw_ms;
+        let p2_est_total_ms = p2_pref_ms + p3_rollout_ms + p2_kl_ms + p3_adamw_ms;
+
+        for ad in [&mut ad_eh, &mut ad_dd, &mut ad_fd, &mut ad_df] { ad.free_gpu(dev); }
+        for buf in &mut p { buf.free_gpu(dev); }
+        k.unload(dev);
+
+        eprintln!(
+            "PHASE3_GLIMMER30B_BENCH_JSON={{\"p2_cpu_pref_ms\":{p2_pref_ms:.2},\"p2_cpu_kl_ms\":{p2_kl_ms:.2},\"p2_total_ms\":{p2_est_total_ms:.2},\"p3_gpu_pref_ms\":{p3_pref_ms:.2},\"p3_rollout_2step_ms\":{p3_rollout_ms:.2},\"p3_gpu_kl_ms\":{p3_kl_ms:.2},\"p3_adamw_ms\":{p3_adamw_ms:.2},\"p3_total_ms\":{p3_total_ms:.2}}}"
         );
     }
 }

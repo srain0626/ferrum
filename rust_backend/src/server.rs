@@ -1303,20 +1303,25 @@ fn spawn_auto_mtp_daemon(state: Arc<ServerState>) {
             let mut pending: Option<(std::path::PathBuf, u64, u32, f32, f32)> = None; // (cand, gen, retries, val_kl, tau)
             let mut idle_since: Option<Instant> = None;
             let mut cycle = 0u64;
-            // Per idle cycle: 64 steps x batch 16 = 1024 sample-tokens.
+            // Per idle cycle: 128 steps x batch 16 = 2048 sample-tokens (<10s/cycle on GPU).
             // The trainer persists across cycles, so cumulative volume
-            // reaches the 100k-300k token scale over ~100-300 idle
+            // reaches the 100k-300k token scale over ~50-150 idle
             // cycles without ever blocking traffic for one huge run.
-            // Both knobs are env-tunable for faster distillation.
+            // All knobs are env-tunable for faster distillation.
             let train_steps: usize = std::env::var("FERRUM_AUTO_MTP_TRAIN_STEPS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(64);
+                .unwrap_or(128);
             let train_samples: usize = std::env::var("FERRUM_AUTO_MTP_TRAIN_SAMPLES")
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(4096)
                 .clamp(64, 32768);
+            let train_lr: f32 = std::env::var("FERRUM_AUTO_MTP_LR")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1e-2)
+                .unwrap_or(4e-4);
             auto_mtp_set_status(&state, |st| {
                 st.phase = "idle".to_string();
                 st.generation = persisted.generation;
@@ -1514,7 +1519,8 @@ fn spawn_auto_mtp_daemon(state: Arc<ServerState>) {
                             None
                         };
                         let should_yield = || auto_mtp_busy(&state);
-                        let metrics = tr.train_loop(dev, &samples, train_steps, 16, 2e-4, 4, &should_yield);
+                        let warmup_steps = (train_steps / 12).clamp(2, 8);
+                        let metrics = tr.train_loop(dev, &samples, train_steps, 16, train_lr, warmup_steps, &should_yield);
                         eprintln!(
                             "ferrum auto-mtp: train cycle steps={} gpu={} gpu_adamw={} q8_lora={} trainable={} micro_batch={} ms/step={:.1} eval_s={:.2} val_kl={:.4} tau={:.4} preempted={}",
                             metrics.steps_done,

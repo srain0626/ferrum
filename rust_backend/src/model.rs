@@ -6992,12 +6992,12 @@ impl Model {
                     }
                 }
             }
-            let min_d1_margin = if slot.tokens.len() < 12 || slot.mtp_accept_ema >= 0.32 {
+            let min_d1_margin = if slot.tokens.len() < 16 || slot.mtp_accept_ema >= 0.24 {
                 0.0
-            } else if slot.mtp_accept_ema >= 0.20 {
-                0.90
+            } else if slot.mtp_accept_ema >= 0.12 {
+                0.35
             } else {
-                1.55
+                0.75
             };
             if !drafts.is_empty() && d1_margin < min_d1_margin {
                 drafts.clear();
@@ -7374,13 +7374,13 @@ impl Model {
                 self.embed_row(tok, &mut committed_embs[m * d..(m + 1) * d]);
             }
             let next_pos = pos + keep_b;
-            let amtp_depth = if slot.tokens.len() >= 16 && slot.mtp_accept_ema < 0.38 {
+            let amtp_depth = if slot.tokens.len() >= 16 && slot.mtp_accept_ema < 0.32 {
                 1
             } else {
                 eff_max.min(2)
             };
             if next_pos < slot.n_ctx {
-                if slot.tokens.len() >= 12 && slot.mtp_accept_ema < 0.18 && (slot.tokens.len() % 3 != 0) {
+                if slot.tokens.len() >= 20 && slot.mtp_accept_ema < 0.10 && (slot.tokens.len() % 3 != 0) {
                     let _ = gm.inject_only(t_single, t_dual, slot.id, pos, &committed_embs);
                 } else if let Ok((next_ds, margin, ru)) = gm.inject_and_draft(
                     t_single,
@@ -7420,8 +7420,8 @@ impl Model {
         }
         slot.n_past = pos + keep_b;
         if draft_depth_max > 0 {
-            let step_acc = accepted as f32 / draft_depth_max as f32;
-            slot.mtp_accept_ema = 0.85 * slot.mtp_accept_ema + 0.15 * step_acc;
+            let step_acc = (accepted > 0) as u8 as f32;
+            slot.mtp_accept_ema = 0.88 * slot.mtp_accept_ema + 0.12 * step_acc;
         }
         slot.spec_adapt.record(draft_depth_max, accepted);
         let tail_start = slot.tokens.len().saturating_sub(4095);

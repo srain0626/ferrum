@@ -61,7 +61,7 @@
 | CPU에서 auto-MTP 데몬 루프 | Qwen3VL-2B, CPU 백엔드(lab, 별도 포트) | self-play로 replay 링 `0` → `733` 샘플; 게이트 A/B incumbent `14.51` vs 후보 `14.33 tok/s`, speedup `0.988` → **거부**; 트레이너 `1522 ms/step` | CPU 수치 — GPU ms/step과 **비교 불가** |
 | 트레이너 구조 (GPU 상주 AdamW + 배치 fwd/bwd) | 마이크로배치 `16`, 구조상 수치 | 스텝당 런치+sync 약 `576` → 약 `38`회; GEMM 가중치 트래픽 약 `16배` 절감 | 구조 수치. GPU ms/step은 아래 실측 참조 |
 | auto-MTP GPU 트레이너 | Qwen3VL-2B, GPU 1개, lab, main `5cc122e`, 2026-12-31 | GPU AdamW **`74.9~76.1 ms/step`** vs CPU `186.7~194.6 ms/step` (약 `2.5배`); 상주 `8/8`, `774 MiB`; self-play 링 `0` → `4113`; 게이트 speedup `1.006` → `1.012` → **rejected_speed**. Phase-2 실측(main `6929d1e`): **`84.3~85.8 ms/step`** | 라이브 캡처는 **2B 경로 미지원**으로 폴백, `captured=0` |
-| Glimmer 30B auto-MTP Phase-2 (TP=2) | lab, main `6929d1e`, ctx `2048`, 슬롯 1, 학습 `16`스텝 x `512`샘플, 2026-12-31 | 트레이너 **`242.6 ms/step`**(Frozen Q8_0 `238.3 MiB` + Diag+LoRA, 학습 파라미터 `4.06M`, GPU AdamW `17/17`); 라이브 캡처 `291`, 드롭 `0`; 게이트 incumbent `46.82` vs 후보 `43.70 tok/s`, speedup `0.933`, 수락률 `0.161` → **rejected_speed**, 미마운트 | 기존 CPU 폴백 `7810 ms/step` 대비 약 `32배` 빠르지만 추정 `95~145 ms/step`보다는 느림. **`0.1~0.2초/step`·`100+ tok/s` 여전히 미달성.** 서빙을 `215초` 비웠다가 복구 |
+| Glimmer 30B auto-MTP Phase-2 (TP=2) | lab, main `6929d1e`, ctx `2048`, 슬롯 1, 학습 `16`스텝 x `512`샘플, 2026-12-31 | 트레이너 **`242.6 ms/step`**(Frozen Q8_0 `238.3 MiB` + Diag+LoRA, 학습 파라미터 `4.06M`, GPU AdamW `17/17`); 라이브 캡처 `291`, 드롭 `0`; 게이트 incumbent `46.82` vs 후보 `43.70 tok/s`, speedup `0.933`, 수락률 `0.161` → **rejected_speed**, 미마운트 | 기존 CPU 폴백 `7810 ms/step` 대비 약 `32배` 빠르지만 추정 `95~145 ms/step`보다는 느림. **`0.1~0.2초/step`·`100+ tok/s` 여전히 미달성.** 서빙을 `215초` 비웠다가 복구 | **Phase-3(구현 완료, Gemini 패치 검증·적용):** GEMM 레지스터 타일링/split-N, GPU prefix-KV, 배치 GPU subspace-KL, EMA 드래프트 제안 임계 완화(승격 게이트 speedup 1.03·패리티·UTF-8 unchanged), 기본 train steps 64->128·lr 4e-4(`FERRUM_AUTO_MTP_LR`). RX 9070 XT ROCm Glimmer 형상 벤치 총 **68.4ms/step**(Phase-2 형상 322.19), 선형 마이크로벤치 31.14ms/step. lab 2080 Ti TP=2 Phase-3는 **미실측**이며 lab 수치는 Phase-2 242.6ms/step이 최신이다.
 
 > **정직한 상태:** `v0.31.0`과 GPU 상주 AdamW 커밋은 `main`에 있지만, 태그·릴리즈·OTA 배포는 **여전히 보류** 중입니다. 2026-12-31 GPU 실측으로 루프와 게이트는 확인됐고, Phase-2 Glimmer 학습은 lab TP=2에서 GPU `242.6 ms/step`까지 왔지만 `0.1~0.2초/step`에는 못 미치며, lab 서빙은 아직 `v0.30.0`입니다. Glimmer `100+ tok/s`도, 학습 `0.1~0.2초/step`도 달성되지 않았고 보장되지 않습니다. 둘 다 손익분기를 넘는 대량 증류와 Dense 본체 베이스라인 상향이 함께 필요합니다.
 > **Phase-1 핫픽스(Gemini 검수, 검증 완료):** 스트리밍 청크 grad 스크래치의 stale 누적 제거(`accum` 플래그, ROCm 패리티 rel_err 946 -> <2e-2), 게이트 전 트레이너 GPU 상주 해제·다음 사이클 재획득, AdamW NaN 가드 비트마스크(fast-math 안전)와 FP16 스냅 anchor, 트레이너 `embd_scale` 적용. **Phase-2(구현 완료, Gemini 패치 검증·반영):** 전량 상주가 VRAM 예산에 안 들어가면 트레이너가 Frozen Q8_0 베이스 + eh_proj Diag+LoRA + Attn/FFN LoRA로 전환한다(학습 파라미터 7.8-12.2M, GPU 상주 AdamW, 저장 시 표준 Q8_0 GGUF 사이드카로 fold). RX 9070 XT(ROCm) Glimmer 형상 마이크로벤치(d=6656, ff=7680, m=16) 실측: Phase-1 `7755.83ms/step` -> Phase-2 **`208.20ms/step`**(37.3배). lab 2x RTX 2080 Ti TP=2 **실측**(main `6929d1e`, ctx `2048`, 슬롯 1, 학습 `16`x`512`): **`242.6ms/step`** — 분석 추정 `95-145ms/step`보다 느리고, 기존 CPU 폴백 `7810ms/step` 대비 약 `32배` 빠르지만 `0.1~0.2초/step`에는 못 미친다.
@@ -496,7 +496,7 @@ answer, summary = harness.run_agent(
 ## 테스트
 
 ```bash
-# 순수 Rust 단위 · GPU · HTTP · 에이전트 · SSH mux · 비동기 BG · TUI · 인스톨러 테스트 (224 passed, 0 failed, 3 ignored — `cargo test --offline`)
+# 순수 Rust 단위 · GPU · HTTP · 에이전트 · SSH mux · 비동기 BG · TUI · 인스톨러 테스트 (227 passed, 0 failed, 4 ignored — `cargo test --offline`)
 cargo test --offline --manifest-path rust_backend/Cargo.toml
 
 # Python 표준 라이브러리 전용 테스트 (60개: 모의 서버, MCP, A2A, 브라우저, TUI/GUI, 누출/의존성 감사)
