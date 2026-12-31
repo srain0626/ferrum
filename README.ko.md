@@ -5,8 +5,8 @@
 <p align="center">
   <img src="https://img.shields.io/badge/version-0.31.0--main-f59e0b?style=flat-square" alt="Version 0.31.0 (main, unreleased)"/>
   <img src="https://img.shields.io/badge/Rust-std_only_(0_crates)-0f172a?style=flat-square&logo=rust&logoColor=f8fafc" alt="Rust std only"/>
-  <img src="https://img.shields.io/badge/binary-3.26_MB-16a34a?style=flat-square" alt="3.26 MB single binary"/>
-  <img src="https://img.shields.io/badge/TUI_RSS-6.32_MB-0ea5e9?style=flat-square" alt="6.32 MB TUI RSS"/>
+  <img src="https://img.shields.io/badge/binary-8.22_MB-16a34a?style=flat-square" alt="8.22 MB single binary"/>
+  <img src="https://img.shields.io/badge/TUI_RSS-11.4_MB-0ea5e9?style=flat-square" alt="11.4 MB TUI RSS"/>
   <img src="https://img.shields.io/badge/backends-CUDA_%7C_ROCm_%7C_Vulkan_%7C_AVX2-1e293b?style=flat-square" alt="Backends"/>
   <img src="https://img.shields.io/badge/license-MIT-16a34a?style=flat-square" alt="MIT License"/>
 </p>
@@ -24,7 +24,7 @@
 </p>
 
 <p align="center">
-  <b>외부 크레이트 <code>0</code>개, 단 <code>3.26 MB</code>짜리 단일 바이너리가 수 GB짜리 로컬 스택보다 빠르게 35B MoE 모델을 추론하고 — 그 안에 자율 코딩 에이전트, 전용 쉘, <code>0.44 ms</code> 원격 SSH 멀티플렉서, <code>6.32 MB</code> 실시간 스튜디오 대시보드까지 전부 담았다면?</b><br/>
+  <b>외부 크레이트 <code>0</code>개, 단 <code>8.22 MB</code>짜리 단일 바이너리가 수 GB짜리 로컬 스택보다 빠르게 35B MoE 모델을 추론하고 — 그 안에 자율 코딩 에이전트, 전용 쉘, <code>0.44 ms</code> 원격 SSH 멀티플렉서, <code>11.4 MB</code> 실시간 스튜디오 대시보드까지 전부 담았다면?</b><br/>
   PyTorch 없음 · Cargo 크레이트 없음 · 빌드 시 GPU SDK 없음 · Node.js 없음 · 오직 <b>Ferrum</b>.
 </p>
 
@@ -34,16 +34,16 @@
 
 ---
 
-## 왜 `3.26 MB` 무의존성 단일 바이너리가 더 빠를까?
+## 왜 `8.22 MB` 무의존성 단일 바이너리가 더 빠를까?
 
 대부분의 로컬 에이전트 환경은 수 GB짜리 추론 서버 위에 KV 캐시 재사용·재귀 상태 체크포인트·추측 디코딩을 전혀 모르는 외부 에이전트 프레임워크를 덧붙여 사용합니다. **Ferrum**은 추론 엔진과 에이전트 하네스를 **처음부터 하나의 무의존성 런타임으로 공동 설계**했습니다.
 
 | | 핵심 돌파구 | 실제 체감 효과 |
 | :-: | :--- | :--- |
-| **0** | **완전 무의존성 `3.26 MB` 단일 바이너리** | `Cargo.toml`의 `[dependencies]`와 `pyproject.toml`의 `dependencies`가 완전히 비어 있습니다. 실행 시 `nvcuda`/`nvrtc`, `amdhip64`/`hiprtc`, `vulkan-1`(메모리 내 **SPIR-V 1.3** 바이트코드 생성기)을 동적 로드하므로 빌드 시 GPU SDK가 필요 없습니다. |
+| **0** | **완전 무의존성 `8.22 MB` 단일 바이너리** | `Cargo.toml`의 `[dependencies]`와 `pyproject.toml`의 `dependencies`가 완전히 비어 있습니다. 실행 시 `nvcuda`/`nvrtc`, `amdhip64`/`hiprtc`, `vulkan-1`(메모리 내 **SPIR-V 1.3** 바이트코드 생성기)을 동적 로드하므로 빌드 시 GPU SDK가 필요 없습니다. |
 | **⚡** | **무HTTP 인프로세스 통합 & 자동 백그라운드** | `ferrum agent -m model.gguf "<작업>"`으로 `Arc<ServerState>` 위에서 **HTTP/JSON 직렬화 오버헤드 0**으로 에이전트 루프를 직접 돌립니다. 오래 걸리는 로컬·원격 명령은 소프트 타임아웃 시 강제 종료 없이 백그라운드로 전환하고, 완료 시 KV 캐시를 유지한 채 결과를 자동 주입합니다. |
 | **🧠** | **KV · 재귀 캐시 공동 최적화 (`96.3%` 히트)** | 0턴 `wire_level` 고정 + 샘플러 레벨 `ThinkingGuard`(`reasoning_budget`), 비평가·하위 에이전트가 `slot 0` 핫 캐시를 밀어내지 못하게 막는 `SlotRole`(`Main`/`Aux`) 격리, BPE 프리픽스 토큰 캐시, DeltaNet 체크포인트 정렬 마스킹(`observe_mask_aligned`). |
-| **🚀** | **`O(1)` 장문 컨텍스트 · `85.0 t/s` DFlash2 · `0.44 ms` 도구** | 단일 스트림 CUDA(`dp4a`) / ROCm(`sudot4`) 엔진, GPU 상주 **DFlash2 트리 투기적 디코딩**(`2× RTX 2080 Ti` `262K` ctx에서 **`84.98 tok/s`**), 제로 DMA `vec4` BF16 `TP=2` AllReduce, GPU **QSA 라이트닝 인덱서**(`top_k=2048`), 통합 페이징 `Q8_0` KV 풀(`-kvu`), **링버퍼 SWA**(`W=2048`, 최대 1M ctx), 순수 Rust **`SshMultiplexer`**(**`495배`** 가속), 트라이그램 블룸 **`fast_index`**, `6.32 MB` 4탭 **`ferrum tui`**. |
+| **🚀** | **`O(1)` 장문 컨텍스트 · DFlash2 (과거 `85.0 t/s`, v0.9.0) · `0.44 ms` 도구** | 단일 스트림 CUDA(`dp4a`) / ROCm(`sudot4`) 엔진, GPU 상주 **DFlash2 트리 투기적 디코딩**(`2× RTX 2080 Ti` `262K` ctx에서 **`84.98 tok/s`**), 제로 DMA `vec4` BF16 `TP=2` AllReduce, GPU **QSA 라이트닝 인덱서**(`top_k=2048`), 통합 페이징 `Q8_0` KV 풀(`-kvu`), **링버퍼 SWA**(`W=2048`, 최대 1M ctx), 순수 Rust **`SshMultiplexer`**(**`495배`** 가속), 트라이그램 블룸 **`fast_index`**, `11.4 MB` 4탭 **`ferrum tui`**. |
 
 ---
 
@@ -63,47 +63,28 @@
 
 > **정직한 상태:** `v0.31.0`과 GPU 상주 AdamW 커밋은 `main`에 있지만, 태그·릴리즈·OTA 배포는 **GPU 실측 전까지 보류** 중이고 lab 서빙은 아직 `v0.30.0`입니다. Glimmer `100+ tok/s`도, 학습 `0.1~0.2초/step`도 보장되지 않습니다. 둘 다 손익분기를 넘는 대량 증류와 Dense 본체 베이스라인 상향이 함께 필요합니다.
 
-### 1. 단일 GPU ROCm 추론 속도 (`Qwen4-35B-A3B-UD-IQ4_XS`)
+### 과거 벤치마크 (대체됨 — 현재 성능 아님)
 
-`AMD Radeon RX 9070 XT 16 GB (gfx1201, ROCm 7.2, PCIe 5.0 x16)`, `-c 65536 -np 2 -kvu -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 2` (`temp=0`, thinking off). 동일 옵션의 기존 Vulkan `65K` 기준선과 연속 비교했습니다:
+<details>
+<summary>과거 기록: 초기 ROCm 및 v0.9.0 DFlash2 실측 (출처 보존용)</summary>
 
-| 워크로드 | 지표 | 기존 Vulkan 기준선 (`65K`) | **Ferrum ROCm (`16K`)** | **Ferrum ROCm (`65K`)** |
-| :--- | :--- | ---: | ---: | ---: |
-| **단문 콜드** (`24–34 tok`, `gen=64`) | 총 시간 / `pp` / `tg` | `1.492s` / `82.6 t/s` (`411.5ms`) / `59.4 t/s` | **`1.431s`** / **`135.8 t/s`** (`176.7ms`) / `54.9 t/s` | **`1.433s`** / **`135.0 t/s`** (`177.8ms`) / `55.1 t/s` |
-| **단문 웜** (프리픽스 재사용) | 총 시간 / `pp` / `tg` | `0.971s` / `59.0ms` / `71.9 t/s` | **`0.888s`** / **`21.2ms`** / **`77.8 t/s`** | **`0.929s`** / **`22.1ms`** / **`74.1 t/s`** |
-| **장문 콜드** (`249–252 tok`, `gen=128`) | 총 시간 / `pp` / `tg` | `3.588s` / `171.7 t/s` (`1450.4ms`) / `59.7 t/s` | **`3.333s`** / **`189.0 t/s`** (`1333.3ms`) / **`66.0 t/s`** | **`3.412s`** / **`184.6 t/s`** (`1365.0ms`) / **`64.1 t/s`** |
-| **장문 웜** (프리픽스 재사용) | 총 시간 / `pp` / `tg` | `1.897s` / `56.1ms` / `69.1 t/s` | **`1.808s`** / **`26.2ms`** / **`73.6 t/s`** | **`1.886s`** / **`27.0ms`** / **`70.6 t/s`** |
+- 초기 단일 GPU ROCm (RX 9070 XT, Qwen4-35B-A3B-UD-IQ4_XS, `-c 65536 -np 2`, draft-mtp n-max 2): 콜드 프리필 `135.8 t/s` vs Vulkan `82.6 t/s`, 웜 프리픽스 `21.2 ms` vs `59.0 ms`, 피크 클럭 `tg 89.7 t/s`; 콜드 로딩 `36.2 s`(v0.2.0) → `12.2 s`.
+- v0.9.0 듀얼 GPU CUDA TP=2 + DFlash2 (2× RTX 2080 Ti, Muse-Glimmer-1.5-30B-INT4-Q4_K, ctx 262144): 한국어 설명 `84.98 t/s`(temp=0) / `77.45 t/s`(temp=0.6), Rust LRU `81.56 t/s`, `llama-server` 기준선 `26-32 t/s` 대비. 그 시절 라운드별 표는 폐기했고, 현재 성능은 위 최신 실측 표를 기준으로 한다.
 
-- **모델 콜드 로딩**: `36.2s`(`v0.2.0`) → **`12.2s`(`16K`) / `13.1s`(`65K`)** (**`2.97배`** 단축).
-- **피크 GPU 클럭 구간**: **`pp 387–392 t/s`** (`643–651ms`), **`tg 89.7 t/s`** (`2.129s` 총 시간).
-- **메모리 절감**: 재귀 DeltaNet 레이어 KV 생략(약 **75% KV RAM 절감**), 통합 페이징 KV(`-kvu`)로 약 **792 MiB VRAM** + **1.58 GiB 호스트 RAM** 회수, Muse Glimmer 링버퍼 SWA(`W=2048`)로 64K~1M 컨텍스트에서 약 **70–75% KV 메모리 절감**.
+</details>
 
-### 2. 듀얼 GPU CUDA TP=2 + DFlash2 트리 투기적 디코딩 (`Muse-Glimmer-1.5-30B-INT4-Q4_K`)
-
-`2× NVIDIA GeForce RTX 2080 Ti 11 GB (sm_75, GPU당 68 SM, 비대칭 PCIe Gen3 x16 + Gen3 x4, p2p=false)` 환경에서 `-c 262144 -np 2 -kvu -ctk q8_0 -ctv q8_0 --backend cuda --devices 0,1 --multi-gpu auto --tensor-split 0.5,0.5 -md dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --spec-type draft-dflash,ngram-mod --spec-draft-n-max 15 --spec-draft-p-min 0.5`로 실측했습니다 (731 텐서 `18,455.0 MiB` VRAM, DFlash2 스필 `0.0+0.0 MiB`, 한글 깨짐 `fffd=0`):
-
-| 워크로드 | `llama-server` 기준선 | 초기 DFlash2 | Round-5 (`134ff65`) | Round-6 (`988961a`) | **Ferrum `v0.9.0` (`9c06ce5`)** | 기준선 대비 가속 |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **한국어 설명 (`temp=0`, 256 tok)** | `26–32 t/s` | `58.88 t/s` | `68.45 t/s` | `77.00 t/s` | **`84.98 t/s`** (`pp 288.90`, `190/430` 채택, `3.19s`) | **`2.66–3.27×`** |
-| **한국어 설명 (`temp=0.6`, `top_k=64`, `top_p=0.95`)** | `26–32 t/s` | `40.80 t/s` | `51.72 t/s` | `67.49 t/s` | **`77.45 t/s`** (`184/457` 채택, `3.32s`) | **`2.42–2.98×`** |
-| **Rust LRU 캐시 (`temp=0`, 384 tok)** | `26–32 t/s` | `50.91 t/s` | `60.87 t/s` | `75.08 t/s` | **`81.56 t/s`** (`pp 305.73`, `283/648` 채택, `4.88s`) | **`2.55–3.14×`** |
-
-- **GPU 상주 `TP=2` DFlash2 드래프트 트리**: `N_TILE=4` 대 `N_TILE=8` 비용 게이트를 적용한 EAGLE-2 기대 수락률 우선 확장, 정확한 Leviathan 확률적 주 경로 + 결정론적 Dirac 잔차 형제 검증, 비연속 트리 채택 시 단일 런치 다중 레이어 KV/탭 압축.
-- **제로 DMA `vec4` BF16 `TP=2` AllReduce**: 매핑된 PCIe 호스트 링으로 BF16 패킹 데이터를 직접 전송(Gen3 x4 전송량 절반)하고, 피어 수신·post-norm·잔차 합·다음 pre-norm·`Q8_1` 양자화를 512스레드 `vec4` 단일 커널에 융합.
-- **웨이브 포화 `Q4_K` & GQA 커널**: 4행렬 단일 런치 `qkvg`(`M_TILE=32`, 68 SM에서 136 CTA), 융합 `ffn_gate+up+SwiGLU+Q8_1`, 워프 병렬 KV 적재 기반 점유율 인지 `split-K` GQA, `gqa_splitk_reduce_gate_k` 내 `Q8_1` 양자화 직접 융합.
-
-### 3. 공동 설계 동작: KV 캐시 안정성 & 무타임아웃 비동기 실행
+### 공동 설계 동작: KV 캐시 안정성 & 무타임아웃 비동기 실행
 
 <p align="center">
   <img src="assets/codesign-timeline.ko.svg" alt="40스텝 KV 캐시 유지율, 무타임아웃 비동기 전환 및 auto-MTP 포집·self-play·게이트 승격 타임라인" width="880"/>
 </p>
 
-### 4. 아키텍처 스택 & 하네스 진화 (초기 프로토타입 → `Ferrum v0.31.0` main)
+### 아키텍처 스택 & 하네스 진화 (초기 프로토타입 → `Ferrum v0.31.0` main)
 
 | 항목 | 일반 로컬 구성 / 초기 프로토타입 | **Ferrum `v0.31.0` (main)** |
 | :--- | :--- | :--- |
 | **외부 의존성** | npm / pip / Cargo 패키지 수십~수백 개 | **0 크레이트 / 0 pip 패키지** (`std` + Python 표준 라이브러리) |
-| **바이너리/배포 크기** | 수백 MB ~ 수 GB 분리 스택 | **`3.26 MB`** 단일 바이너리 (엔진 + 하네스 + 쉘 + TUI + 인스톨러) |
+| **바이너리/배포 크기** | 수백 MB ~ 수 GB 분리 스택 | **`8.22 MB`** 단일 바이너리 (엔진 + 하네스 + 쉘 + TUI + 인스톨러) |
 | **빌드 시 GPU SDK** | CUDA / ROCm / Vulkan 헤더 및 `glslc`/`shaderc` 필수 | **불필요** (런타임 FFI + JIT PTX/HIP + 메모리 내 SPIR-V 1.3) |
 | **에이전트 → LLM 호출** | 매 스텝 HTTP/TCP + JSON 직렬화 | **인프로세스 `Arc<ServerState>`** (`ferrum serve` 시 Keep-Alive HTTP/SSE) |
 | **동적 `think` 조절** | 시스템 프롬프트 변조 → **KV 프리픽스 100% 무효화** | **0턴 `wire_level` 고정 + 샘플러 레벨 `ThinkingGuard`** (캐시 손실 0%) |
@@ -114,7 +95,7 @@
 | **원격 SSH 병목** | 단발 SSH 핸드셰이크 (평균 **`217.8 ms`**) | 순수 Rust **`SshMultiplexer`** (**`0.44 ms` 웜**, **`495배`** 가속) + `fast_index.rs` 블룸 필터 & `remote.primary` |
 | **품질 & 자기 개선** | 단일 패스 답변, 검증 게이트 없음 | `todo`+`note` 원장, `head:`/`verify:` 게이트, `fact_log` 비평가, `adversarial_probe`, UCB1 + MemRL + RSI(`--evolve`) |
 | **Dense 모델 MTP** | 네이티브 MTP 헤드 없으면 투기 디코딩 불가 | **사후 이식 auto-MTP**: 실시간 포집 + self-play + 게이트 승격, 느린 사이드카는 마운트 거부 (Glimmer는 아직 게이트 미통과) |
-| **실시간 대시보드 RSS** | Python ANSI TUI (`60.7 MB`) | 순수 Rust 4탭 **`ferrum tui`** (**`6.32 MB` WS / `1.37 MB` private**, **`9.6배`** 경량화) |
+| **실시간 대시보드 RSS** | Python ANSI TUI (`60.7 MB`) | 순수 Rust 4탭 **`ferrum tui`** (**`11.4 MB` WS / `1.37 MB` private**, **`5.3배`** 경량화) |
 
 ---
 
@@ -157,7 +138,7 @@ ferrum agent -m /path/to/Qwen4-35B-A3B.gguf "실패하는 테스트를 찾아 �
 # 또는 직접 실행
 ferrum serve -m /path/to/Qwen4-35B-A3B.gguf --backend auto --hybrid-auto -c 65536 -np 2 -kvu -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 2
 
-# 순수 Rust 내장 4탭 8패널 실시간 TUI 대시보드 (6.32 MB WS, 스냅샷은 --once)
+# 순수 Rust 내장 4탭 8패널 실시간 TUI 대시보드 (11.4 MB RSS, 스냅샷은 --once)
 ferrum tui
 
 # 내장 웹 스튜디오 (에이전트 라우트 활성화 시)
@@ -254,7 +235,7 @@ ferrum auto-mtp bench   -m dense.gguf --mtp-patch out.gguf [--min-speedup 1.03] 
 flowchart TB
     subgraph UX["인터페이스 및 진입점"]
         CLI["ferrum agent / run / sh"]
-        TUI["ferrum tui (6.32 MB) & Web Studio (/ui)"]
+        TUI["ferrum tui (11.4 MB) & Web Studio (/ui)"]
         PY["harness.py / harness_ui.py (선택형 stdlib Python)"]
         HTTP["OpenAI HTTP/SSE & /v1/agent/run + /metrics"]
     end
@@ -333,7 +314,7 @@ flowchart TB
 | | `rust_backend/src/llm_shell.rs` | 2,251 | 상태 유지형 크로스플랫폼 `lsh`(`ferrum sh`), 무스폰 POSIX 내장 18종, 압축기, 스필 로그 |
 | | `rust_backend/src/fast_index.rs` | 670 | 인메모리+디스크 캐시 2048비트 트라이그램 블룸 필터, 리터럴 검색, `repo_map`, `symbol_impact` |
 | | `rust_backend/src/ssh_mux.rs` | 1,299 | 영속 프레이밍 SSH 멀티플렉서 풀 (`0.44 ms` 웜 RTT, 자동 BG, EOF 자동 복구) |
-| | `rust_backend/src/tui.rs` | 3,879 | 4탭 8패널 `FERRUM · STUDIO` 순수 Rust TUI (CJK 폭 정렬, 로그 tail, `6.32 MB` WS) |
+| | `rust_backend/src/tui.rs` | 3,879 | 4탭 8패널 `FERRUM · STUDIO` 순수 Rust TUI (CJK 폭 정렬, 로그 tail, `11.4 MB` WS) |
 | | `rust_backend/src/installer.rs` | 862 | 대화형·CLI 인스톨러/언인스톨러 (`full` vs `backend`, 포트 점검, CSPRNG API Key) |
 | | `rust_backend/src/ota.rs` | 5,130 | 릴리즈 기반 OTA: GitHub 릴리즈 감시, `SHA256SUMS`·`--version` 검증, 이름 바꾸기 교체·롤백, 요청 대기 게이트웨이, 소켓 인계 자기 업그레이드 |
 | | `rust_backend/src/os.rs` | 2,203 | 헤드리스 플래그, mmap, CSPRNG, UTF-8 콘솔 VT, 서브프로세스 없는 PDH & `/proc` 텔레메트리 |
