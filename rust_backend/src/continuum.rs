@@ -522,6 +522,12 @@ pub struct ContinuumConfig {
     pub recompile_watermark_tokens: usize,
     pub ferrum_api_base: String,
     pub ferrum_model: String,
+    /// When true (default), the profile follows the serving backend's
+    /// detected n_ctx: CLI commands and agent sessions re-probe and
+    /// rewrite config.json when the profile no longer matches.
+    /// An explicit `--profile 16k|32k|49k` at init pins it (false);
+    /// `--profile auto` re-enables syncing.
+    pub profile_auto: bool,
 }
 
 impl ContinuumConfig {
@@ -542,6 +548,44 @@ impl ContinuumConfig {
         }
     }
 
+    /// Probe one API base's `/props` for the serving n_ctx and map it to
+    /// a profile. `api_base` may carry the `/v1` suffix.
+    pub fn probe_profile(api_base: &str) -> Option<&'static str> {
+        let root = api_base.trim().trim_end_matches('/');
+        let root = root.strip_suffix("/v1").unwrap_or(root);
+        let r = http_request("GET", &format!("{}/props", root), &[], None, 1).ok()?;
+        if r.status != 200 {
+            return None;
+        }
+        let v = json::parse(&String::from_utf8_lossy(&r.body)).ok()?;
+        let n_ctx = v
+            .get("default_generation_settings")
+            .and_then(|d| d.get("n_ctx"))
+            .or_else(|| v.get("n_ctx"))
+            .and_then(|x| x.as_usize())?;
+        if n_ctx == 0 {
+            return None;
+        }
+        Some(Self::for_n_ctx(n_ctx))
+    }
+
+    /// Probe the configured base first, then the well-known local
+    /// gateway/backend ports (8080 gateway, 18080 backend).
+    pub fn probe_profile_auto(configured_base: &str) -> Option<&'static str> {
+        let mut candidates: Vec<String> = Vec::new();
+        for c in [
+            configured_base.to_string(),
+            Self::default_ferrum_api_base(),
+            "http://127.0.0.1:8080/v1".to_string(),
+            "http://127.0.0.1:18080/v1".to_string(),
+        ] {
+            if !c.trim().is_empty() && !candidates.contains(&c) {
+                candidates.push(c);
+            }
+        }
+        candidates.iter().find_map(|c| Self::probe_profile(c))
+    }
+
     pub fn for_profile(profile: &str) -> Self {
         let default_api = Self::default_ferrum_api_base();
         match profile.trim().to_ascii_lowercase().as_str() {
@@ -557,6 +601,7 @@ impl ContinuumConfig {
                 recompile_watermark_tokens: 24500,
                 ferrum_api_base: default_api,
                 ferrum_model: "qwen4-35b".to_string(),
+                profile_auto: true,
             },
             "49k" | "48k" | "64k" => Self {
                 profile: "49k".to_string(),
@@ -570,6 +615,7 @@ impl ContinuumConfig {
                 recompile_watermark_tokens: 36000,
                 ferrum_api_base: default_api,
                 ferrum_model: "qwen4-35b".to_string(),
+                profile_auto: true,
             },
             _ => Self {
                 profile: "16k".to_string(),
@@ -583,6 +629,7 @@ impl ContinuumConfig {
                 recompile_watermark_tokens: 12000,
                 ferrum_api_base: default_api,
                 ferrum_model: "qwen4-35b".to_string(),
+                profile_auto: true,
             },
         }
     }
@@ -600,6 +647,7 @@ impl ContinuumConfig {
             ("recompile_watermark_tokens", jnum(self.recompile_watermark_tokens as f64)),
             ("ferrum_api_base", jstr(&self.ferrum_api_base)),
             ("ferrum_model", jstr(&self.ferrum_model)),
+            ("profile_auto", jbool(self.profile_auto)),
         ])
     }
 
@@ -638,6 +686,9 @@ impl ContinuumConfig {
             if !s.trim().is_empty() {
                 c.ferrum_model = s.trim().to_string();
             }
+        }
+        if let Some(b) = v.get("profile_auto").and_then(|x| x.as_bool()) {
+            c.profile_auto = b;
         }
         c
     }
@@ -1024,7 +1075,28 @@ impl ContinuumStore {
     pub fn init(&self, goal: &str, profile: &str, project_name: Option<&str>) -> Result<(), String> {
         fs::create_dir_all(self.episodes_dir()).map_err(|e| format!("mkdir episodes: {}", e))?;
         fs::create_dir_all(&self.vault.dir).map_err(|e| format!("mkdir vault: {}", e))?;
-        let cfg = ContinuumConfig::for_profile(profile);
+        // "auto"/"" follows the serving backend's n_ctx (probed live,
+        // 16k fallback when unreachable) and stays auto-syncing; an
+        // explicit profile pins it until `--profile auto` is used again.
+        let auto = profile.trim().is_empty() || profile.trim().eq_ignore_ascii_case("auto");
+        let resolved: &str = if auto {
+            let base = if self.config_path().exists() {
+                self.load_config().ferrum_api_base
+            } else {
+                ContinuumConfig::default_ferrum_api_base()
+            };
+            ContinuumConfig::probe_profile_auto(&base).unwrap_or("16k")
+        } else {
+            profile
+        };
+        let mut cfg = ContinuumConfig::for_profile(resolved);
+        cfg.profile_auto = auto;
+        if self.config_path().exists() {
+            // Re-init keeps the configured backend endpoint/model.
+            let prev = self.load_config();
+            cfg.ferrum_api_base = prev.ferrum_api_base;
+            cfg.ferrum_model = prev.ferrum_model;
+        }
         if !self.config_path().exists() || !profile.is_empty() {
             atomic_write_str(&self.config_path(), &format_json_pretty(&cfg.to_json()))?;
         }
@@ -1054,14 +1126,57 @@ impl ContinuumStore {
 
     pub fn ensure_initialized(&self) -> Result<(), String> {
         if !self.is_initialized() {
-            self.init("Long-horizon bounded-context project", "16k", None)?;
+            self.init("Long-horizon bounded-context project", "auto", None)?;
         }
         Ok(())
     }
 
+    /// Rewrite config.json to `profile`'s budgets when it differs,
+    /// preserving the configured backend endpoint/model. Returns
+    /// whether anything changed. No-op before init.
+    pub fn sync_profile(&self, profile: &str) -> Result<bool, String> {
+        if !self.is_initialized() {
+            return Ok(false);
+        }
+        let cur = self.load_config();
+        let target = ContinuumConfig::for_profile(profile);
+        if cur.profile == target.profile {
+            return Ok(false);
+        }
+        let mut cfg = target;
+        cfg.ferrum_api_base = cur.ferrum_api_base;
+        cfg.ferrum_model = cur.ferrum_model;
+        cfg.profile_auto = cur.profile_auto;
+        atomic_write_str(&self.config_path(), &format_json_pretty(&cfg.to_json()))?;
+        let _ = self.materialize_view();
+        Ok(true)
+    }
+
+    /// Probe the serving backend and sync the profile to its n_ctx.
+    /// No-op when uninitialized, pinned (`profile_auto: false`), or the
+    /// backend is unreachable. Returns whether the profile changed.
+    pub fn auto_sync_profile(&self) -> bool {
+        if !self.is_initialized() {
+            return false;
+        }
+        let cur = self.load_config();
+        if !cur.profile_auto {
+            return false;
+        }
+        match ContinuumConfig::probe_profile_auto(&cur.ferrum_api_base) {
+            Some(p) => self.sync_profile(p).unwrap_or(false),
+            None => false,
+        }
+    }
+
     pub fn ensure_initialized_profile(&self, profile: &str) -> Result<(), String> {
         if !self.is_initialized() {
-            self.init("Long-horizon bounded-context project", profile, None)?;
+            // Detected-ctx profile from the agent, but keep auto-sync on
+            // so a later ctx change is picked up without re-init.
+            self.init("Long-horizon bounded-context project", "auto", None)?;
+            let _ = self.sync_profile(profile);
+        } else if self.load_config().profile_auto {
+            let _ = self.sync_profile(profile);
         }
         Ok(())
     }
@@ -2377,7 +2492,7 @@ pub fn exec_ctm_tool(store: &ContinuumStore, name: &str, args: &Val) -> Result<S
             match action {
                 "init" => {
                     let goal = args.get("goal").and_then(|v| v.as_str()).unwrap_or("Long-horizon project");
-                    let profile = args.get("profile").and_then(|v| v.as_str()).unwrap_or("16k");
+                    let profile = args.get("profile").and_then(|v| v.as_str()).unwrap_or("auto");
                     store.init(goal, profile, None)?;
                     let pkt = compile_packet(store)?;
                     Ok(format!(
@@ -3195,7 +3310,7 @@ pub fn print_help() {
         "ferrum continuum (ctm) v{} — 4-tier bounded-context long-horizon memory & Depth-1 compiler\n\
          \n\
          Usage:\n\
-           ferrum ctm init [--workspace DIR] [--goal \"...\"] [--profile 16k|32k|49k] [--name NAME]\n\
+           ferrum ctm init [--workspace DIR] [--goal \"...\"] [--profile auto|16k|32k|49k] (default auto: follows serving n_ctx, keeps syncing; explicit pins) [--name NAME]\n\
            ferrum ctm doctor [--workspace DIR] [--json]\n\
            ferrum ctm status [--workspace DIR] [--json]\n\
            ferrum ctm compile [--workspace DIR] [--json]\n\
@@ -3233,6 +3348,10 @@ pub fn run_cli(args: &[String]) -> i32 {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     };
     let store = ContinuumStore::new(&ws);
+    if cmd != "init" {
+        // Keep the profile matched to the serving backend's n_ctx.
+        store.auto_sync_profile();
+    }
 
     let read_stdin_all = || -> String {
         let mut s = String::new();
@@ -3265,15 +3384,18 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
         "init" => {
             let goal = arg_val(rest, &["--goal"]).unwrap_or_else(|| "Long-horizon project".to_string());
-            let profile = arg_val(rest, &["--profile"]).unwrap_or_else(|| "16k".to_string());
+            let profile = arg_val(rest, &["--profile"]).unwrap_or_else(|| "auto".to_string());
             let name = arg_val(rest, &["--name"]);
             store
                 .init(&goal, &profile, name.as_deref())
                 .and_then(|_| compile_packet(&store))
                 .map(|pkt| {
+                    let cfg = store.load_config();
                     format!(
-                        "Initialized {} (profile={}, packet={}/{} tok)\n\n{}",
-                        store.state_dir.display(), profile, pkt.estimated_tokens, pkt.budget_tokens, pkt.markdown
+                        "Initialized {} (profile={}{}, packet={}/{} tok)\n\n{}",
+                        store.state_dir.display(), cfg.profile,
+                        if cfg.profile_auto { ", auto-sync" } else { ", pinned" },
+                        pkt.estimated_tokens, pkt.budget_tokens, pkt.markdown
                     )
                 })
         }
@@ -3696,6 +3818,56 @@ mod tests {
         assert!(!stats[0].verified);
         assert!(stats[1].verified);
         assert_eq!(saw_de_on_retry.load(Ordering::SeqCst), 1, "retry packet must contain auto-recorded DE-0001");
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn profile_auto_sync_follows_serving_ctx() {
+        // Mock /props reporting a 49k serving context.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = "{\"default_generation_settings\":{\"n_ctx\":49152}}";
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(), body
+                );
+                let _ = stream.write_all(http.as_bytes());
+            }
+        });
+        let base = format!("http://127.0.0.1:{}/v1", port);
+        assert_eq!(ContinuumConfig::probe_profile(&base), Some("49k"));
+
+        let ws = temp_ws("profile_sync");
+        let store = ContinuumStore::new(&ws);
+        // Explicit profile pins: auto-sync must not move it.
+        store.init("sync test", "16k", None).unwrap();
+        assert!(!store.load_config().profile_auto);
+        assert!(!store.auto_sync_profile());
+        assert_eq!(store.load_config().profile, "16k");
+
+        // Re-init with auto: probes (via configured base) and unpins.
+        let mut cfg = store.load_config();
+        cfg.ferrum_api_base = base.clone();
+        atomic_write_str(&store.config_path(), &format_json_pretty(&cfg.to_json())).unwrap();
+        store.init("sync test", "auto", None).unwrap();
+        let cfg = store.load_config();
+        assert!(cfg.profile_auto);
+        assert_eq!(cfg.profile, "49k");
+        assert_eq!(cfg.window_tokens, 49152);
+        assert_eq!(cfg.ferrum_api_base, base, "endpoint preserved across sync");
+
+        // Drifted config is corrected by auto_sync; same profile is a no-op.
+        assert!(store.sync_profile("32k").unwrap());
+        assert_eq!(store.load_config().profile, "32k");
+        assert!(store.auto_sync_profile());
+        assert_eq!(store.load_config().profile, "49k");
+        assert!(!store.auto_sync_profile());
+        drop(srv);
         let _ = fs::remove_dir_all(&ws);
     }
 }
