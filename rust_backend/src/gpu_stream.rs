@@ -13750,9 +13750,9 @@ impl GpuStreamPlan {
         k.ffn_b4_spill_safe = check_ffn_spill(k.ffn_gu_swiglu_q4_k_b4, 128, "q4_ffn_gate_up_swiglu_q4_k_b4");
         k.ffn_b8_spill_safe = check_ffn_spill(k.ffn_gu_swiglu_q4_k_b8, 128, "q4_ffn_gate_up_swiglu_q4_k_b8");
         k.ffn_b16_w8_spill_safe = check_ffn_spill(k.ffn_gu_swiglu_q4_k_b16_w8, 128, "q4_ffn_gate_up_swiglu_q4_k_b16_w8");
-        k.tc_b8_spill_safe = check_ffn_spill(k.gemm_q4_k_tc_b8, 128, "q4_gemm_q4_k_tc_b8")
-            && check_ffn_spill(k.qkvg_q4_k_tc_b8, 128, "q4_qkvg_q4_k_tc_b8")
-            && check_ffn_spill(k.ffn_gu_swiglu_q4_k_tc_b8, 128, "q4_ffn_gate_up_swiglu_q4_k_tc_b8"); // Phase10 lab: 126 regs, 0 spill; <=128 keeps >=2 CTA/SM at 256 thr
+        k.tc_b8_spill_safe = check_ffn_spill(k.gemm_q4_k_tc_b8, 96, "q4_gemm_q4_k_tc_b8")
+            && check_ffn_spill(k.qkvg_q4_k_tc_b8, 96, "q4_qkvg_q4_k_tc_b8")
+            && check_ffn_spill(k.ffn_gu_swiglu_q4_k_tc_b8, 96, "q4_ffn_gate_up_swiglu_q4_k_tc_b8"); // Phase10 lab recheck: <=128 activation regressed (69.10 vs 74.52 mean), keep 96 guard
 
         let d = cfg.n_embd;
         let hc = cfg.hc_count;
