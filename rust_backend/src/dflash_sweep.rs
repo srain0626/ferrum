@@ -46,7 +46,14 @@ pub const LAB_TARGET_80_TPS: f64 = 80.0;
 pub const LAB_ACC_DROP_ABORT_TOL: f64 = 0.03;
 pub const PARETO_TPS_TIE_EPS: f64 = 0.15;
 
+pub const LAB_PHASE8_N7_PROSE_TPS: f64 = 69.11;
+pub const LAB_PHASE8_N7_EXPLAINER_TPS: f64 = 55.66;
+pub const LAB_PHASE8_N7_PYTHON_TPS: f64 = 97.42;
+pub const LAB_PHASE8_N7_MEAN_TPS: f64 = 74.06;
+pub const LAB_PHASE9_MIN_PROMOTE_MEAN_TPS: f64 = 76.28; // 74.06 * 1.03 = 76.2818 -> 76.28
+
 pub const DEFAULT_ARM_A_P_MIN_GRID: [f32; 6] = [0.50, 0.35, 0.20, 0.10, 0.05, 0.00];
+pub const DEFAULT_PHASE9_P_MIN_GRID: [f32; 6] = [0.75, 0.60, 0.50, 0.35, 0.20, 0.00];
 pub const DEFAULT_ARM_B_P_MIN_GRID: [f32; 3] = [0.50, 0.15, 0.00];
 
 #[derive(Clone, Debug)]
@@ -142,6 +149,29 @@ impl SweepConfig {
             min_tokens_per_arm: GATE_MIN_TOKENS_PER_ARM,
             probes: default_phase8_probes(),
         }
+    }
+
+    pub fn lab_glimmer_tp2_phase9(base_url: &str) -> Self {
+        let mut cfg = Self::lab_glimmer_tp2(base_url);
+        cfg.arm_a_n_max = 7;
+        cfg.arm_a_p_mins = DEFAULT_PHASE9_P_MIN_GRID.to_vec();
+        cfg.arm_b_n_max = 15;
+        cfg.arm_b_p_mins = vec![0.50, 0.00];
+        cfg.min_dense_tps = 45.0;
+        cfg.min_s0_mean_tps = 73.0;
+        cfg.min_promote_mean_tps = LAB_PHASE9_MIN_PROMOTE_MEAN_TPS;
+        cfg.s1_incumbent_mean_tps = Some(LAB_PHASE8_N7_MEAN_TPS);
+        cfg.parity_mode = ParityMode::S2VerifySelfConsistent;
+        cfg.strict_phase5_acc_floor = false;
+        for p in &mut cfg.probes {
+            p.expected_phase5_tps = match p.id.as_str() {
+                "prose" => Some(LAB_PHASE8_N7_PROSE_TPS),
+                "explainer" => Some(LAB_PHASE8_N7_EXPLAINER_TPS),
+                "python" => Some(LAB_PHASE8_N7_PYTHON_TPS),
+                _ => p.expected_phase5_tps,
+            };
+        }
+        cfg
     }
 
     pub fn generic_http(base_url: &str) -> Self {
@@ -1295,8 +1325,11 @@ fn print_dflash_sweep_help() {
            --min-dense-tps F         Override Dense spec_n_max=0 canary floor\n\
            --min-s0-mean-tps F       Override S0 n_max=15,p_min=0.50 baseline floor\n\
            --min-promote-tps F       Override Arm-A promotion mean tok/s floor\n\
-           --s1-incumbent-tps F      Dynamic S2 promotion anchor: enforce >= 1.03 * max(64.85, F)\n\
-           --s2-parity               Phase-8 S2 blk-2 two-tier parity (hard self-consistent verify + UTF-8; Dense SHA-256 informational)\n\
+           --s1-incumbent-tps F      Dynamic S2/Phase-9 promotion anchor: enforce >= 1.03 * max(64.85, F)\n\
+           --s2-parity               Two-tier parity (hard self-consistent verify + UTF-8; Dense SHA-256 informational)\n\
+           --phase9-n7               Phase-9 Lab Glimmer TP=2 n7 anchor (Arm-A n_max=7 @ 74.06->76.28/80.0, two-tier parity)\n\
+           --arm-a-n-max N           Override primary Arm-A spec_n_max (e.g. 7 or 15)\n\
+           --arm-b-n-max N           Override comparison Arm-B spec_n_max (e.g. 15 or 7)\n\
            --target-tps F            Release-hold target tok/s (default: 80.0)\n\
            --prompts-json PATH       Optional JSON array of {{\"id\",\"category\",\"prompt\"}}\n\
            --out PATH                Write full JSON report atomically to PATH\n"
@@ -1308,8 +1341,11 @@ pub fn run_cli(args: &[String]) -> i32 {
         print_dflash_sweep_help();
         return 0;
     }
+    let phase9_mode = args.iter().any(|a| a == "--phase9-n7");
     let lab_mode = args.iter().any(|a| a == "--lab-glimmer-tp2");
-    let mut cfg = if lab_mode {
+    let mut cfg = if phase9_mode {
+        SweepConfig::lab_glimmer_tp2_phase9("http://127.0.0.1:8080")
+    } else if lab_mode {
         SweepConfig::lab_glimmer_tp2("http://127.0.0.1:8080")
     } else {
         SweepConfig::generic_http("http://127.0.0.1:8080")
@@ -1319,8 +1355,16 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--lab-glimmer-tp2" => {
+            "--lab-glimmer-tp2" | "--phase9-n7" => {
                 i += 1;
+            }
+            "--arm-a-n-max" if i + 1 < args.len() => {
+                cfg.arm_a_n_max = args[i + 1].parse().unwrap_or(cfg.arm_a_n_max);
+                i += 2;
+            }
+            "--arm-b-n-max" if i + 1 < args.len() => {
+                cfg.arm_b_n_max = args[i + 1].parse().unwrap_or(cfg.arm_b_n_max);
+                i += 2;
             }
             "--url" if i + 1 < args.len() => {
                 cfg.base_url = args[i + 1].trim_end_matches('/').to_string();
@@ -2143,5 +2187,207 @@ mod tests {
             other => panic!("expected AdoptPMin(0.35) under S2 two-tier parity, got {:?}", other),
         }
         assert!(rep.release_hold);
+    }
+
+    #[test]
+    fn phase9_n7_sweep_config_and_cache_prompt_dflash_kv_sync_isolation() {
+        use crate::gguf::{GgufBuilder, GgufValue};
+        use crate::hybrid::{BackendChoice, DeviceSpec, HybridEngine, MultiGpuMode};
+        use crate::model::{LoadOptions, Model};
+        use crate::server::{complete_chat_value, ServerState};
+
+        let cfg9 = SweepConfig::lab_glimmer_tp2_phase9("http://127.0.0.1:8080");
+        assert_eq!(cfg9.arm_a_n_max, 7);
+        assert_eq!(cfg9.arm_b_n_max, 15);
+        assert_eq!(cfg9.parity_mode, ParityMode::S2VerifySelfConsistent);
+        assert!((cfg9.effective_promote_floor_tps() - LAB_PHASE8_N7_MEAN_TPS * 1.03).abs() < 1e-6);
+        assert_eq!(cfg9.probes[0].expected_phase5_tps, Some(LAB_PHASE8_N7_PROSE_TPS));
+        assert_eq!(cfg9.probes[1].expected_phase5_tps, Some(LAB_PHASE8_N7_EXPLAINER_TPS));
+        assert_eq!(cfg9.probes[2].expected_phase5_tps, Some(LAB_PHASE8_N7_PYTHON_TPS));
+
+        let probe = HybridEngine::init(BackendChoice::Auto, None, 2, None);
+        if probe.gpu.as_ref().and_then(|g| g.as_stream_device()).is_none() {
+            return;
+        }
+        drop(probe);
+
+        let (vocab, embd, n_heads, n_kv, head_dim, ff) =
+            (128usize, 256usize, 8usize, 4usize, 64usize, 512usize);
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv * head_dim;
+        let mut rng = 0x5909_4098u32;
+        let mut rf = || -> f32 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (((rng >> 16) as f32) / 32768.0 - 1.0) * 0.05
+        };
+        let mut rv = |n: usize| -> Vec<f32> { (0..n).map(|_| rf()).collect() };
+        let ones = vec![1.0f32; embd];
+        let ones_hd = vec![1.0f32; head_dim];
+        let tokens: Vec<GgufValue> = (0..vocab)
+            .map(|i| GgufValue::Str(format!(" w{}", i)))
+            .collect();
+
+        let mut tb = GgufBuilder::new()
+            .kv_str("general.architecture", "muse-glimmer")
+            .kv_str("general.name", "mini-muse-phase9-cache")
+            .kv_u32("muse-glimmer.embedding_length", embd as u32)
+            .kv_u32("muse-glimmer.block_count", 4)
+            .kv_u32("muse-glimmer.feed_forward_length", ff as u32)
+            .kv_u32("muse-glimmer.attention.head_count", n_heads as u32)
+            .kv_u32("muse-glimmer.attention.head_count_kv", n_kv as u32)
+            .kv_u32("muse-glimmer.attention.key_length", head_dim as u32)
+            .kv_u32("muse-glimmer.rope.dimension_count", head_dim as u32)
+            .kv_f32("muse-glimmer.rope.freq_base", 500000.0)
+            .kv_f32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5)
+            .kv_str("tokenizer.ggml.model", "gpt2")
+            .kv_arr("tokenizer.ggml.tokens", tokens.clone())
+            .kv_u32("tokenizer.ggml.eos_token_id", 2)
+            .tensor_f32("token_embd.weight", vec![embd, vocab], &rv(vocab * embd))
+            .tensor_f32("output.weight", vec![embd, vocab], &rv(vocab * embd))
+            .tensor_f32("output_norm.weight", vec![embd], &ones);
+        for l in 0..4usize {
+            let p = format!("blk.{}", l);
+            tb = tb
+                .tensor_f32(&format!("{}.attn_norm.weight", p), vec![embd], &ones)
+                .tensor_f32(&format!("{}.attn_q.weight", p), vec![embd, q_dim], &rv(embd * q_dim))
+                .tensor_f32(&format!("{}.attn_gate.weight", p), vec![embd, q_dim], &rv(embd * q_dim))
+                .tensor_f32(&format!("{}.attn_k.weight", p), vec![embd, kv_dim], &rv(embd * kv_dim))
+                .tensor_f32(&format!("{}.attn_v.weight", p), vec![embd, kv_dim], &rv(embd * kv_dim))
+                .tensor_f32(&format!("{}.attn_q_norm.weight", p), vec![head_dim], &ones_hd)
+                .tensor_f32(&format!("{}.attn_k_norm.weight", p), vec![head_dim], &ones_hd)
+                .tensor_f32(&format!("{}.attn_output.weight", p), vec![q_dim, embd], &rv(q_dim * embd))
+                .tensor_f32(&format!("{}.attn_post_norm.weight", p), vec![embd], &ones)
+                .tensor_f32(&format!("{}.ffn_norm.weight", p), vec![embd], &ones)
+                .tensor_f32(&format!("{}.ffn_gate.weight", p), vec![embd, ff], &rv(embd * ff))
+                .tensor_f32(&format!("{}.ffn_up.weight", p), vec![embd, ff], &rv(embd * ff))
+                .tensor_f32(&format!("{}.ffn_down.weight", p), vec![ff, embd], &rv(ff * embd))
+                .tensor_f32(&format!("{}.ffn_post_norm.weight", p), vec![embd], &ones);
+        }
+
+        let (df_layers, df_heads, df_kv, df_hd, df_ff) = (2usize, 4usize, 2usize, 64usize, 512usize);
+        let df_q = df_heads * df_hd;
+        let df_kvd = df_kv * df_hd;
+        let in_dim = 2 * embd;
+        let conv_rows = 2 * 2 * (embd / 16);
+        let mut conv_base = vec![0.0f32; embd * 2 * 2];
+        for side in 0..2 {
+            for c in 0..embd {
+                conv_base[(side * 2) * embd + c] = 1.0;
+                conv_base[(side * 2 + 1) * embd + c] = 0.05;
+            }
+        }
+        let mut db = GgufBuilder::new()
+            .kv_str("general.architecture", "dflash")
+            .kv_str("general.name", "mini-dflash2-p9")
+            .kv_u32("dflash.block_count", df_layers as u32)
+            .kv_u32("dflash.embedding_length", embd as u32)
+            .kv_u32("dflash.feed_forward_length", df_ff as u32)
+            .kv_u32("dflash.attention.head_count", df_heads as u32)
+            .kv_u32("dflash.attention.head_count_kv", df_kv as u32)
+            .kv_u32("dflash.attention.key_length", df_hd as u32)
+            .kv_f32("dflash.rope.freq_base", 500000.0)
+            .kv_f32("dflash.attention.layer_norm_rms_epsilon", 1e-5)
+            .kv_u32("dflash.block_size", 16)
+            .kv_u32("dflash.conv_kernel_size", 2)
+            .kv_u32("dflash.conv_group_size", 16)
+            .kv_u32("dflash.selector_rank", 16)
+            .kv_u32("dflash.selector_top_k", 4)
+            .kv_u32("dflash.attention.sliding_window", 64)
+            .kv_u32("dflash.attention.causal", 0)
+            .kv_arr("dflash.target_layers", vec![GgufValue::I32(1), GgufValue::I32(3)])
+            .kv_u32("tokenizer.ggml.mask_token_id", 3)
+            .kv_str("tokenizer.ggml.model", "gpt2")
+            .kv_arr("tokenizer.ggml.tokens", tokens)
+            .tensor_f32("fc.weight", vec![in_dim, embd], &rv(in_dim * embd))
+            .tensor_f32("enc.output_norm.weight", vec![embd], &ones)
+            .tensor_f32("output_norm.weight", vec![embd], &ones)
+            .tensor_f32("selector_hidden.weight", vec![embd, 16], &rv(embd * 16))
+            .tensor_f32("selector_predecessor.weight", vec![16, vocab], &rv(16 * vocab))
+            .tensor_f32("selector_successor.weight", vec![16, vocab], &rv(16 * vocab));
+        for l in 0..df_layers {
+            let p = format!("blk.{}", l);
+            db = db
+                .tensor_f32(&format!("{}.attn_norm.weight", p), vec![embd], &ones)
+                .tensor_f32(&format!("{}.attn_conv_proj.weight", p), vec![embd, conv_rows], &rv(embd * conv_rows))
+                .tensor_f32(&format!("{}.attn_conv_base", p), vec![embd, 2, 2], &conv_base)
+                .tensor_f32(&format!("{}.attn_q.weight", p), vec![embd, df_q], &rv(embd * df_q))
+                .tensor_f32(&format!("{}.attn_k.weight", p), vec![embd, df_kvd], &rv(embd * df_kvd))
+                .tensor_f32(&format!("{}.attn_v.weight", p), vec![embd, df_kvd], &rv(embd * df_kvd))
+                .tensor_f32(&format!("{}.attn_q_norm.weight", p), vec![df_hd], &ones_hd)
+                .tensor_f32(&format!("{}.attn_k_norm.weight", p), vec![df_hd], &ones_hd)
+                .tensor_f32(&format!("{}.attn_output.weight", p), vec![df_q, embd], &rv(df_q * embd))
+                .tensor_f32(&format!("{}.ffn_norm.weight", p), vec![embd], &ones)
+                .tensor_f32(&format!("{}.ffn_conv_proj.weight", p), vec![embd, conv_rows], &rv(embd * conv_rows))
+                .tensor_f32(&format!("{}.ffn_conv_base", p), vec![embd, 2, 2], &conv_base)
+                .tensor_f32(&format!("{}.ffn_gate.weight", p), vec![embd, df_ff], &rv(embd * df_ff))
+                .tensor_f32(&format!("{}.ffn_up.weight", p), vec![embd, df_ff], &rv(embd * df_ff))
+                .tensor_f32(&format!("{}.ffn_down.weight", p), vec![df_ff, embd], &rv(df_ff * embd));
+        }
+
+        let dir = std::env::temp_dir().join(format!("ferrum_phase9_cache_sync_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let t_path = dir.join("target.gguf");
+        let df_path = dir.join("dflash.gguf");
+        std::fs::write(&t_path, tb.build()).unwrap();
+        std::fs::write(&df_path, db.build()).unwrap();
+
+        let eng_tp = HybridEngine::init_multi(
+            BackendChoice::Auto,
+            DeviceSpec::Pair(0, 0),
+            MultiGpuMode::Tp,
+            None,
+            2,
+            None,
+        );
+        let mut opts = LoadOptions::default();
+        opts.n_slots = 1;
+        opts.n_ctx = 128;
+        opts.unified_kv = true;
+        opts.draft_model_path = Some(df_path);
+        let model = Arc::new(Model::load(&t_path, eng_tp, opts, Some("mini-p9-tp2".into())).unwrap());
+        assert_eq!(model.opts.spec_draft_n_max, 7, "Phase-9 default spec_draft_n_max must be 7");
+        let st = Arc::new(ServerState::new_with_options(Arc::clone(&model), None, true, None));
+
+        let prompt = " w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15";
+        let prompt_ext = " w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17";
+        // 1) Clean default request (omitting spec_n_max -> uses default n7):
+        let b_clean = format!(
+            "{{\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}],\"temperature\":0.0,\"max_tokens\":8,\"cache_prompt\":false}}",
+            prompt_ext
+        );
+        let r_clean = complete_chat_value(&st, &json::parse(&b_clean).unwrap(), true).unwrap();
+        let eff_def = r_clean
+            .get("timings")
+            .and_then(|t| t.get("spec_n_max"))
+            .and_then(|x| x.as_usize());
+        assert_eq!(eff_def, Some(7), "default HTTP request without spec_n_max must use n_max=7");
+        let txt_clean = extract_visible_choice_text(&r_clean);
+
+        // 2) Run `spec_n_max: 0` WITH `cache_prompt: true` (normal client traffic!), then follow up
+        //    with `prompt_ext` under `cache_prompt: true` + default `n_max=7`: `dflash_kv_synced_pos`
+        //    MUST clamp `reuse_n` to `0` so DFlash2 ring KV is re-injected cleanly and output matches!
+        let b_dense_cached = format!(
+            "{{\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}],\"temperature\":0.0,\"max_tokens\":6,\"cache_prompt\":true,\"spec_n_max\":0}}",
+            prompt
+        );
+        let _ = complete_chat_value(&st, &json::parse(&b_dense_cached).unwrap(), true).unwrap();
+        let b_follow = format!(
+            "{{\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}],\"temperature\":0.0,\"max_tokens\":8,\"cache_prompt\":true}}",
+            prompt_ext
+        );
+        let r_follow = complete_chat_value(&st, &json::parse(&b_follow).unwrap(), true).unwrap();
+        let cn_follow = r_follow
+            .get("timings")
+            .and_then(|t| t.get("cache_n"))
+            .and_then(|x| x.as_usize())
+            .unwrap_or(999);
+        assert_eq!(
+            cn_follow, 0,
+            "spec_n_max=0 with cache_prompt=true must clamp subsequent DFlash2 reuse_n to 0 (got {})",
+            cn_follow
+        );
+        assert_eq!(extract_visible_choice_text(&r_follow), txt_clean);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

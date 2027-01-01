@@ -480,6 +480,11 @@ pub struct Slot {
     /// the other slot's KV, so own-slot reuse below this boundary is rounded
     /// down to a page boundary.
     pub shared_prefix_tokens: usize,
+    /// Prefix token count through which DFlash2's 5-layer GPU ring KV has been
+    /// injected (`None` = uninitialized or always fully synchronized with `n_past`).
+    /// Clamps `reuse_n` when a `spec_n_max: 0` request with `cache_prompt: true`
+    /// skipped DFlash2 KV injection so subsequent speculative requests re-inject cleanly.
+    pub dflash_kv_synced_pos: Option<usize>,
     pub pending_mtp_refresh: Vec<(u32, usize, usize)>, // (tok, verify_batch_idx, pos)
     pub live: Option<Arc<SlotLive>>,
 }
@@ -571,6 +576,7 @@ impl Slot {
             last_final_x: Vec::new(),
             checkpoints: Vec::new(),
             shared_prefix_tokens: 0,
+            dflash_kv_synced_pos: None,
             pending_mtp_refresh: Vec::new(),
             live: None,
         }
@@ -663,6 +669,7 @@ impl Slot {
         self.n_prompt_tokens_cache = 0;
         self.mtp_accept_ema = 0.20;
         self.mtp_draft_samples = 0;
+        self.dflash_kv_synced_pos = None;
         self.spec_adapt.decay_to_prior();
         self.ple_token_hist.clear();
         self.last_h_nextn.clear();

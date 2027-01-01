@@ -385,11 +385,7 @@ pub fn recommend(
                             slots,
                             kv,
                             use_draft,
-                            spec_n_max: if use_draft {
-                                if c.is_moe { 7 } else { 15 }
-                            } else {
-                                0
-                            },
+                            spec_n_max: if use_draft { 7 } else { 0 },
                             vram_reserve_mb: reserve_mb,
                             prefill: PrefillPath::Default,
                             kv_ram_cache_mb: 0,
@@ -527,7 +523,7 @@ mod tests {
         assert_eq!(p.prefill, PrefillPath::Int8W4A8, "2080 Ti: no FP8, use INT8");
         assert_eq!(p.kv_ram_cache_mb, 16384, "lab RAM headroom -> 16 GiB cap");
         assert!(p.use_draft, "draft fits across TP2");
-        assert_eq!(p.spec_n_max, 15);
+        assert_eq!(p.spec_n_max, 7);
         assert_ne!(cands[p.candidate].label, "glimmer-Q8_0.gguf");
     }
 

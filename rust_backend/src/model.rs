@@ -1519,7 +1519,11 @@ impl Model {
         }
 
         let mut opts = opts;
-        let default_dflash_n_max = if cfg.n_experts > 0 { 7 } else { 15 };
+        // Phase-9 (#40982): fixed B8 (`spec_draft_n_max = 7`) beat B16 (`15`) across all 3 live
+        // Glimmer TP=2 probes (`74.06 vs 65.26 tok/s`, Python `97.42 vs 81.65`) while staying inside
+        // 8-token fused FFN + TP=2 Piecewise CUDA Graph (`B <= 8`). Explicit `--spec-draft-n-max`
+        // and per-request HTTP `spec_n_max` overrides continue to select `15` (or `0`) unchanged.
+        let default_dflash_n_max = 7usize;
         if let Some(ref draft_path) = opts.draft_model_path {
             let draft_is_dflash = Self::is_dflash_draft_gguf_for(draft_path, Some(cfg.n_embd));
             if opts.spec_type == SpecType::None
@@ -3621,7 +3625,7 @@ impl Model {
                 let do_mtp_chunk = want_mtp && self.cfg.n_nextn_layers > 0 && (if has_next_tok { chunk >= 1 } else { chunk >= 2 });
                 let final_end_pos = slot.n_past + (tokens.len() - offset);
                 let skip_clean_dense_dflash = params
-                    .map(|p| !p.cache_prompt && p.spec_n_max_override == Some(0))
+                    .map(|p| p.spec_n_max_override == Some(0))
                     .unwrap_or(false);
                 let do_dflash_chunk = !skip_clean_dense_dflash
                     && self

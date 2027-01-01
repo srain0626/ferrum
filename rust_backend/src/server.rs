@@ -3638,6 +3638,19 @@ fn generate_for_prompt(
             reuse_n = 0;
             sim = 0.0;
             state.model.notify_slot_acquired(acq.0, 0);
+        } else if state.model.has_gpu_dflash()
+            && params.spec_n_max_override != Some(0)
+            && pool.slots[acq.0]
+                .dflash_kv_synced_pos
+                .map_or(false, |sp| sp < reuse_n)
+        {
+            // A prior `spec_n_max: 0` request with `cache_prompt: true` advanced target KV
+            // beyond DFlash2's 5-layer GPU ring KV (`dflash_kv_synced_pos`). Clamp `reuse_n`
+            // (or reset to 0 if recurrent) so prefill re-injects exact DFlash2 features!
+            let synced = pool.slots[acq.0].dflash_kv_synced_pos.unwrap_or(0);
+            reuse_n = if pool.slots[acq.0].has_recurrent { 0 } else { synced };
+            sim = reuse_n as f32 / prompt_ids.len().max(1) as f32;
+            state.model.notify_slot_acquired(acq.0, reuse_n);
         } else {
             // Cross-slot fork and RAM restore both mutate the target slot's GPU
             // pages, and a RAM H2D into fork-shared pages would corrupt the
@@ -3796,6 +3809,11 @@ fn generate_for_prompt(
             && matches!(state.model.opts.spec_type, SpecType::Ngram | SpecType::DraftMtp | SpecType::DraftDFlash);
         let is_greedy = params.temperature <= 1e-5;
 
+        let _prefill_tap_suspend = if force_dense_b1 && state.model.has_gpu_dflash() && state.model.opts.n_slots <= 1 {
+            state.model.suspend_dflash_taps_exclusive()
+        } else {
+            None
+        };
         let (first_id_opt, first_topk, mut logits) = state.model.eval_tokens_prefill_with_params(
             &mut slot,
             eval_slice,
@@ -3803,6 +3821,14 @@ fn generate_for_prompt(
             !is_greedy || !use_gpu_stream,
             use_gpu_stream && want_mtp,
         );
+        drop(_prefill_tap_suspend);
+        if state.model.has_gpu_dflash() {
+            slot.dflash_kv_synced_pos = if force_dense_b1 {
+                Some(reuse_n.min(slot.dflash_kv_synced_pos.unwrap_or(reuse_n)))
+            } else {
+                None
+            };
+        }
         let prompt_ms = t_prompt0.elapsed().as_secs_f64() * 1000.0;
         if use_gpu_stream {
             state.model.gpu_stream_print_prof(&format!("prefill task={} prompt={}", task_id, prompt_n));
@@ -4376,11 +4402,15 @@ fn generate_for_prompt(
         slot.reset();
         state.model.notify_slot_acquired(slot_id, 0);
     } else {
-        if params.spec_n_max_override == Some(0) && state.model.has_gpu_dflash() && slot.n_past > prompt_n {
-            slot.n_past = prompt_n;
-            slot.tokens.truncate(prompt_n);
-            slot.ple_token_hist.truncate(prompt_n);
-            slot.checkpoints.retain(|c| c.pos <= prompt_n);
+        if params.spec_n_max_override == Some(0) && state.model.has_gpu_dflash() {
+            let keep_df = slot.dflash_kv_synced_pos.unwrap_or(0).min(prompt_n);
+            if slot.n_past > prompt_n {
+                slot.n_past = prompt_n;
+                slot.tokens.truncate(prompt_n);
+                slot.ple_token_hist.truncate(prompt_n);
+                slot.checkpoints.retain(|c| c.pos <= prompt_n);
+            }
+            slot.dflash_kv_synced_pos = Some(keep_df);
         }
         state.model.ram_snapshot_slot(&slot);
     }
