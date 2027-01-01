@@ -1,0 +1,8 @@
+# GPU parity tests share one physical device (plus process-global env
+# toggles like FERRUM_TP_AR/FERRUM_TP_MOE that some tests mutate).
+# Running them in parallel corrupts results: NaN logits (v0251),
+# Y-Tree diff blowups (v026), mock-node probe timeouts (cluster).
+# Serialize the test harness; single-threaded suite still finishes in
+# a few minutes and every test actually exercises the GPU path.
+[env]
+RUST_TEST_THREADS = "1"
