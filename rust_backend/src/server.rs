@@ -2705,6 +2705,19 @@ fn parse_sampling(v: &json::Val, is_muse_glimmer: bool) -> SamplingParams {
     if let Some(rb) = v.get("reasoning_budget").and_then(|x| x.as_i64()) {
         sp.reasoning_budget = Some(rb);
     }
+    if let Some(sn) = v.get("spec_n_max").and_then(|x| x.as_usize()) {
+        sp.spec_n_max_override = Some(sn);
+    }
+    if let Some(sk) = v.get("spec_top_k").and_then(|x| x.as_usize()) {
+        if sk >= 1 {
+            sp.spec_top_k_override = Some(sk);
+        }
+    }
+    if let Some(spm) = v.get("spec_p_min").and_then(|x| x.as_f64()) {
+        if spm.is_finite() && spm >= 0.0 {
+            sp.spec_p_min_override = Some(spm as f32);
+        }
+    }
     if let Some(stops) = v.get("stop") {
         if let Some(s) = stops.as_str() {
             sp.stop.push(s.to_string());
@@ -3689,9 +3702,12 @@ fn generate_for_prompt(
         }
         state.model.gpu_stream_reset_prof();
         let eval_slice = &prompt_ids[reuse_n..];
+        let eff_req_n_max = params
+            .spec_n_max_override
+            .unwrap_or(state.model.opts.spec_draft_n_max);
         let want_dflash = state.model.opts.spec_type == SpecType::DraftDFlash
             && state.model.has_gpu_dflash()
-            && state.model.opts.spec_draft_n_max > 0;
+            && (eff_req_n_max > 0 || state.model.opts.spec_draft_n_max > 0);
         let want_mtp = !want_dflash
             && state.model.opts.spec_type == SpecType::DraftMtp
             && state.model.cfg.n_nextn_layers > 0
@@ -3915,10 +3931,13 @@ fn generate_for_prompt(
                         } else if state.should_use_dyn_batch(&slot, want_mtp, want_dflash) {
                             state.step_dynamic_batch(&mut slot, cur_tok, want_mtp, &mut sampler, &history, &step_params)
                         } else if want_dflash {
+                            let req_n_max = step_params
+                                .spec_n_max_override
+                                .unwrap_or(state.model.opts.spec_draft_n_max);
                             state.model.gpu_dflash_step_with_sampler(
                                 &mut slot,
                                 cur_tok,
-                                state.model.opts.spec_draft_n_max,
+                                req_n_max,
                                 &mut sampler,
                                 &history,
                                 &step_params,

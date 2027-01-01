@@ -174,6 +174,8 @@ pub struct LoadOptions {
     pub spec_draft_n_max: usize,
     pub spec_n_max_explicit: bool,
     pub spec_draft_p_min: f32,
+    pub spec_p_min_explicit: bool,
+    pub spec_draft_top_k: Option<usize>,
     pub spec_ngram_fallback: bool,
     pub auto_discover_dflash: bool,
     pub draft_model_path: Option<std::path::PathBuf>,
@@ -206,6 +208,8 @@ impl Default for LoadOptions {
             spec_draft_n_max: 0,
             spec_n_max_explicit: false,
             spec_draft_p_min: 0.5,
+            spec_p_min_explicit: false,
+            spec_draft_top_k: None,
             spec_ngram_fallback: false,
             auto_discover_dflash: false,
             draft_model_path: None,
@@ -1556,6 +1560,9 @@ impl Model {
             if !opts.spec_n_max_explicit && opts.spec_draft_n_max == 0 {
                 opts.spec_draft_n_max = default_dflash_n_max;
             }
+            if !opts.spec_p_min_explicit && (opts.spec_draft_p_min - 0.5).abs() <= 1e-6 {
+                opts.spec_draft_p_min = 0.0;
+            }
             if auto_mtp_sidecar_to_mount.is_some() || opts.auto_mtp {
                 eprintln!(
                     "ferrum-dflash2: active (n_max={}, {:.1} MiB VRAM); superseding 1-layer auto-mtp sidecar",
@@ -2554,9 +2561,10 @@ impl Model {
         }
     }
 
-    /// Run a single-GPU teacher chunk forward pass (`toks.len() <= MAX_BATCH` for `want_topk == 0`,
-    /// or `<= MAX_LOGIT_B` for `want_topk > 0`), projecting the captured DFlash-2 target taps through
-    /// `fc.weight` into `fc_out` (`[toks.len() * n_embd]`) and optionally returning exact GPU Top-K logits.
+    /// Run a Single-GPU or Dual-GPU TP=2 teacher chunk forward pass (`toks.len() <= MAX_BATCH` for
+    /// `want_topk == 0`, or `<= MAX_LOGIT_B` for `want_topk > 0`), projecting the captured DFlash-2
+    /// target taps through `fc.weight` into `fc_out` (`[toks.len() * n_embd]`) and optionally returning
+    /// exact GPU Top-K logits.
     pub fn extract_teacher_chunk_fc_and_topk(
         &self,
         slot: &mut Slot,
@@ -2566,9 +2574,11 @@ impl Model {
         let Some(df) = &self.dflash else {
             return Err("dflash2 engine unavailable".to_string());
         };
-        let Some((plan, dev)) = self.gpu_stream.as_ref().zip(self.stream_gpu()) else {
-            return Err("extract_teacher_chunk_fc_and_topk requires single-GPU stream plan".to_string());
-        };
+        let dual_ctx = self.dual_stream.as_ref().zip(self.stream_gpu_pair());
+        let single_ctx = self.gpu_stream.as_ref().zip(self.stream_gpu());
+        if dual_ctx.is_none() && single_ctx.is_none() {
+            return Err("extract_teacher_chunk_fc_and_topk requires single-GPU or TP=2 stream plan".to_string());
+        }
         if toks.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -2583,26 +2593,58 @@ impl Model {
         } else {
             LogitMode::None
         };
-        let out = plan.forward_trunk_batch_tree(
-            dev,
-            &self.cfg,
-            slot.id,
-            slot.n_past,
-            b_cnt,
-            &emb_batch,
-            &[],
-            -1,
-            -1,
-            false,
-            mode,
-            false,
-            false,
-            true,
-            0,
-            0,
-        )?;
+        let _dual_guard = dual_ctx.map(|_| self.dual_step_mu.lock().unwrap());
+        let step_guard = if dual_ctx.is_none() {
+            single_ctx.map(|(plan, _)| plan.lock_decode_step())
+        } else {
+            None
+        };
+        let out = if let Some((dual, (dev0, dev1))) = dual_ctx {
+            dual.forward_trunk_batch_tree(
+                dev0,
+                dev1,
+                slot.id,
+                slot.n_past,
+                b_cnt,
+                &emb_batch,
+                &[],
+                -1,
+                -1,
+                false,
+                mode,
+                false,
+                false,
+                true,
+                0,
+                0,
+            )?
+        } else if let (Some(sg), Some((_, dev))) = (step_guard.as_ref(), single_ctx) {
+            sg.forward_trunk_batch_tree(
+                dev,
+                &self.cfg,
+                slot.id,
+                slot.n_past,
+                b_cnt,
+                &emb_batch,
+                &[],
+                -1,
+                -1,
+                false,
+                mode,
+                false,
+                false,
+                true,
+                0,
+                0,
+            )?
+        } else {
+            return Err("gpu_stream unavailable".to_string());
+        };
         let mut fc_out = vec![0.0f32; b_cnt * d];
-        df.project_taps_to_host(Some((plan, dev)), b_cnt, &mut fc_out)?;
+        let t_dual = dual_ctx.map(|(du, (d0, d1))| (du, d0, d1));
+        df.project_taps_to_host(single_ctx, t_dual, b_cnt, &mut fc_out)?;
+        drop(step_guard);
+        drop(_dual_guard);
         slot.n_past += b_cnt;
         slot.tokens.extend_from_slice(toks);
         Ok((fc_out, out.topk))
@@ -6712,6 +6754,12 @@ impl Model {
             eff_max = slot
                 .spec_adapt
                 .choose(eff_max, self.spec_cost_alpha());
+        } else if self.cfg.n_experts == 0
+            && params.spec_n_max_override.is_none()
+            && crate::spec_adapt::dflash_tile_adapt_enabled()
+            && eff_max > 0
+        {
+            eff_max = slot.spec_adapt.choose_dflash_dense_tile(eff_max);
         }
 
         let _dual_guard = dual_ctx.map(|_| self.dual_step_mu.lock().unwrap());
@@ -6729,6 +6777,8 @@ impl Model {
         let mut cur_emb = vec![0.0f32; d];
         self.embed_row(cur_tok, &mut cur_emb);
 
+        let eff_p_min = params.spec_p_min_override.unwrap_or(self.opts.spec_draft_p_min);
+        let eff_top_k = params.spec_top_k_override.or(self.opts.spec_draft_top_k);
         let rng_seed = params.seed.wrapping_add((pos as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let mut tree_nodes: Vec<crate::gpu_stream::DraftTreeNode> = if eff_max > 0 {
             let t_dual = dual_ctx.map(|(du, (d0, d1))| (du, d0, d1));
@@ -6740,7 +6790,8 @@ impl Model {
                 &cur_emb,
                 pos,
                 eff_max,
-                self.opts.spec_draft_p_min,
+                eff_p_min,
+                eff_top_k,
                 params.temperature,
                 rng_seed,
             )?
@@ -7066,7 +7117,7 @@ impl Model {
             let step_acc = accepted as f32 / draft_depth_max as f32;
             slot.mtp_accept_ema = 0.85 * slot.mtp_accept_ema + 0.15 * step_acc;
         }
-        slot.spec_adapt.record(draft_depth_max, accepted);
+        slot.spec_adapt.record_dflash(draft_proposed, draft_depth_max, accepted);
         if let Some(fw) = self.flywheel.get() {
             fw.record_spec_stats(draft_proposed, accepted, &out_toks);
             if draft_proposed > 0 && accepted < draft_proposed {

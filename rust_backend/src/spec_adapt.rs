@@ -52,6 +52,12 @@ pub struct SpecAdapt {
     /// Observations per depth (capped; used for prior blending).
     pub samples: [u32; MAX_SPEC_DEPTH],
     pub steps: u64,
+    /// Empirical committed-tokens/step EMA for DFlash2 B8 tile (`4..=7` proposed nodes).
+    pub dflash_b8_keep_ema: f32,
+    /// Empirical committed-tokens/step EMA for DFlash2 B16 tile (`8..=15` proposed nodes).
+    pub dflash_b16_keep_ema: f32,
+    pub dflash_b8_steps: u32,
+    pub dflash_b16_steps: u32,
 }
 
 impl Default for SpecAdapt {
@@ -60,6 +66,10 @@ impl Default for SpecAdapt {
             accept_ema: [PRIOR_ACCEPT; MAX_SPEC_DEPTH],
             samples: [0; MAX_SPEC_DEPTH],
             steps: 0,
+            dflash_b8_keep_ema: 3.60,
+            dflash_b16_keep_ema: 4.50,
+            dflash_b8_steps: 0,
+            dflash_b16_steps: 0,
         }
     }
 }
@@ -159,7 +169,78 @@ impl SpecAdapt {
             self.accept_ema[d] = 0.5 * self.accept_ema[d] + 0.5 * PRIOR_ACCEPT;
             self.samples[d] /= 2;
         }
+        self.dflash_b8_keep_ema = 0.5 * self.dflash_b8_keep_ema + 0.5 * 3.60;
+        self.dflash_b16_keep_ema = 0.5 * self.dflash_b16_keep_ema + 0.5 * 4.50;
+        self.dflash_b8_steps /= 2;
+        self.dflash_b16_steps /= 2;
     }
+
+    /// Record a DFlash2 tree verification step (`proposed_nodes` total tree nodes,
+    /// `proposed_depth` max tree depth, `accepted` committed draft tokens).
+    pub fn record_dflash(&mut self, proposed_nodes: usize, proposed_depth: usize, accepted: usize) {
+        self.record(proposed_depth, accepted);
+        let keep = 1.0 + accepted as f32;
+        if (4..=7).contains(&proposed_nodes) {
+            let w = if self.dflash_b8_steps < 6 {
+                1.0 / (self.dflash_b8_steps as f32 + 2.0)
+            } else {
+                0.15
+            };
+            self.dflash_b8_keep_ema += w * (keep - self.dflash_b8_keep_ema);
+            self.dflash_b8_steps = self.dflash_b8_steps.saturating_add(1).min(1_000_000);
+        } else if proposed_nodes >= 8 {
+            let w = if self.dflash_b16_steps < 6 {
+                1.0 / (self.dflash_b16_steps as f32 + 2.0)
+            } else {
+                0.15
+            };
+            self.dflash_b16_keep_ema += w * (keep - self.dflash_b16_keep_ema);
+            self.dflash_b16_steps = self.dflash_b16_steps.saturating_add(1).min(1_000_000);
+        }
+    }
+
+    /// Hardware-tile-aligned adaptive budget for Dense DFlash2 (`n in {0, 3, 7, 15}` ->
+    /// `b_cnt in {1, 4, 8, 16}`). Prevents off-policy prose/explainer side branches
+    /// (`8..=15`) from paying the +31% B16 verify cliff + losing B8 CUDA Graph replay
+    /// unless B16 empirically commits >=1.34x more tokens/step than B8.
+    pub fn choose_dflash_dense_tile(&self, n_max: usize) -> usize {
+        let cap = n_max.min(MAX_SPEC_DEPTH);
+        if cap == 0 {
+            return 0;
+        }
+        if cap <= 3 {
+            return cap;
+        }
+        if self.samples[0] >= 8 && self.accept_ema[0] < 0.22 && self.accept_ema[1] < 0.16 {
+            return if self.steps > 0 && self.steps % 24 == 0 { 7.min(cap) } else { 3 };
+        }
+        if cap <= 7 {
+            return cap;
+        }
+        // Periodic B16 probe + initial 2-step calibration so B16 can win back on high-yield workloads.
+        if self.dflash_b16_steps < 2 || (self.steps > 0 && self.steps % 24 == 0) {
+            return cap;
+        }
+        if self.dflash_b8_steps < 2 {
+            return 7;
+        }
+        // Relative Dense TP=2 step cost: B8 (draft+verify+inject) ~= 2.22, B16 ~= 2.96 (ratio 1.333x).
+        const COST_B8: f32 = 2.22;
+        const COST_B16: f32 = 2.96;
+        let rate_b8 = self.dflash_b8_keep_ema / COST_B8;
+        let rate_b16 = self.dflash_b16_keep_ema / COST_B16;
+        if rate_b16 > rate_b8 * 1.015 {
+            cap
+        } else {
+            7
+        }
+    }
+}
+
+/// Whether Dense DFlash2 tile adaptation (`B4/B8/B16`) is enabled (`FERRUM_DFLASH_TILE_ADAPT=0` disables).
+pub fn dflash_tile_adapt_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FERRUM_DFLASH_TILE_ADAPT").ok().as_deref() != Some("0"))
 }
 
 /// Whether adaptation is enabled (`FERRUM_SPEC_ADAPT=0` disables).
@@ -303,5 +384,25 @@ mod tests {
     fn zero_cost_alpha_always_max() {
         let s = adapt_with(&[0.3, 0.3, 0.3]);
         assert_eq!(s.choose(3, 0.0), 3);
+    }
+
+    #[test]
+    fn dflash_dense_tile_demotes_low_yield_b16_to_b8_and_keeps_high_yield_b16() {
+        let mut prose = SpecAdapt::default();
+        // Simulate Phase-5 prose/explainer where B8 commits ~3.45 tok/step and B16 only ~3.95 tok/step (+14.5% < +33.3% cost).
+        for _ in 0..6 {
+            prose.record_dflash(15, 7, 3);
+            prose.record_dflash(7, 7, 3);
+        }
+        prose.steps = 13;
+        assert_eq!(prose.choose_dflash_dense_tile(15), 7, "low marginal B16 side-branch gain must clamp to B8 (7)");
+
+        let mut high_branch = SpecAdapt::default();
+        for _ in 0..8 {
+            high_branch.record_dflash(7, 7, 2);  // keep = 3.0
+            high_branch.record_dflash(15, 7, 5); // keep = 6.0 (2.0x > 1.35x)
+        }
+        high_branch.steps = 17;
+        assert_eq!(high_branch.choose_dflash_dense_tile(15), 15, "genuine high-yield B16 branching must keep 15");
     }
 }
