@@ -191,6 +191,27 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static CUDA_TC_B8_FORCE_ANY_BACKEND_OVERRIDE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    static DFLASH_DRAFT_GRAPH_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    static FUSED_LM_HEAD_B8_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    static DFLASH_FUSED_POST_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[allow(dead_code)]
+pub fn set_dflash_draft_graph_override(v: Option<bool>) {
+    DFLASH_DRAFT_GRAPH_OVERRIDE.with(|c| c.set(v));
+}
+
+#[allow(dead_code)]
+pub fn set_fused_lm_head_b8_override(v: Option<bool>) {
+    FUSED_LM_HEAD_B8_OVERRIDE.with(|c| c.set(v));
+}
+
+#[allow(dead_code)]
+pub fn set_dflash_fused_post_override(v: Option<bool>) {
+    DFLASH_FUSED_POST_OVERRIDE.with(|c| c.set(v));
 }
 
 pub fn set_b1_dp4a_parity_override(v: Option<bool>) {
@@ -375,6 +396,45 @@ pub fn dflash_flag_ar_live() -> bool {
     *CACHED.get_or_init(|| {
         let v = std::env::var("FERRUM_DFLASH_FLAG_AR").ok();
         parse_dflash_flag_ar(v.as_deref())
+    })
+}
+
+/// Phase-11 Pillar 11-A runtime toggle `FERRUM_DFLASH_DRAFT_GRAPH` (default `true`, `0` = kill-switch).
+#[inline]
+pub fn dflash_draft_graph_live() -> bool {
+    if let Some(v) = DFLASH_DRAFT_GRAPH_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let v = std::env::var("FERRUM_DFLASH_DRAFT_GRAPH").ok();
+        parse_default_true_toggle(v.as_deref())
+    })
+}
+
+/// Phase-11 Pillar 11-B runtime toggle `FERRUM_FUSED_LM_HEAD_B8` (default `true`, `0` = kill-switch).
+#[inline]
+pub fn fused_lm_head_b8_live() -> bool {
+    if let Some(v) = FUSED_LM_HEAD_B8_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let v = std::env::var("FERRUM_FUSED_LM_HEAD_B8").ok();
+        parse_default_true_toggle(v.as_deref())
+    })
+}
+
+/// Phase-11 Pillar 11-C runtime toggle `FERRUM_DFLASH_FUSED_POST` (default `true`, `0` = kill-switch).
+#[inline]
+pub fn dflash_fused_post_live() -> bool {
+    if let Some(v) = DFLASH_FUSED_POST_OVERRIDE.with(|c| c.get()) {
+        return v;
+    }
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let v = std::env::var("FERRUM_DFLASH_FUSED_POST").ok();
+        parse_default_true_toggle(v.as_deref())
     })
 }
 
@@ -4621,7 +4681,7 @@ __device__ void zm_gemm_bn_lds_impl(
     int cols, int rows, int b_cnt, int out_stride
 ) {
     (void)KB_SB;
-    constexpr int KP = 1;
+    constexpr int KP = (BN <= 8) ? 2 : 1;
     __shared__ int sX_q[KP][BN][4][32];
     __shared__ float sX_d[KP][BN][FMT == 3 ? 4 : 1][32];
     __shared__ uint32_t s_iq3s[FMT == 0 ? 512 : 1];
@@ -4656,6 +4716,138 @@ DEFINE_ZM_GEMM_BN(q4_gemm_iq3_s_b16_lds, 0, 16, 4)
 DEFINE_ZM_GEMM_BN(q4_gemm_q3_k_b16_lds, 1, 16, 4)
 DEFINE_ZM_GEMM_BN(q4_gemm_iq2_xxs_b16_lds, 2, 16, 4)
 DEFINE_ZM_GEMM_BN(q4_gemm_q6_k_b16_lds, 3, 16, 4)
+
+extern "C" __global__ void __launch_bounds__(256) q4_lm_head_q6_k_argmax_b8(
+    const uint8_t* __restrict__ w,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ part_v,
+    uint32_t* __restrict__ part_i,
+    int cols, int rows, int b_cnt,
+    float logit_scale, float softcap
+) {
+    constexpr int BN = 8;
+    constexpr int KP = 2;
+    constexpr int BLK_BYTES = 210;
+    __shared__ int sX_q[KP][BN][4][32];
+    __shared__ float sX_d[KP][BN][4][32];
+
+    const int blk = (int)blockIdx.x;
+    const int n_blocks = (int)gridDim.x;
+    const int tid = (int)threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int sub = lane & 15;
+    const int bi_off = lane >> 4;
+    const int nb256 = cols >> 8;
+    int bn = b_cnt;
+    if (bn > BN) bn = BN;
+    if (bn <= 0) return;
+
+    float best_v[BN];
+    uint32_t best_i[BN];
+    #pragma unroll
+    for (int t = 0; t < BN; ++t) {
+        best_v[t] = -1e30f;
+        best_i[t] = 0u;
+    }
+
+    for (int m0 = blk * 16; m0 < rows; m0 += n_blocks * 16) {
+        const int r0 = m0 + wid * 2;
+        float acc[2][BN];
+        #pragma unroll
+        for (int g = 0; g < 2; ++g)
+            #pragma unroll
+            for (int t = 0; t < BN; ++t) acc[g][t] = 0.0f;
+
+        for (int sb0 = 0; sb0 < nb256; sb0 += KP * 2) {
+            zm_soa_rg2_stage_x<3, BN, KP>(xq, cols, 0, bn, sb0, tid, sX_q, sX_d);
+            __syncthreads();
+            #pragma nounroll
+            for (int kp = 0; kp < KP; ++kp) {
+                const int sb = sb0 + kp * 2 + bi_off;
+                if (sb < nb256) {
+                    sb256_q6_k_u wu[2];
+                    #pragma unroll
+                    for (int g = 0; g < 2; ++g) {
+                        if (r0 + g < rows) {
+                            wu[g] = unpack_q6_k_one(w + ((size_t)(r0 + g) * nb256 + sb) * BLK_BYTES, sub);
+                        }
+                    }
+                    #pragma unroll
+                    for (int t = 0; t < BN; ++t) {
+                        if (t < bn) {
+                            const int x0 = sX_q[kp][t][0][lane], x1 = sX_q[kp][t][1][lane];
+                            const int x2 = sX_q[kp][t][2][lane], x3 = sX_q[kp][t][3][lane];
+                            const float d0 = sX_d[kp][t][0][lane], d1 = sX_d[kp][t][1][lane];
+                            const float d2 = sX_d[kp][t][2][lane], d3 = sX_d[kp][t][3][lane];
+                            #pragma unroll
+                            for (int g = 0; g < 2; ++g) {
+                                if (r0 + g < rows) {
+                                    acc[g][t] += wu[g].s0 * d0 * (float)dp4a_s8(wu[g].p0, x0, 0)
+                                               + wu[g].s1 * d1 * (float)dp4a_s8(wu[g].p1, x1, 0)
+                                               + wu[g].s2 * d2 * (float)dp4a_s8(wu[g].p2, x2, 0)
+                                               + wu[g].s3 * d3 * (float)dp4a_s8(wu[g].p3, x3, 0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        #pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const int r = r0 + g;
+            if (r < rows) {
+                #pragma unroll
+                for (int t = 0; t < BN; ++t) {
+                    if (t < bn) {
+                        float sv = warp_sum(acc[g][t]);
+                        if (lane == 0 && sv == sv && sv > -1e30f) {
+                            if (logit_scale != 1.0f) sv *= logit_scale;
+                            if (softcap > 0.0f) sv = softcap * tanhf(sv / softcap);
+                            uint32_t ur = (uint32_t)r;
+                            if (sv > best_v[t] || (sv == best_v[t] && ur < best_i[t])) {
+                                best_v[t] = sv;
+                                best_i[t] = ur;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    float* smv = (float*)sX_q;
+    uint32_t* smi = (uint32_t*)(smv + 64);
+    if (lane == 0) {
+        #pragma unroll
+        for (int t = 0; t < BN; ++t) {
+            smv[t * 8 + wid] = best_v[t];
+            smi[t * 8 + wid] = best_i[t];
+        }
+    }
+    __syncthreads();
+
+    if (wid < bn) {
+        float bv = (lane < 8) ? smv[wid * 8 + lane] : -1e30f;
+        uint32_t bi = (lane < 8) ? smi[wid * 8 + lane] : 0u;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float ov = FERRUM_SHFL_XOR(bv, off);
+            uint32_t oi = FERRUM_SHFL_XOR(bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            part_v[(size_t)wid * n_blocks + blk] = bv;
+            part_i[(size_t)wid * n_blocks + blk] = bi;
+        }
+    }
+}
 
 // Split-K SoA RG=2 GEMM for b=2..=8 long-K projections (e.g. ffn_down 6656x19968).
 // Rounds `per_sb` up to an even superblock count so `(sb0, sb0+1)` pairs never split.
@@ -8692,7 +8884,7 @@ extern "C" __global__ void gqa_paged_shared_decode_k(
 
     int sel_n = (sel_pos_all && sel_len_all) ? sel_len_all[b] : -1;
     bool use_sel = (sel_n >= 0);
-    bool use_tree = (!use_sel && non_causal_end <= 0 && eff_ta != 0ULL && b < 16);
+    bool use_tree = (!use_sel && non_causal_end == 0 && eff_ta != 0ULL && b < 16);
     int tree_anc_pos[16];
     int n_anc = 0;
     if (use_tree) {
@@ -8710,7 +8902,9 @@ extern "C" __global__ void gqa_paged_shared_decode_k(
         }
     }
     int depth_b = use_tree ? (int)((eff_td >> (b * 4)) & 0xfu) : b;
-    int end_pos = (non_causal_end > 0) ? non_causal_end : (eff_pos0 + depth_b + 1);
+    int end_pos = (non_causal_end > 0)
+        ? non_causal_end
+        : ((non_causal_end < 0) ? (eff_pos0 - non_causal_end) : (eff_pos0 + depth_b + 1));
     int start_t = (!use_sel && swa_win > 0 && end_pos > swa_win) ? (end_pos - swa_win) : 0;
     int n_pref = use_tree ? ((eff_pos0 > start_t) ? (eff_pos0 - start_t) : 0) : 0;
     int n_attend = use_sel ? sel_n : (use_tree ? (n_pref + n_anc) : (end_pos - start_t));
@@ -10976,6 +11170,92 @@ extern "C" __global__ void dflash2_conv_k(
     }
 }
 
+extern "C" __global__ void dflash_post_conv_res_add_prenorm_q8_1_k(
+    float* __restrict__ inp_l,
+    const float* __restrict__ block_out,
+    const float* __restrict__ conv_dyn,
+    const float* __restrict__ conv_base,
+    const float* __restrict__ next_norm_w,
+    float* __restrict__ next_norm_f_out,
+    block_q8_1* __restrict__ next_norm_q_out,
+    int d, int group_size, float eps, int b_cnt
+) {
+    int t = (int)blockIdx.x;
+    if (t >= b_cnt) return;
+    int tid = (int)threadIdx.x;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    int nw = (int)(blockDim.x >> 5);
+    bool fuse_norm = (next_norm_q_out != nullptr);
+    extern __shared__ float sv[];
+    __shared__ float sm[16];
+
+    int n_groups = (group_size > 0) ? (d / group_size) : 1;
+    int dyn_base = ((t * 2 + 1) * 2) * n_groups;
+    size_t row_t = (size_t)t * (size_t)d;
+    size_t row_prev = (t > 0) ? ((size_t)(t - 1) * (size_t)d) : 0;
+
+    float ss = 0.0f;
+    for (int c = tid; c < d; c += (int)blockDim.x) {
+        float v;
+        if (conv_base != nullptr && conv_dyn != nullptr && group_size > 0) {
+            int g = c / group_size;
+            float w0 = conv_dyn[dyn_base + g] + conv_base[2 * d + c];
+            float w1 = conv_dyn[dyn_base + n_groups + g] + conv_base[3 * d + c];
+            float h0 = block_out[row_t + c];
+            float h1 = (t > 0) ? block_out[row_prev + c] : 0.0f;
+            v = w0 * h0 + w1 * h1;
+        } else {
+            v = block_out[row_t + c];
+        }
+        float u = inp_l[row_t + c] + v;
+        inp_l[row_t + c] = u;
+        if (fuse_norm) {
+            sv[c] = u;
+            ss += u * u;
+        }
+    }
+    if (!fuse_norm) return;
+
+    ss = warp_sum(ss);
+    if (lane == 0) sm[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float acc = (lane < nw) ? sm[lane] : 0.0f;
+        acc = warp_sum_all(acc);
+        if (lane == 0) sm[0] = rsqrtf((acc / (float)d) + eps);
+    }
+    __syncthreads();
+    float sc = sm[0];
+    int nb_d = d >> 5;
+    for (int bi = wid; bi < nb_d; bi += nw) {
+        int c = bi * 32 + lane;
+        float xn = sv[c] * sc * (next_norm_w ? next_norm_w[c] : 1.0f);
+        if (next_norm_f_out) next_norm_f_out[row_t + c] = xn;
+        float amax = warp_max_all(xn < 0.0f ? -xn : xn);
+        float dq = amax * (1.0f / 127.0f);
+        float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = __float2int_rn(xn * id);
+        if (q > 127) q = 127;
+        if (q < -127) q = -127;
+        int qsum = warp_sum_i_all(q);
+        int g0 = (lane & ~3);
+        int q0 = FERRUM_SHFL(q, g0 + 0);
+        int q1 = FERRUM_SHFL(q, g0 + 1);
+        int q2 = FERRUM_SHFL(q, g0 + 2);
+        int q3 = FERRUM_SHFL(q, g0 + 3);
+        int qb = t * nb_d + bi;
+        if ((lane & 3) == 0) {
+            next_norm_q_out[qb].qs[lane >> 2] =
+                (q0 & 0xff) | ((q1 & 0xff) << 8) | ((q2 & 0xff) << 16) | ((q3 & 0xff) << 24);
+        }
+        if (lane == 0) {
+            next_norm_q_out[qb].d = dq;
+            next_norm_q_out[qb].s = dq * (float)qsum;
+        }
+    }
+}
+
 // GPU-resident DFlash2 block input initializer: reads anchor token from mapped host (`26 KB`)
 // and repeated mask embeddings directly from VRAM (`mask_emb_dev`), optionally fused with RMSNorm.
 extern "C" __global__ void dflash_init_block_input_k(
@@ -12538,8 +12818,11 @@ struct Kernels {
     copy_strided_f32: *mut core::ffi::c_void,
     copy_hc_mean_f32: *mut core::ffi::c_void,
     dflash2_conv: *mut core::ffi::c_void,
+    dflash_post_conv_res_add_prenorm_q8_1: *mut core::ffi::c_void,
     dflash_init_block_input: *mut core::ffi::c_void,
     compact_tree_kv_taps: *mut core::ffi::c_void,
+    lm_head_q6_k_argmax_b8: *mut core::ffi::c_void,
+    lm_head_q6_k_argmax_b8_spill_safe: bool,
     // Generic formats: [b4, b8, b16] GEMM (b16 cap, no b32), MoE, embed.
     gemm_gen: [[*mut core::ffi::c_void; 3]; 15],
     moe_gu_grp_gen: [*mut core::ffi::c_void; 15],
@@ -13719,8 +14002,11 @@ impl GpuStreamPlan {
             copy_strided_f32: get_k("copy_strided_f32_k")?,
             copy_hc_mean_f32: get_k("copy_hc_mean_f32_k")?,
             dflash2_conv: get_k("dflash2_conv_k")?,
+            dflash_post_conv_res_add_prenorm_q8_1: get_k("dflash_post_conv_res_add_prenorm_q8_1_k")?,
             dflash_init_block_input: get_k("dflash_init_block_input_k")?,
             compact_tree_kv_taps: get_k("compact_tree_kv_taps_k")?,
+            lm_head_q6_k_argmax_b8: get_k("q4_lm_head_q6_k_argmax_b8")?,
+            lm_head_q6_k_argmax_b8_spill_safe: true,
             gemm_gen,
             moe_gu_grp_gen,
             moe_down_grp_gen,
@@ -13750,6 +14036,7 @@ impl GpuStreamPlan {
         k.ffn_b4_spill_safe = check_ffn_spill(k.ffn_gu_swiglu_q4_k_b4, 128, "q4_ffn_gate_up_swiglu_q4_k_b4");
         k.ffn_b8_spill_safe = check_ffn_spill(k.ffn_gu_swiglu_q4_k_b8, 128, "q4_ffn_gate_up_swiglu_q4_k_b8");
         k.ffn_b16_w8_spill_safe = check_ffn_spill(k.ffn_gu_swiglu_q4_k_b16_w8, 128, "q4_ffn_gate_up_swiglu_q4_k_b16_w8");
+        k.lm_head_q6_k_argmax_b8_spill_safe = check_ffn_spill(k.lm_head_q6_k_argmax_b8, 128, "q4_lm_head_q6_k_argmax_b8");
         k.tc_b8_spill_safe = check_ffn_spill(k.gemm_q4_k_tc_b8, 96, "q4_gemm_q4_k_tc_b8")
             && check_ffn_spill(k.qkvg_q4_k_tc_b8, 96, "q4_qkvg_q4_k_tc_b8")
             && check_ffn_spill(k.ffn_gu_swiglu_q4_k_tc_b8, 96, "q4_ffn_gate_up_swiglu_q4_k_tc_b8"); // Phase10 lab recheck: <=128 activation regressed (69.10 vs 74.52 mean), keep 96 guard
@@ -16428,9 +16715,9 @@ impl GpuStreamPlan {
                     (self.k.gemm_q4_k_b16_m16, true, ((w.rows + 15) / 16) as u32, ((b_cnt + 15) / 16) as u32, 128u32)
                 } else if use_b16 && w.rows > 2048 && w.cols % 256 == 0 {
                     (self.k.gemm_q4_k_b16, true, ((w.rows + 63) / 64) as u32, ((b_cnt + 15) / 16) as u32, 128u32)
-                } else if use_b8 && w.cols % 256 == 0 && w.rows <= 2048 {
+                } else if (use_b8 || (force_dp4a && b_cnt == 1)) && w.cols % 256 == 0 && w.rows <= 2048 {
                     (self.k.gemm_q4_k_b8_m16, true, ((w.rows + 15) / 16) as u32, ((b_cnt + 7) / 8) as u32, 128u32)
-                } else if use_b8 && w.rows > 2048 && w.cols % 256 == 0 {
+                } else if (use_b8 || (force_dp4a && b_cnt == 1)) && w.rows > 2048 && w.cols % 256 == 0 {
                     (self.k.gemm_q4_k_b8, true, ((w.rows + 63) / 64) as u32, ((b_cnt + 7) / 8) as u32, 128u32)
                 } else if (b_cnt >= 2 || force_dp4a) && w.cols % 256 == 0 && w.rows <= 2048 {
                     (self.k.gemm_q4_k_b4_m16, true, ((w.rows + 15) / 16) as u32, ((b_cnt + 3) / 4) as u32, 128u32)
@@ -16665,7 +16952,7 @@ impl GpuStreamPlan {
             (self.k.qkvg_q4_k_b16, 64usize, ((b_cnt + 15) / 16) as u32, 128u32)
         } else if use_tc_b8 && (b_cnt >= 2 || force_dp4a) {
             (self.k.qkvg_q4_k_tc_b8, 32usize, 1u32, 128u32)
-        } else if b_cnt >= 5 {
+        } else if b_cnt >= 5 || (force_dp4a && b_cnt == 1) {
             (self.k.qkvg_q4_k_b8, 32usize, ((b_cnt + 7) / 8) as u32, 128u32)
         } else {
             (self.k.qkvg_q4_k_b4, 32usize, ((b_cnt + 3) / 4) as u32, 128u32)
@@ -17349,11 +17636,11 @@ impl GpuStreamPlan {
             }
         }
 
-        let eff_attend = if use_qsa_sel { cfg.idx_top_k + kpool } else { max_pos };
+        let sk_b = if b_cnt == 1 && self.b1_parity_for_plan() { 8 } else { b_cnt };
+        let eff_attend = if use_qsa_sel { cfg.idx_top_k + kpool } else { pos0 + sk_b };
         let group = (cfg.n_heads / cfg.n_kv_heads).max(1);
         let g_tile = group.min(16);
         let n_gtiles = (group + g_tile - 1) / g_tile;
-        let sk_b = if b_cnt == 1 && self.b1_parity_for_plan() { 8 } else { b_cnt };
         let max_sk_b = if sk_b <= 4 && cfg.n_kv_heads == 1 {
             64
         } else if sk_b <= MAX_LOGIT_B {
@@ -17727,12 +18014,12 @@ impl GpuStreamPlan {
             let _ = rocm.raw_launch(self.k.qkv_prep_std_kv, gx, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
         }
 
-        let max_pos = pos0 + b_cnt;
+        let sk_b = if b_cnt == 1 && self.b1_parity_for_plan() { 8 } else { b_cnt };
+        let max_pos = pos0 + sk_b;
         let eff_attend = if slp.swa_win > 0 { max_pos.min(slp.swa_win) } else { max_pos };
         let group = (cfg.n_heads / cfg.n_kv_heads).max(1);
         let g_tile = group.min(16);
         let n_gtiles = (group + g_tile - 1) / g_tile;
-        let sk_b = if b_cnt == 1 && self.b1_parity_for_plan() { 8 } else { b_cnt };
         let max_sk_b = if sk_b <= MAX_LOGIT_B { MAX_SPLIT_K } else { PREFILL_SPLIT_K };
         let split_k = choose_gqa_split_k(eff_attend, cfg.n_kv_heads * n_gtiles * sk_b, max_sk_b);
         let fuse_oq_direct = split_k == 1 && hd_l % 32 == 0 && hd_l <= 256 && (self.kv_mode < 2 || hd_l == 256 || hd_l == 128);
@@ -18277,7 +18564,7 @@ impl GpuStreamPlan {
                 && wg.cols % 256 == 0
                 && ff >= 256
             {
-                let sel_b = if b_cnt == 1 { 2 } else { b_cnt };
+                let sel_b = if b_cnt == 1 && force_b1_dp4a { 8 } else if b_cnt == 1 { 2 } else { b_cnt };
                 let tc_ffn = if self.cuda_tc_b8_for_plan(rocm) && b_cnt <= 8 {
                     Some((self.k.ffn_gu_swiglu_q4_k_tc_b8, 1u32, 128u32))
                 } else {
@@ -18512,6 +18799,61 @@ impl GpuStreamPlan {
             ];
             let _ = rocm.raw_launch(self.k.logit_scale_softcap, ((n as u32) + 255) / 256, 1, 1, 256, 1, 1, 0, &mut ps);
         }
+    }
+
+    #[inline]
+    fn can_use_fused_q6k_lm_head_argmax(&self, slot_id: usize, b_cnt: usize) -> Option<GpuWeight> {
+        if !fused_lm_head_b8_live() || !self.k.lm_head_q6_k_argmax_b8_spill_safe {
+            return None;
+        }
+        if b_cnt == 0 || b_cnt > 8 || (b_cnt == 1 && !self.b1_parity_for_plan()) {
+            return None;
+        }
+        if self.w_output_lora.is_some() {
+            return None;
+        }
+        if self.slot_arc(slot_id).map(|s| s.vocab_mask_active.load(Ordering::Relaxed)).unwrap_or(false) {
+            return None;
+        }
+        let wout = self.w_output.or(self.w_token_embd)?;
+        if wout.qtype == GgmlType::Q6K && wout.cols % 256 == 0 && wout.rows > 0 {
+            Some(wout)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn launch_fused_q6k_lm_head_stage1(
+        &self,
+        rocm: &dyn StreamGpuDevice,
+        wout: GpuWeight,
+        b_cnt: usize,
+        logit_scale: f32,
+        softcap: f32,
+    ) -> u32 {
+        let n_blk = 256u32;
+        let mut wp = wout.ptr;
+        let mut xp = self.sc.block_in_q;
+        let mut pv = self.sc.argmax_pv;
+        let mut pi = self.sc.argmax_pi;
+        let mut ci = wout.cols as i32;
+        let mut ri = self.local_cfg.vocab_size as i32;
+        let mut bc = b_cnt as i32;
+        let mut sc = logit_scale;
+        let mut cap = softcap;
+        let mut ps: [*mut core::ffi::c_void; 9] = [
+            &mut wp as *mut _ as *mut _,
+            &mut xp as *mut _ as *mut _,
+            &mut pv as *mut _ as *mut _,
+            &mut pi as *mut _ as *mut _,
+            &mut ci as *mut _ as *mut _,
+            &mut ri as *mut _ as *mut _,
+            &mut bc as *mut _ as *mut _,
+            &mut sc as *mut _ as *mut _,
+            &mut cap as *mut _ as *mut _,
+        ];
+        let _ = rocm.raw_launch(self.k.lm_head_q6_k_argmax_b8, n_blk, 1, 1, 256, 1, 1, 0, &mut ps);
+        n_blk
     }
 
     unsafe fn launch_output_head_proj(
@@ -19744,13 +20086,49 @@ impl GpuStreamPlan {
                 self.sc.res_hc
             };
             let head_b = if last_logit_only { 1 } else { b_cnt };
-            self.launch_output_head_proj(rocm, cfg, slot_id, res_head_src, head_b, matches!(logit_mode, LogitMode::Full));
+            let fused_single_wout = if matches!(logit_mode, LogitMode::Argmax) {
+                self.can_use_fused_q6k_lm_head_argmax(slot_id, head_b)
+            } else {
+                None
+            };
+            if let Some(wout) = fused_single_wout {
+                if cfg.arch.is_qwen4() {
+                    self.launch_hc_mix_w(
+                        rocm, cfg,
+                        self.w_out_hc_norm, self.w_out_hc_di, self.w_out_hc_up,
+                        res_head_src, self.sc.block_in, self.sc.block_in_q, head_b, false,
+                    );
+                } else {
+                    self.launch_std_rms_norm(rocm, cfg, "output_norm.weight", res_head_src, self.sc.block_in, self.sc.block_in_q, head_b);
+                }
+                let n_blk = self.launch_fused_q6k_lm_head_stage1(
+                    rocm, wout, head_b, cfg.logit_scale, cfg.final_logit_softcap,
+                );
+                let mut pv = self.sc.argmax_pv;
+                let mut pi = self.sc.argmax_pi;
+                let mut oi = self.sc.argmax_out_dev;
+                let mut om: *mut core::ffi::c_void = std::ptr::null_mut();
+                let mut nbi = n_blk as i32;
+                let mut bc = head_b as i32;
+                let mut oi2: *mut core::ffi::c_void = std::ptr::null_mut();
+                let mut ps: [*mut core::ffi::c_void; 7] = [
+                    &mut pv as *mut _ as *mut _, &mut pi as *mut _ as *mut _,
+                    &mut oi as *mut _ as *mut _, &mut om as *mut _ as *mut _,
+                    &mut nbi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                    &mut oi2 as *mut _ as *mut _,
+                ];
+                let _ = rocm.raw_launch(self.k.argmax_stage2, head_b as u32, 1, 1, 32, 1, 1, 0, &mut ps);
+            } else {
+                self.launch_output_head_proj(rocm, cfg, slot_id, res_head_src, head_b, matches!(logit_mode, LogitMode::Full));
+            }
             let eff_mode = match logit_mode {
                 LogitMode::None => LogitMode::None,
                 LogitMode::Argmax => {
-                    self.launch_argmax_scaled(
-                        rocm, cfg.vocab_size, head_b, cfg.logit_scale, cfg.final_logit_softcap, self.sc.argmax_out_dev,
-                    );
+                    if fused_single_wout.is_none() {
+                        self.launch_argmax_scaled(
+                            rocm, cfg.vocab_size, head_b, cfg.logit_scale, cfg.final_logit_softcap, self.sc.argmax_out_dev,
+                        );
+                    }
                     LogitMode::Argmax
                 }
                 LogitMode::TopK(req_k) => {
@@ -23226,6 +23604,15 @@ impl DualStreamPlan {
         match self {
             Self::Tp2(t) => {
                 let _g = t.mu.lock().unwrap();
+                if t.mt_enabled {
+                    if let Some(worker) = &t.worker {
+                        let _ = worker.run_dual(
+                            || t.ranks[0].compact_tree_kv_and_taps_unlocked(dev0, slot_id, pos0, accepted_b),
+                            || t.ranks[1].compact_tree_kv_and_taps_unlocked(dev1, slot_id, pos0, accepted_b),
+                        );
+                        return;
+                    }
+                }
                 t.ranks[0].compact_tree_kv_and_taps_unlocked(dev0, slot_id, pos0, accepted_b);
                 t.ranks[1].compact_tree_kv_and_taps_unlocked(dev1, slot_id, pos0, accepted_b);
             }
@@ -25375,6 +25762,44 @@ impl Tp2StreamPlan {
             r.launch_lora_shortlist_opt(dev, r.w_output_lora, r.sc.block_in, sp, yp, sl_len);
             r.maybe_launch_vocab_mask(dev, slot_id, sp, sl_len, 1);
             ((((sl_len as u32) + 255) / 256).clamp(1, 256), sl_len as i32)
+        } else if let Some(fwout) = r.can_use_fused_q6k_lm_head_argmax(slot_id, b_cnt) {
+            let n_blk = r.launch_fused_q6k_lm_head_stage1(
+                dev,
+                fwout,
+                b_cnt,
+                self.full_cfg.logit_scale,
+                self.full_cfg.final_logit_softcap,
+            );
+            if idx == 1 && flag_mode {
+                let slot_off = logit_slot * self.arg_slot_bytes;
+                let mut lpv = r.sc.argmax_pv;
+                let mut lpi = r.sc.argmax_pi;
+                let mut opv = (self.pv1_d1 as *mut u8).add(slot_off) as *mut core::ffi::c_void;
+                let mut opi = (self.pi1_d1 as *mut u8).add(slot_off) as *mut core::ffi::c_void;
+                let mut nbi = n_blk as i32;
+                let mut bc = b_cnt as i32;
+                let mut fp = (self.logits_flag_d1 as *mut u32).add(logit_slot * TP_FLAG_STRIDE_U32) as *mut core::ffi::c_void;
+                let mut tg = lseq as u32;
+                let mut mp = meta_opt;
+                let mut ps2: [*mut core::ffi::c_void; 9] = [
+                    &mut lpv as *mut _ as *mut _, &mut lpi as *mut _ as *mut _,
+                    &mut opv as *mut _ as *mut _, &mut opi as *mut _ as *mut _,
+                    &mut nbi as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                    &mut fp as *mut _ as *mut _, &mut tg as *mut _ as *mut _,
+                    &mut mp as *mut _ as *mut _,
+                ];
+                let _ = dev.raw_launch(r.k.argmax_stage1_publish_flag, 1, 1, 1, 256, 1, 1, 0, &mut ps2);
+            } else if idx == 1 {
+                let copy_bytes = b_cnt * (n_blk as usize) * 4;
+                let slot_off = logit_slot * self.arg_slot_bytes;
+                let pv_dst = (self.pv1_d1 as *mut u8).add(slot_off) as *mut core::ffi::c_void;
+                let pi_dst = (self.pi1_d1 as *mut u8).add(slot_off) as *mut core::ffi::c_void;
+                let _ = dev.raw_d2d_async(pv_dst, r.sc.argmax_pv, copy_bytes);
+                let _ = dev.raw_d2d_async(pi_dst, r.sc.argmax_pi, copy_bytes);
+                dev.raw_event_record(self.ev_logits[logit_slot]);
+                self.ev_logits_rec[logit_slot].store(lseq, Ordering::Release);
+            }
+            return n_blk;
         } else {
             r.launch_gemm(dev, wout, r.sc.block_in, r.sc.block_in_q, r.sc.logits, b_cnt, r.local_cfg.vocab_size);
             r.launch_lora_opt(dev, r.w_output_lora, r.sc.block_in, r.sc.logits, b_cnt, r.local_cfg.vocab_size);
@@ -26067,10 +26492,10 @@ impl Tp2StreamPlan {
                         PREFILL_SPLIT_K
                     };
                     let sk = if is_qwen4 {
-                        choose_gqa_split_k(pos0 + b_cnt, self.ranks[0].local_cfg.n_kv_heads * n_gtiles * sk_b, max_sk_b)
+                        choose_gqa_split_k(pos0 + sk_b, self.ranks[0].local_cfg.n_kv_heads * n_gtiles * sk_b, max_sk_b)
                     } else {
                         let sps_r = self.ranks[0].shared_layers.read().unwrap();
-                        let max_pos = pos0 + b_cnt;
+                        let max_pos = pos0 + sk_b;
                         let mut sk_hash = 1u64;
                         for lp in sps_r.iter() {
                             if !lp.k_pool_ptr.is_null() {
@@ -31828,10 +32253,77 @@ struct DFlashRingPools {
 unsafe impl Send for DFlashRingPools {}
 unsafe impl Sync for DFlashRingPools {}
 
+#[derive(Clone, Copy)]
+struct ResolvedDFlashLora {
+    a: GpuWeight,
+    b: GpuWeight,
+}
+
+#[derive(Clone, Copy)]
+struct ResolvedDFlashLayer {
+    attn_norm: *mut core::ffi::c_void,
+    attn_conv_proj: Option<GpuWeight>,
+    attn_conv_proj_lora: Option<ResolvedDFlashLora>,
+    attn_conv_base: *mut core::ffi::c_void,
+    wq: Option<GpuWeight>,
+    wk: Option<GpuWeight>,
+    wv: Option<GpuWeight>,
+    wo: Option<GpuWeight>,
+    wq_lora: Option<ResolvedDFlashLora>,
+    wk_lora: Option<ResolvedDFlashLora>,
+    wv_lora: Option<ResolvedDFlashLora>,
+    wo_lora: Option<ResolvedDFlashLora>,
+    q_norm: *mut core::ffi::c_void,
+    k_norm: *mut core::ffi::c_void,
+    ffn_norm: *mut core::ffi::c_void,
+    ffn_conv_proj: Option<GpuWeight>,
+    ffn_conv_proj_lora: Option<ResolvedDFlashLora>,
+    ffn_conv_base: *mut core::ffi::c_void,
+    wg: Option<GpuWeight>,
+    wu: Option<GpuWeight>,
+    wdn: Option<GpuWeight>,
+    wg_lora: Option<ResolvedDFlashLora>,
+    wu_lora: Option<ResolvedDFlashLora>,
+    wdn_lora: Option<ResolvedDFlashLora>,
+}
+
+unsafe impl Send for ResolvedDFlashLayer {}
+unsafe impl Sync for ResolvedDFlashLayer {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DFlashInjectGraphKey {
+    slot_id: u8,
+    b_cnt: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DFlashDraftGraphKey {
+    slot_id: u8,
+    b_cnt: u8,
+    split_k: u8,
+    req_top_k: u8,
+    fused_post: bool,
+}
+
+const MAX_DFLASH_GRAPHS: usize = 16;
+
 struct DFlash2Rank {
+    #[allow(dead_code)]
     weights: HashMap<String, GpuWeight>,
+    resolved_layers: Vec<ResolvedDFlashLayer>,
+    w_fc: Option<GpuWeight>,
+    enc_output_norm: *mut core::ffi::c_void,
+    token_embd_norm: *mut core::ffi::c_void,
+    output_norm: *mut core::ffi::c_void,
+    w_selector_hidden: Option<GpuWeight>,
     owned_bufs: Vec<StreamWeightBuf>,
     rings: Mutex<DFlashRingPools>,
+    meta_host: *mut core::ffi::c_void,
+    inject_meta_dev: *mut core::ffi::c_void,
+    draft_meta_dev: *mut core::ffi::c_void,
+    inject_graphs: Mutex<HashMap<DFlashInjectGraphKey, usize>>,
+    draft_graphs: Mutex<HashMap<DFlashDraftGraphKey, usize>>,
+    graph_disabled: std::sync::atomic::AtomicBool,
     dflash_feat_dev: *mut core::ffi::c_void,
     in_cols_local: usize,
     fc_in_q: *mut core::ffi::c_void,
@@ -32115,6 +32607,10 @@ impl DFlash2Rank {
             }
         }
         let (emb_host, emb_mapped_dev) = dev.raw_alloc_mapped(mb_blk * d * 4)?;
+        let (meta_host, _) = dev.raw_alloc_mapped(2 * std::mem::size_of::<StepMeta>())?;
+        mapped_used_bytes += (2 * std::mem::size_of::<StepMeta>()) as u64;
+        let inject_meta_dev = alloc_d(std::mem::size_of::<StepMeta>(), &mut vram_used_bytes)?;
+        let draft_meta_dev = alloc_d(std::mem::size_of::<StepMeta>(), &mut vram_used_bytes)?;
         let (gate_host, gate_dev) = if is_rank0 {
             dev.raw_alloc_mapped(mb_blk * cfg.selector_rank * 4)?
         } else {
@@ -32122,14 +32618,70 @@ impl DFlash2Rank {
         };
         let _ = dev.raw_stream_sync();
 
+        let get_ptr = |k: &str| -> *mut core::ffi::c_void {
+            weights.get(k).map(|w| w.ptr).unwrap_or(std::ptr::null_mut())
+        };
+        let get_lora = |base: &str| -> Option<ResolvedDFlashLora> {
+            let a = *weights.get(&format!("{}.lora_a", base))?;
+            let b = *weights.get(&format!("{}.lora_b", base))?;
+            Some(ResolvedDFlashLora { a, b })
+        };
+        let mut resolved_layers = Vec::with_capacity(cfg.n_layers);
+        for l in 0..cfg.n_layers {
+            let p = format!("blk.{}", l);
+            resolved_layers.push(ResolvedDFlashLayer {
+                attn_norm: get_ptr(&format!("{}.attn_norm.weight", p)),
+                attn_conv_proj: weights.get(&format!("{}.attn_conv_proj.weight", p)).copied(),
+                attn_conv_proj_lora: get_lora(&format!("{}.attn_conv_proj.weight", p)),
+                attn_conv_base: get_ptr(&format!("{}.attn_conv_base", p)),
+                wq: weights.get(&format!("{}.attn_q.weight", p)).copied(),
+                wk: weights.get(&format!("{}.attn_k.weight", p)).copied(),
+                wv: weights.get(&format!("{}.attn_v.weight", p)).copied(),
+                wo: weights.get(&format!("{}.attn_output.weight", p)).copied(),
+                wq_lora: get_lora(&format!("{}.attn_q.weight", p)),
+                wk_lora: get_lora(&format!("{}.attn_k.weight", p)),
+                wv_lora: get_lora(&format!("{}.attn_v.weight", p)),
+                wo_lora: get_lora(&format!("{}.attn_output.weight", p)),
+                q_norm: get_ptr(&format!("{}.attn_q_norm.weight", p)),
+                k_norm: get_ptr(&format!("{}.attn_k_norm.weight", p)),
+                ffn_norm: get_ptr(&format!("{}.ffn_norm.weight", p)),
+                ffn_conv_proj: weights.get(&format!("{}.ffn_conv_proj.weight", p)).copied(),
+                ffn_conv_proj_lora: get_lora(&format!("{}.ffn_conv_proj.weight", p)),
+                ffn_conv_base: get_ptr(&format!("{}.ffn_conv_base", p)),
+                wg: weights.get(&format!("{}.ffn_gate.weight", p)).copied(),
+                wu: weights.get(&format!("{}.ffn_up.weight", p)).copied(),
+                wdn: weights.get(&format!("{}.ffn_down.weight", p)).copied(),
+                wg_lora: get_lora(&format!("{}.ffn_gate.weight", p)),
+                wu_lora: get_lora(&format!("{}.ffn_up.weight", p)),
+                wdn_lora: get_lora(&format!("{}.ffn_down.weight", p)),
+            });
+        }
+        let w_fc = weights.get("fc.weight").copied();
+        let enc_output_norm = get_ptr("enc.output_norm.weight");
+        let token_embd_norm = get_ptr("token_embd_norm.weight");
+        let output_norm = get_ptr("output_norm.weight");
+        let w_selector_hidden = weights.get("selector_hidden.weight").copied();
+
         Ok((Self {
             weights,
+            resolved_layers,
+            w_fc,
+            enc_output_norm,
+            token_embd_norm,
+            output_norm,
+            w_selector_hidden,
             owned_bufs,
             rings: Mutex::new(DFlashRingPools {
                 k_pools,
                 v_pools,
                 n_slots: n_slots.max(1),
             }),
+            meta_host,
+            inject_meta_dev,
+            draft_meta_dev,
+            inject_graphs: Mutex::new(HashMap::new()),
+            draft_graphs: Mutex::new(HashMap::new()),
+            graph_disabled: std::sync::atomic::AtomicBool::new(false),
             dflash_feat_dev,
             in_cols_local,
             fc_in_q,
@@ -32254,6 +32806,7 @@ impl DFlash2Rank {
             new_vs.push(nv);
         }
         let _ = dev.raw_stream_sync();
+        self.clear_cached_graphs(dev);
         let old_ks = std::mem::replace(&mut rg.k_pools, new_ks);
         let old_vs = std::mem::replace(&mut rg.v_pools, new_vs);
         rg.n_slots = target;
@@ -32357,6 +32910,36 @@ impl DFlash2Rank {
         }
     }
 
+    fn clear_cached_graphs(&self, dev: &dyn StreamGpuDevice) {
+        dev.set_device_active();
+        for (_, ge) in self.inject_graphs.lock().unwrap().drain() {
+            unsafe { dev.raw_graph_destroy(ge as *mut core::ffi::c_void); }
+        }
+        for (_, ge) in self.draft_graphs.lock().unwrap().drain() {
+            unsafe { dev.raw_graph_destroy(ge as *mut core::ffi::c_void); }
+        }
+    }
+
+    #[inline]
+    fn inject_meta_host_ptr(&self) -> *mut StepMeta {
+        self.meta_host as *mut StepMeta
+    }
+
+    #[inline]
+    fn draft_meta_host_ptr(&self) -> *mut StepMeta {
+        unsafe { (self.meta_host as *mut StepMeta).add(1) }
+    }
+
+    fn snapshot_ring_ptrs(&self) -> Vec<(usize, usize)> {
+        let rg = self.rings.lock().unwrap();
+        rg.k_pools.iter().map(|&p| p as usize).zip(rg.v_pools.iter().map(|&p| p as usize)).collect()
+    }
+
+    #[inline]
+    fn can_fuse_post_conv_prenorm(cfg: &DFlash2Config) -> bool {
+        dflash_fused_post_live() && cfg.n_embd % 32 == 0 && cfg.n_embd <= 11264
+    }
+
     unsafe fn launch_inject_pre_ar(
         &self,
         dev: &dyn StreamGpuDevice,
@@ -32365,19 +32948,23 @@ impl DFlash2Rank {
         b_cnt: usize,
     ) {
         target.launch_quant(dev, self.dflash_feat_dev, self.fc_in_q, b_cnt * self.in_cols_local);
-        debug_sync_checkpoint(dev, &format!("inject_pre_quant b={}", b_cnt));
-        if let Some(&wfc) = self.weights.get("fc.weight") {
+        if debug_sync_on() {
+            debug_sync_checkpoint(dev, &format!("inject_pre_quant b={}", b_cnt));
+        }
+        if let Some(wfc) = self.w_fc {
             target.launch_gemm(dev, wfc, self.dflash_feat_dev, self.fc_in_q, self.block_out, b_cnt, cfg.n_embd);
         }
-        debug_sync_checkpoint(dev, &format!("inject_pre_fc b={} in_cols={} rows={}", b_cnt, self.in_cols_local, cfg.n_embd));
+        if debug_sync_on() {
+            debug_sync_checkpoint(dev, &format!("inject_pre_fc b={} in_cols={} rows={}", b_cnt, self.in_cols_local, cfg.n_embd));
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn maybe_add_lora(
+    unsafe fn maybe_add_resolved_lora(
         &self,
         dev: &dyn StreamGpuDevice,
         target: &GpuStreamPlan,
-        base_name: &str,
+        lora_opt: Option<ResolvedDFlashLora>,
         x_f: *mut core::ffi::c_void,
         x_q: *mut core::ffi::c_void,
         out_f: *mut core::ffi::c_void,
@@ -32386,16 +32973,13 @@ impl DFlash2Rank {
         if self.lora_h.is_null() || b_cnt == 0 {
             return;
         }
-        let (Some(&wa), Some(&wb)) = (
-            self.weights.get(&format!("{}.lora_a", base_name)),
-            self.weights.get(&format!("{}.lora_b", base_name)),
-        ) else {
+        let Some(lora) = lora_opt else {
             return;
         };
-        target.launch_gemm(dev, wa, x_f, x_q, self.lora_h, b_cnt, wa.rows);
-        target.launch_quant(dev, self.lora_h, self.lora_hq, b_cnt * wa.rows);
-        target.launch_gemm(dev, wb, self.lora_h, self.lora_hq, self.lora_y, b_cnt, wb.rows);
-        let n = b_cnt * wb.rows;
+        target.launch_gemm(dev, lora.a, x_f, x_q, self.lora_h, b_cnt, lora.a.rows);
+        target.launch_quant(dev, self.lora_h, self.lora_hq, b_cnt * lora.a.rows);
+        target.launch_gemm(dev, lora.b, self.lora_h, self.lora_hq, self.lora_y, b_cnt, lora.b.rows);
+        let n = b_cnt * lora.b.rows;
         let mut a = out_f;
         let mut b = self.lora_y;
         let mut o = out_f;
@@ -32407,17 +32991,20 @@ impl DFlash2Rank {
         let _ = dev.raw_launch(target.k.vec_add_f32, ((n as u32) + 255) / 256, 1, 1, 256, 1, 1, 0, &mut ps);
     }
 
-    unsafe fn launch_inject_post_ar(
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_inject_post_ar_ex(
         &self,
         dev: &dyn StreamGpuDevice,
         target: &GpuStreamPlan,
         cfg: &DFlash2Config,
+        ring_ptrs: &[(usize, usize)],
         slot_id: usize,
         pos0: usize,
         b_cnt: usize,
+        meta_opt: *mut core::ffi::c_void,
     ) {
         let d = cfg.n_embd;
-        let nw = self.weights.get("enc.output_norm.weight").map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
+        let nw = self.enc_output_norm;
         {
             let mut xp = self.block_out;
             let mut wp = nw;
@@ -32435,15 +33022,11 @@ impl DFlash2Rank {
             ];
             let _ = dev.raw_launch(target.k.grouped_rms_norm_q8_1, 1, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
         }
-        debug_sync_checkpoint(dev, &format!("inject_post_norm b={}", b_cnt));
         let kv_dim_l = self.n_kv_local * cfg.head_dim;
         let ring_base = (slot_id * self.ring_cap) as i32;
         for l in 0..cfg.n_layers {
-            let p = format!("blk.{}", l);
-            let (Some(&wk), Some(&wv)) = (
-                self.weights.get(&format!("{}.attn_k.weight", p)),
-                self.weights.get(&format!("{}.attn_v.weight", p)),
-            ) else { continue };
+            let rl = &self.resolved_layers[l];
+            let (Some(wk), Some(wv)) = (rl.wk, rl.wv) else { continue };
             let fused_kv = target.try_launch_multi4_q4k(
                 dev,
                 [(Some(wk), self.fa_k), (Some(wv), self.fa_v), (None, std::ptr::null_mut()), (None, std::ptr::null_mut())],
@@ -32454,20 +33037,16 @@ impl DFlash2Rank {
                 target.launch_gemm(dev, wk, self.inp_g, self.inp_g_q, self.fa_k, b_cnt, kv_dim_l);
                 target.launch_gemm(dev, wv, self.inp_g, self.inp_g_q, self.fa_v, b_cnt, kv_dim_l);
             }
-            self.maybe_add_lora(dev, target, &format!("{}.attn_k.weight", p), self.inp_g, self.inp_g_q, self.fa_k, b_cnt);
-            self.maybe_add_lora(dev, target, &format!("{}.attn_v.weight", p), self.inp_g, self.inp_g_q, self.fa_v, b_cnt);
-            let knw = self.weights.get(&format!("{}.attn_k_norm.weight", p)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
+            self.maybe_add_resolved_lora(dev, target, rl.wk_lora, self.inp_g, self.inp_g_q, self.fa_k, b_cnt);
+            self.maybe_add_resolved_lora(dev, target, rl.wv_lora, self.inp_g, self.inp_g_q, self.fa_v, b_cnt);
             let mut qin: *mut core::ffi::c_void = std::ptr::null_mut();
             let mut kin = self.fa_k;
             let mut vin = self.fa_v;
             let mut nullp: *mut core::ffi::c_void = std::ptr::null_mut();
-            let mut knp = knw;
+            let mut knp = rl.k_norm;
             let mut ptp: *mut core::ffi::c_void = std::ptr::null_mut();
             let mut qo: *mut core::ffi::c_void = std::ptr::null_mut();
-        let (mut kc, mut vc) = {
-            let rg = self.rings.lock().unwrap();
-            (rg.k_pools[l], rg.v_pools[l])
-        };
+            let (mut kc, mut vc) = (ring_ptrs[l].0 as *mut core::ffi::c_void, ring_ptrs[l].1 as *mut core::ffi::c_void);
             let mut nh = 0i32;
             let mut nkv = self.n_kv_local as i32;
             let mut hd = cfg.head_dim as i32;
@@ -32477,7 +33056,7 @@ impl DFlash2Rank {
             let mut p0 = pos0 as i32;
             let mut bc = b_cnt as i32;
             let mut q8f = if self.kv_is_q8 { 1i32 } else { 0i32 };
-            let mut rm = 1i32; // NeoX RoPE (verified llama-model.cpp:3610)
+            let mut rm = 1i32;
             let mut rcap = self.ring_cap as i32;
             let mut rbase = ring_base;
             let mut td0 = 0u64;
@@ -32485,7 +33064,7 @@ impl DFlash2Rank {
             let mut rfp: *mut core::ffi::c_void = std::ptr::null_mut();
             let mut vun = 0i32;
             let mut qon = 0i32;
-            let mut meta_null: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut meta_p = meta_opt;
             let mut ps: [*mut core::ffi::c_void; 30] = [
                 &mut qin as *mut _ as *mut _, &mut kin as *mut _ as *mut _, &mut vin as *mut _ as *mut _,
                 &mut nullp as *mut _ as *mut _, &mut nullp as *mut _ as *mut _, &mut nullp as *mut _ as *mut _,
@@ -32497,10 +33076,9 @@ impl DFlash2Rank {
                 &mut rm as *mut _ as *mut _, &mut rcap as *mut _ as *mut _, &mut rbase as *mut _ as *mut _,
                 &mut td0 as *mut _ as *mut _, &mut ta0 as *mut _ as *mut _,
                 &mut rfp as *mut _ as *mut _, &mut vun as *mut _ as *mut _, &mut qon as *mut _ as *mut _,
-                &mut meta_null as *mut _ as *mut _,
+                &mut meta_p as *mut _ as *mut _,
             ];
             let _ = dev.raw_launch(target.k.qkv_prep_std_kv, (2 * self.n_kv_local) as u32, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
-            debug_sync_checkpoint(dev, &format!("inject_post_layer{} b={} pos0={} fused_kv={}", l, b_cnt, pos0, fused_kv));
         }
     }
 
@@ -32536,63 +33114,58 @@ impl DFlash2Rank {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn launch_draft_layer_attn(
+    unsafe fn launch_draft_layer_attn_ex(
         &self,
         dev: &dyn StreamGpuDevice,
         target: &GpuStreamPlan,
         cfg: &DFlash2Config,
+        ring_ptrs: &[(usize, usize)],
         l: usize,
         slot_id: usize,
         pos0: usize,
         b_cnt: usize,
+        split_k: usize,
+        skip_prenorm: bool,
+        meta_opt: *mut core::ffi::c_void,
     ) {
-        let p = format!("blk.{}", l);
+        let rl = &self.resolved_layers[l];
         let d = cfg.n_embd;
         let q_dim_l = self.n_heads_local * cfg.head_dim;
         let kv_dim_l = self.n_kv_local * cfg.head_dim;
-        let anw = self.weights.get(&format!("{}.attn_norm.weight", p)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
-        let has_conv = self.weights.contains_key(&format!("{}.attn_conv_proj.weight", p))
-            && self.weights.contains_key(&format!("{}.attn_conv_base", p));
+        let has_conv = rl.attn_conv_proj.is_some() && !rl.attn_conv_base.is_null();
         let mut act_f = self.norm_buf;
         let act_q = self.conv_in_q;
-        if d % 32 == 0 {
-            let mut xp = self.inp_l;
-            let mut wp = anw;
-            let mut op = self.norm_buf;
-            let mut oq = if has_conv { self.norm_buf_q } else { self.conv_in_q };
-            let mut gs = d as i32;
-            let mut ng = 1i32;
-            let mut ep = cfg.rms_eps;
-            let mut bc = b_cnt as i32;
-            let mut ps: [*mut core::ffi::c_void; 8] = [
-                &mut xp as *mut _ as *mut _, &mut wp as *mut _ as *mut _,
-                &mut op as *mut _ as *mut _, &mut oq as *mut _ as *mut _,
-                &mut gs as *mut _ as *mut _, &mut ng as *mut _ as *mut _,
-                &mut ep as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
-            ];
-            let _ = dev.raw_launch(target.k.grouped_rms_norm_q8_1, 1, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
-        } else {
-            target.launch_grouped_norm(dev, self.inp_l, anw, self.norm_buf, d, 1, cfg.rms_eps, b_cnt);
-            target.launch_quant(dev, self.norm_buf, if has_conv { self.norm_buf_q } else { self.conv_in_q }, b_cnt * d);
+        if !skip_prenorm {
+            if d % 32 == 0 {
+                let mut xp = self.inp_l;
+                let mut wp = rl.attn_norm;
+                let mut op = self.norm_buf;
+                let mut oq = if has_conv { self.norm_buf_q } else { self.conv_in_q };
+                let mut gs = d as i32;
+                let mut ng = 1i32;
+                let mut ep = cfg.rms_eps;
+                let mut bc = b_cnt as i32;
+                let mut ps: [*mut core::ffi::c_void; 8] = [
+                    &mut xp as *mut _ as *mut _, &mut wp as *mut _ as *mut _,
+                    &mut op as *mut _ as *mut _, &mut oq as *mut _ as *mut _,
+                    &mut gs as *mut _ as *mut _, &mut ng as *mut _ as *mut _,
+                    &mut ep as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                ];
+                let _ = dev.raw_launch(target.k.grouped_rms_norm_q8_1, 1, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
+            } else {
+                target.launch_grouped_norm(dev, self.inp_l, rl.attn_norm, self.norm_buf, d, 1, cfg.rms_eps, b_cnt);
+                target.launch_quant(dev, self.norm_buf, if has_conv { self.norm_buf_q } else { self.conv_in_q }, b_cnt * d);
+            }
         }
         if has_conv {
-            let (Some(&wcp), Some(&wcb)) = (
-                self.weights.get(&format!("{}.attn_conv_proj.weight", p)),
-                self.weights.get(&format!("{}.attn_conv_base", p)),
-            ) else { return };
+            let Some(wcp) = rl.attn_conv_proj else { return };
             target.launch_gemm(dev, wcp, self.norm_buf, self.norm_buf_q, self.conv_dyn, b_cnt, wcp.rows);
-            self.maybe_add_lora(dev, target, &format!("{}.attn_conv_proj.weight", p), self.norm_buf, self.norm_buf_q, self.conv_dyn, b_cnt);
-            self.launch_dflash_conv(dev, target, cfg, self.norm_buf, wcb.ptr, self.conv_in, self.conv_in_q, b_cnt, 0);
+            self.maybe_add_resolved_lora(dev, target, rl.attn_conv_proj_lora, self.norm_buf, self.norm_buf_q, self.conv_dyn, b_cnt);
+            self.launch_dflash_conv(dev, target, cfg, self.norm_buf, rl.attn_conv_base, self.conv_in, self.conv_in_q, b_cnt, 0);
             act_f = self.conv_in;
         }
 
-        let (Some(&wq), Some(&wk), Some(&wv), Some(&wo)) = (
-            self.weights.get(&format!("{}.attn_q.weight", p)),
-            self.weights.get(&format!("{}.attn_k.weight", p)),
-            self.weights.get(&format!("{}.attn_v.weight", p)),
-            self.weights.get(&format!("{}.attn_output.weight", p)),
-        ) else { return };
-        debug_sync_checkpoint(dev, &format!("draft_attn{}_norm_conv b={}", l, b_cnt));
+        let (Some(wq), Some(wk), Some(wv), Some(wo)) = (rl.wq, rl.wk, rl.wv, rl.wo) else { return };
         let qkv_entries = [(Some(wq), self.fa_q), (Some(wk), self.fa_k), (Some(wv), self.fa_v), (None, std::ptr::null_mut())];
         let fused_qkv = target.try_launch_multi_zm(dev, qkv_entries, act_q, b_cnt)
             || target.try_launch_multi4_q4k(dev, qkv_entries, act_q, b_cnt);
@@ -32601,26 +33174,22 @@ impl DFlash2Rank {
             target.launch_gemm(dev, wk, act_f, act_q, self.fa_k, b_cnt, kv_dim_l);
             target.launch_gemm(dev, wv, act_f, act_q, self.fa_v, b_cnt, kv_dim_l);
         }
-        self.maybe_add_lora(dev, target, &format!("{}.attn_q.weight", p), act_f, act_q, self.fa_q, b_cnt);
-        self.maybe_add_lora(dev, target, &format!("{}.attn_k.weight", p), act_f, act_q, self.fa_k, b_cnt);
-        self.maybe_add_lora(dev, target, &format!("{}.attn_v.weight", p), act_f, act_q, self.fa_v, b_cnt);
+        self.maybe_add_resolved_lora(dev, target, rl.wq_lora, act_f, act_q, self.fa_q, b_cnt);
+        self.maybe_add_resolved_lora(dev, target, rl.wk_lora, act_f, act_q, self.fa_k, b_cnt);
+        self.maybe_add_resolved_lora(dev, target, rl.wv_lora, act_f, act_q, self.fa_v, b_cnt);
 
-        debug_sync_checkpoint(dev, &format!("draft_attn{}_qkv_gemm b={} fused={}", l, b_cnt, fused_qkv));
-        let qnw = self.weights.get(&format!("{}.attn_q_norm.weight", p)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
-        let knw = self.weights.get(&format!("{}.attn_k_norm.weight", p)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
         let ring_base = (slot_id * self.ring_cap) as i32;
+        let (kc_l, vc_l) = (ring_ptrs[l].0 as *mut core::ffi::c_void, ring_ptrs[l].1 as *mut core::ffi::c_void);
         {
             let mut qin = self.fa_q;
             let mut kin = self.fa_k;
             let mut vin = self.fa_v;
             let mut nullp: *mut core::ffi::c_void = std::ptr::null_mut();
-            let mut qnp = qnw;
-            let mut knp = knw;
+            let mut qnp = rl.q_norm;
+            let mut knp = rl.k_norm;
             let mut qo = self.fa_q;
-        let (mut kc, mut vc) = {
-            let rg = self.rings.lock().unwrap();
-            (rg.k_pools[l], rg.v_pools[l])
-        };
+            let mut kc = kc_l;
+            let mut vc = vc_l;
             let mut nh = self.n_heads_local as i32;
             let mut nkv = self.n_kv_local as i32;
             let mut hd = cfg.head_dim as i32;
@@ -32638,7 +33207,7 @@ impl DFlash2Rank {
             let mut rfp: *mut core::ffi::c_void = std::ptr::null_mut();
             let mut vun = 0i32;
             let mut qon = 0i32;
-            let mut meta_null: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut meta_p = meta_opt;
             let mut ps: [*mut core::ffi::c_void; 30] = [
                 &mut qin as *mut _ as *mut _, &mut kin as *mut _ as *mut _, &mut vin as *mut _ as *mut _,
                 &mut nullp as *mut _ as *mut _, &mut nullp as *mut _ as *mut _, &mut nullp as *mut _ as *mut _,
@@ -32650,25 +33219,19 @@ impl DFlash2Rank {
                 &mut rm as *mut _ as *mut _, &mut rcap as *mut _ as *mut _, &mut rbase as *mut _ as *mut _,
                 &mut td0 as *mut _ as *mut _, &mut ta0 as *mut _ as *mut _,
                 &mut rfp as *mut _ as *mut _, &mut vun as *mut _ as *mut _, &mut qon as *mut _ as *mut _,
-                &mut meta_null as *mut _ as *mut _,
+                &mut meta_p as *mut _ as *mut _,
             ];
             let gx = (self.n_heads_local + 2 * self.n_kv_local) as u32;
             let _ = dev.raw_launch(target.k.qkv_prep_std_kv, gx, b_cnt as u32, 1, 32, 1, 1, 0, &mut ps);
         }
 
-        debug_sync_checkpoint(dev, &format!("draft_attn{}_qkv_prep b={} pos0={}", l, b_cnt, pos0));
-        let end_pos = pos0 + b_cnt;
-        let eff_attend = end_pos.min(cfg.swa_win);
         let group = (self.n_heads_local / self.n_kv_local).max(1);
         let g_tile = group.min(16);
         let n_gtiles = (group + g_tile - 1) / g_tile;
-        let split_k = choose_gqa_split_k(eff_attend, self.n_kv_local * n_gtiles * b_cnt, MAX_SPLIT_K);
         {
             let mut qp = self.fa_q;
-        let (mut kc, mut vc) = {
-            let rg = self.rings.lock().unwrap();
-            (rg.k_pools[l], rg.v_pools[l])
-        };
+            let mut kc = kc_l;
+            let mut vc = vc_l;
             let mut nullp: *mut core::ffi::c_void = std::ptr::null_mut();
             let mut pm = self.fa_pm;
             let mut pl = self.fa_pl;
@@ -32684,13 +33247,19 @@ impl DFlash2Rank {
             let mut swa = cfg.swa_win as i32;
             let mut rcap = self.ring_cap as i32;
             let mut rbase = ring_base;
-            let mut nce = if cfg.causal { 0i32 } else { end_pos as i32 };
+            let mut nce = if cfg.causal {
+                0i32
+            } else if !meta_opt.is_null() {
+                -(b_cnt as i32)
+            } else {
+                (pos0 + b_cnt) as i32
+            };
             let mut td0 = 0u64;
             let mut ta0 = 0u64;
             let fuse_oq_direct_d = split_k == 1 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 256;
             let mut oqd: *mut core::ffi::c_void = if fuse_oq_direct_d { self.fa_out_q } else { std::ptr::null_mut() };
             let mut asc = 0.0f32;
-            let mut meta_null: *mut core::ffi::c_void = std::ptr::null_mut();
+            let mut meta_p = meta_opt;
             let mut ps: [*mut core::ffi::c_void; 27] = [
                 &mut qp as *mut _ as *mut _, &mut kc as *mut _ as *mut _, &mut vc as *mut _ as *mut _,
                 &mut nullp as *mut _ as *mut _, &mut nullp as *mut _ as *mut _,
@@ -32703,7 +33272,7 @@ impl DFlash2Rank {
                 &mut rcap as *mut _ as *mut _, &mut rbase as *mut _ as *mut _, &mut nce as *mut _ as *mut _,
                 &mut td0 as *mut _ as *mut _, &mut ta0 as *mut _ as *mut _,
                 &mut oqd as *mut _ as *mut _, &mut asc as *mut _ as *mut _,
-                &mut meta_null as *mut _ as *mut _,
+                &mut meta_p as *mut _ as *mut _,
             ];
             let _ = dev.raw_launch(
                 target.k.gqa_paged_shared_decode,
@@ -32714,7 +33283,6 @@ impl DFlash2Rank {
                 1, 1, 0, &mut ps,
             );
         }
-        debug_sync_checkpoint(dev, &format!("draft_attn{}_gqa b={} pos0={} eff_attend={} split_k={} group={}", l, b_cnt, pos0, eff_attend, split_k, group));
         let fuse_oq_direct = split_k == 1 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 256;
         let fuse_oq = split_k > 1 && cfg.head_dim % 32 == 0 && cfg.head_dim <= 256;
         if split_k > 1 {
@@ -32740,22 +33308,60 @@ impl DFlash2Rank {
             target.launch_quant(dev, self.fa_out, self.fa_out_q, b_cnt * q_dim_l);
         }
         target.launch_gemm(dev, wo, self.fa_out, self.fa_out_q, self.block_out, b_cnt, d);
-        self.maybe_add_lora(dev, target, &format!("{}.attn_output.weight", p), self.fa_out, self.fa_out_q, self.block_out, b_cnt);
-        debug_sync_checkpoint(dev, &format!("draft_attn{}_o_gemm b={}", l, b_cnt));
+        self.maybe_add_resolved_lora(dev, target, rl.wo_lora, self.fa_out, self.fa_out_q, self.block_out, b_cnt);
     }
 
-    unsafe fn launch_draft_layer_post_add(
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn launch_draft_layer_post_add_ex(
         &self,
         dev: &dyn StreamGpuDevice,
         target: &GpuStreamPlan,
         cfg: &DFlash2Config,
-        l: usize,
-        suffix: &str,
+        conv_base: *mut core::ffi::c_void,
+        next_norm_w: *mut core::ffi::c_void,
+        next_has_conv: bool,
+        fuse_next_norm: bool,
         b_cnt: usize,
-    ) {
-        let base_key = format!("blk.{}.{}_conv_base", l, suffix);
-        let src_ptr = if let Some(&wcb) = self.weights.get(&base_key) {
-            self.launch_dflash_conv(dev, target, cfg, self.block_out, wcb.ptr, self.conv_out, std::ptr::null_mut(), b_cnt, 1);
+    ) -> bool {
+        if Self::can_fuse_post_conv_prenorm(cfg) {
+            let d = cfg.n_embd;
+            let mut inp = self.inp_l;
+            let mut bo = self.block_out;
+            let mut cd = self.conv_dyn;
+            let mut cb = conv_base;
+            let mut nw = if fuse_next_norm { next_norm_w } else { std::ptr::null_mut() };
+            let mut nf = if fuse_next_norm { self.norm_buf } else { std::ptr::null_mut() };
+            let mut nq = if fuse_next_norm {
+                if next_has_conv { self.norm_buf_q } else { self.conv_in_q }
+            } else {
+                std::ptr::null_mut()
+            };
+            let mut di = d as i32;
+            let mut gs = cfg.conv_group_size as i32;
+            let mut ep = cfg.rms_eps;
+            let mut bc = b_cnt as i32;
+            let smem = if fuse_next_norm { (d * 4) as u32 } else { 0u32 };
+            let mut ps: [*mut core::ffi::c_void; 11] = [
+                &mut inp as *mut _ as *mut _,
+                &mut bo as *mut _ as *mut _,
+                &mut cd as *mut _ as *mut _,
+                &mut cb as *mut _ as *mut _,
+                &mut nw as *mut _ as *mut _,
+                &mut nf as *mut _ as *mut _,
+                &mut nq as *mut _ as *mut _,
+                &mut di as *mut _ as *mut _,
+                &mut gs as *mut _ as *mut _,
+                &mut ep as *mut _ as *mut _,
+                &mut bc as *mut _ as *mut _,
+            ];
+            let _ = dev.raw_launch(
+                target.k.dflash_post_conv_res_add_prenorm_q8_1,
+                b_cnt as u32, 1, 1, 256, 1, 1, smem, &mut ps,
+            );
+            return fuse_next_norm;
+        }
+        let src_ptr = if !conv_base.is_null() {
+            self.launch_dflash_conv(dev, target, cfg, self.block_out, conv_base, self.conv_out, std::ptr::null_mut(), b_cnt, 1);
             self.conv_out
         } else {
             self.block_out
@@ -32770,59 +33376,56 @@ impl DFlash2Rank {
             &mut o as *mut _ as *mut _, &mut ni as *mut _ as *mut _,
         ];
         let _ = dev.raw_launch(target.k.vec_add_f32, ((n as u32) + 255) / 256, 1, 1, 256, 1, 1, 0, &mut ps);
+        false
     }
 
-    unsafe fn launch_draft_layer_ffn(
+    unsafe fn launch_draft_layer_ffn_ex(
         &self,
         dev: &dyn StreamGpuDevice,
         target: &GpuStreamPlan,
         cfg: &DFlash2Config,
         l: usize,
         b_cnt: usize,
+        skip_prenorm: bool,
     ) {
         let p = format!("blk.{}", l);
+        let rl = &self.resolved_layers[l];
         let d = cfg.n_embd;
-        let fnw = self.weights.get(&format!("{}.ffn_norm.weight", p)).map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
-        let has_conv = self.weights.contains_key(&format!("{}.ffn_conv_proj.weight", p))
-            && self.weights.contains_key(&format!("{}.ffn_conv_base", p));
+        let fnw = rl.ffn_norm;
+        let has_conv = rl.ffn_conv_proj.is_some() && !rl.ffn_conv_base.is_null();
         let mut act_f = self.norm_buf;
         let act_q = self.conv_in_q;
-        if d % 32 == 0 {
-            let mut xp = self.inp_l;
-            let mut wp = fnw;
-            let mut op = self.norm_buf;
-            let mut oq = if has_conv { self.norm_buf_q } else { self.conv_in_q };
-            let mut gs = d as i32;
-            let mut ng = 1i32;
-            let mut ep = cfg.rms_eps;
-            let mut bc = b_cnt as i32;
-            let mut ps: [*mut core::ffi::c_void; 8] = [
-                &mut xp as *mut _ as *mut _, &mut wp as *mut _ as *mut _,
-                &mut op as *mut _ as *mut _, &mut oq as *mut _ as *mut _,
-                &mut gs as *mut _ as *mut _, &mut ng as *mut _ as *mut _,
-                &mut ep as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
-            ];
-            let _ = dev.raw_launch(target.k.grouped_rms_norm_q8_1, 1, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
-        } else {
-            target.launch_grouped_norm(dev, self.inp_l, fnw, self.norm_buf, d, 1, cfg.rms_eps, b_cnt);
-            target.launch_quant(dev, self.norm_buf, if has_conv { self.norm_buf_q } else { self.conv_in_q }, b_cnt * d);
+        if !skip_prenorm {
+            if d % 32 == 0 {
+                let mut xp = self.inp_l;
+                let mut wp = fnw;
+                let mut op = self.norm_buf;
+                let mut oq = if has_conv { self.norm_buf_q } else { self.conv_in_q };
+                let mut gs = d as i32;
+                let mut ng = 1i32;
+                let mut ep = cfg.rms_eps;
+                let mut bc = b_cnt as i32;
+                let mut ps: [*mut core::ffi::c_void; 8] = [
+                    &mut xp as *mut _ as *mut _, &mut wp as *mut _ as *mut _,
+                    &mut op as *mut _ as *mut _, &mut oq as *mut _ as *mut _,
+                    &mut gs as *mut _ as *mut _, &mut ng as *mut _ as *mut _,
+                    &mut ep as *mut _ as *mut _, &mut bc as *mut _ as *mut _,
+                ];
+                let _ = dev.raw_launch(target.k.grouped_rms_norm_q8_1, 1, b_cnt as u32, 1, 256, 1, 1, 0, &mut ps);
+            } else {
+                target.launch_grouped_norm(dev, self.inp_l, fnw, self.norm_buf, d, 1, cfg.rms_eps, b_cnt);
+                target.launch_quant(dev, self.norm_buf, if has_conv { self.norm_buf_q } else { self.conv_in_q }, b_cnt * d);
+            }
         }
         if has_conv {
-            let (Some(&wcp), Some(&wcb)) = (
-                self.weights.get(&format!("{}.ffn_conv_proj.weight", p)),
-                self.weights.get(&format!("{}.ffn_conv_base", p)),
-            ) else { return };
+            let Some(wcp) = rl.ffn_conv_proj else { return };
             target.launch_gemm(dev, wcp, self.norm_buf, self.norm_buf_q, self.conv_dyn, b_cnt, wcp.rows);
-            self.maybe_add_lora(dev, target, &format!("{}.ffn_conv_proj.weight", p), self.norm_buf, self.norm_buf_q, self.conv_dyn, b_cnt);
-            self.launch_dflash_conv(dev, target, cfg, self.norm_buf, wcb.ptr, self.conv_in, self.conv_in_q, b_cnt, 0);
+            self.maybe_add_resolved_lora(dev, target, rl.ffn_conv_proj_lora, self.norm_buf, self.norm_buf_q, self.conv_dyn, b_cnt);
+            self.launch_dflash_conv(dev, target, cfg, self.norm_buf, rl.ffn_conv_base, self.conv_in, self.conv_in_q, b_cnt, 0);
             act_f = self.conv_in;
         }
-
-        let (Some(&wg), Some(&wu), Some(&wdn)) = (
-            self.weights.get(&format!("{}.ffn_gate.weight", p)),
-            self.weights.get(&format!("{}.ffn_up.weight", p)),
-            self.weights.get(&format!("{}.ffn_down.weight", p)),
-        ) else { return };
+        let _ = &p;
+        let (Some(wg), Some(wu), Some(wdn)) = (rl.wg, rl.wu, rl.wdn) else { return };
         let ff = self.n_ff_local;
         let wmode = wmma_mode(
             dev.backend_tag(),
@@ -32833,9 +33436,8 @@ impl DFlash2Rank {
         let zm_b16_mode = zm_ffn_b16_mode();
         let zm_min_b = if zm_wmma_b8() { 5 } else { 9 };
         let zm_wmma_split = b_cnt >= zm_min_b && wmode == WmmaMode::Iu8;
-        let has_gu_lora = self.weights.contains_key(&format!("{}.ffn_gate.weight.lora_a", p))
-            || self.weights.contains_key(&format!("{}.ffn_up.weight.lora_a", p));
-        let has_dn_lora = self.weights.contains_key(&format!("{}.ffn_down.weight.lora_a", p));
+        let has_gu_lora = rl.wg_lora.is_some() || rl.wu_lora.is_some();
+        let has_dn_lora = rl.wdn_lora.is_some();
         if !has_gu_lora
             && zm_b16_mode == ZmFfnB16Mode::Gu2
             && (zm_min_b..=16).contains(&b_cnt)
@@ -32850,7 +33452,7 @@ impl DFlash2Rank {
             let h_opt = if need_f32_h { self.ff_h } else { std::ptr::null_mut() };
             if target.try_launch_gu2_q8_wmma(dev, wg, wu, act_q, h_opt, self.ff_hq, b_cnt) {
                 target.launch_gemm(dev, wdn, self.ff_h, self.ff_hq, self.block_out, b_cnt, d);
-                self.maybe_add_lora(dev, target, &format!("{}.ffn_down.weight", p), self.ff_h, self.ff_hq, self.block_out, b_cnt);
+                self.maybe_add_resolved_lora(dev, target, rl.wdn_lora, self.ff_h, self.ff_hq, self.block_out, b_cnt);
                 return;
             }
         }
@@ -32887,7 +33489,7 @@ impl DFlash2Rank {
             };
             let _ = dev.raw_launch(kfn, (ff / 32) as u32, 1, 1, bx, 1, 1, 0, &mut ps);
             target.launch_gemm(dev, wdn, self.ff_h, self.ff_hq, self.block_out, b_cnt, d);
-            self.maybe_add_lora(dev, target, &format!("{}.ffn_down.weight", p), self.ff_h, self.ff_hq, self.block_out, b_cnt);
+            self.maybe_add_resolved_lora(dev, target, rl.wdn_lora, self.ff_h, self.ff_hq, self.block_out, b_cnt);
             return;
         }
         if !has_gu_lora
@@ -32918,7 +33520,7 @@ impl DFlash2Rank {
             ];
             let _ = dev.raw_launch(target.k.ffn_gu_q8_zm_b8_soa[zi], (ff / 32) as u32, 1, 1, 512, 1, 1, 0, &mut ps);
             target.launch_gemm(dev, wdn, self.ff_h, self.ff_hq, self.block_out, b_cnt, d);
-            self.maybe_add_lora(dev, target, &format!("{}.ffn_down.weight", p), self.ff_h, self.ff_hq, self.block_out, b_cnt);
+            self.maybe_add_resolved_lora(dev, target, rl.wdn_lora, self.ff_h, self.ff_hq, self.block_out, b_cnt);
             return;
         }
         if !has_gu_lora
@@ -32966,7 +33568,7 @@ impl DFlash2Rank {
             }
             target.launch_quant(dev, self.ff_h, self.ff_hq, b_cnt * ff);
             target.launch_gemm(dev, wdn, self.ff_h, self.ff_hq, self.block_out, b_cnt, d);
-            self.maybe_add_lora(dev, target, &format!("{}.ffn_down.weight", p), self.ff_h, self.ff_hq, self.block_out, b_cnt);
+            self.maybe_add_resolved_lora(dev, target, rl.wdn_lora, self.ff_h, self.ff_hq, self.block_out, b_cnt);
             return;
         }
         if !has_gu_lora
@@ -32992,7 +33594,7 @@ impl DFlash2Rank {
             let _ = dev.raw_launch(target.k.ffn_gu_swiglu_q4_k_b1_lds, ((ff + 7) / 8) as u32, 1, 1, 256, 1, 1, 0, &mut ps);
             target.launch_quant(dev, self.ff_h, self.ff_hq, ff);
             target.launch_gemm(dev, wdn, self.ff_h, self.ff_hq, self.block_out, 1, d);
-            self.maybe_add_lora(dev, target, &format!("{}.ffn_down.weight", p), self.ff_h, self.ff_hq, self.block_out, 1);
+            self.maybe_add_resolved_lora(dev, target, rl.wdn_lora, self.ff_h, self.ff_hq, self.block_out, 1);
             return;
         }
         if !has_gu_lora
@@ -33031,7 +33633,7 @@ impl DFlash2Rank {
                     target.launch_quant(dev, self.ff_h, self.ff_hq, b_cnt * ff);
                 }
                 target.launch_gemm(dev, wdn, self.ff_h, self.ff_hq, self.block_out, b_cnt, d);
-                self.maybe_add_lora(dev, target, &format!("{}.ffn_down.weight", p), self.ff_h, self.ff_hq, self.block_out, b_cnt);
+                self.maybe_add_resolved_lora(dev, target, rl.wdn_lora, self.ff_h, self.ff_hq, self.block_out, b_cnt);
                 return;
             }
         }
@@ -33039,8 +33641,8 @@ impl DFlash2Rank {
             target.launch_gemm(dev, wg, act_f, act_q, self.ff_g, b_cnt, ff);
             target.launch_gemm(dev, wu, act_f, act_q, self.ff_u, b_cnt, ff);
         }
-        self.maybe_add_lora(dev, target, &format!("{}.ffn_gate.weight", p), act_f, act_q, self.ff_g, b_cnt);
-        self.maybe_add_lora(dev, target, &format!("{}.ffn_up.weight", p), act_f, act_q, self.ff_u, b_cnt);
+        self.maybe_add_resolved_lora(dev, target, rl.wg_lora, act_f, act_q, self.ff_g, b_cnt);
+        self.maybe_add_resolved_lora(dev, target, rl.wu_lora, act_f, act_q, self.ff_u, b_cnt);
         if ff % 32 == 0 {
             let need_f32_h = matches!(wdn.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) || has_dn_lora;
             let mut gp = self.ff_g;
@@ -33072,7 +33674,7 @@ impl DFlash2Rank {
             target.launch_quant(dev, self.ff_h, self.ff_hq, b_cnt * ff);
         }
         target.launch_gemm(dev, wdn, self.ff_h, self.ff_hq, self.block_out, b_cnt, d);
-        self.maybe_add_lora(dev, target, &format!("{}.ffn_down.weight", p), self.ff_h, self.ff_hq, self.block_out, b_cnt);
+        self.maybe_add_resolved_lora(dev, target, rl.wdn_lora, self.ff_h, self.ff_hq, self.block_out, b_cnt);
     }
 
     unsafe fn launch_head_and_topk(
@@ -33085,7 +33687,7 @@ impl DFlash2Rank {
         emit_gate: bool,
     ) -> Option<usize> {
         let d = cfg.n_embd;
-        let onw = self.weights.get("output_norm.weight").map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
+        let onw = self.output_norm;
         let src_pos1 = (self.inp_l as *mut u8).add(d * 4) as *mut core::ffi::c_void;
         {
             let mut xp = src_pos1;
@@ -33105,12 +33707,12 @@ impl DFlash2Rank {
             let _ = dev.raw_launch(target.k.grouped_rms_norm_q8_1, 1, n_out as u32, 1, 256, 1, 1, 0, &mut ps);
         }
         if emit_gate && !self.gate_dev.is_null() {
-            if let Some(&wsh) = self.weights.get("selector_hidden.weight") {
+            if let Some(wsh) = self.w_selector_hidden {
                 target.launch_gemm(dev, wsh, self.norm_buf, self.norm_buf_q, self.gate_dev, n_out, cfg.selector_rank);
             }
         }
         let v_local = target.local_cfg.vocab_size;
-        if let Some(&wout) = target.weights.get("output.weight").or_else(|| target.weights.get("token_embd.weight")) {
+        if let Some(wout) = target.w_output.or(target.w_token_embd) {
             target.launch_gemm(dev, wout, self.norm_buf, self.norm_buf_q, target.sc.logits, n_out, v_local);
         }
         let eff_scale = if cfg.logit_scale != 0.0 { cfg.logit_scale } else { 1.0 };
@@ -33118,40 +33720,51 @@ impl DFlash2Rank {
         target.launch_topk_scaled(dev, v_local, n_out, req_top_k, eff_scale, eff_cap, target.sc.topk_out_dev)
     }
 
-    fn stage_block_input(
-        &self,
-        dev: &dyn StreamGpuDevice,
-        target: &GpuStreamPlan,
-        cfg: &DFlash2Config,
-        cur_tok_emb: &[f32],
-        n_draft: usize,
-    ) {
+    #[inline]
+    fn copy_cur_emb_to_mapped(&self, cfg: &DFlash2Config, cur_tok_emb: &[f32]) {
         let d = cfg.n_embd;
-        let b_cnt = 1 + n_draft;
         unsafe {
             let dst = std::slice::from_raw_parts_mut(self.emb_host as *mut f32, d);
             dst.copy_from_slice(&cur_tok_emb[..d]);
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            let tnw = self.weights.get("token_embd_norm.weight").map(|w| w.ptr).unwrap_or(std::ptr::null_mut());
-            let mut out_p = self.inp_l;
-            let mut cur_p = self.emb_mapped_dev;
-            let mut mask_p = self.mask_emb_dev;
-            let mut wp = tnw;
-            let mut di = d as i32;
-            let mut ep = cfg.rms_eps;
-            let mut bc = b_cnt as i32;
-            let mut ps: [*mut core::ffi::c_void; 7] = [
-                &mut out_p as *mut _ as *mut _, &mut cur_p as *mut _ as *mut _,
-                &mut mask_p as *mut _ as *mut _, &mut wp as *mut _ as *mut _,
-                &mut di as *mut _ as *mut _, &mut ep as *mut _ as *mut _,
-                &mut bc as *mut _ as *mut _,
-            ];
-            let _ = dev.raw_launch(target.k.dflash_init_block_input, b_cnt as u32, 1, 1, 256, 1, 1, 0, &mut ps);
         }
     }
 
+    unsafe fn launch_init_block_input_only(
+        &self,
+        dev: &dyn StreamGpuDevice,
+        target: &GpuStreamPlan,
+        cfg: &DFlash2Config,
+        b_cnt: usize,
+    ) {
+        let d = cfg.n_embd;
+        let mut out_p = self.inp_l;
+        let mut cur_p = self.emb_mapped_dev;
+        let mut mask_p = self.mask_emb_dev;
+        let mut wp = self.token_embd_norm;
+        let mut di = d as i32;
+        let mut ep = cfg.rms_eps;
+        let mut bc = b_cnt as i32;
+        let mut ps: [*mut core::ffi::c_void; 7] = [
+            &mut out_p as *mut _ as *mut _, &mut cur_p as *mut _ as *mut _,
+            &mut mask_p as *mut _ as *mut _, &mut wp as *mut _ as *mut _,
+            &mut di as *mut _ as *mut _, &mut ep as *mut _ as *mut _,
+            &mut bc as *mut _ as *mut _,
+        ];
+        let _ = dev.raw_launch(target.k.dflash_init_block_input, b_cnt as u32, 1, 1, 256, 1, 1, 0, &mut ps);
+    }
+
+    fn compute_draft_split_k(&self, cfg: &DFlash2Config, cur_pos: usize, b_cnt: usize) -> usize {
+        let end_pos = cur_pos + b_cnt;
+        let eff_attend = end_pos.min(cfg.swa_win);
+        let group = (self.n_heads_local / self.n_kv_local).max(1);
+        let g_tile = group.min(16);
+        let n_gtiles = (group + g_tile - 1) / g_tile;
+        choose_gqa_split_k(eff_attend, self.n_kv_local * n_gtiles * b_cnt, MAX_SPLIT_K)
+    }
+
     fn free_all(&mut self, dev: &dyn StreamGpuDevice) {
-        dev.set_device_active();
+        self.clear_cached_graphs(dev);
         for b in self.owned_bufs.drain(..) {
             dev.free_weight_buf(b);
         }
@@ -33167,6 +33780,7 @@ impl DFlash2Rank {
             self.fa_q, self.fa_k, self.fa_v, self.fa_out, self.fa_out_q,
             self.fa_pm, self.fa_pl, self.fa_pa, self.ff_g, self.ff_u,
             self.ff_h, self.ff_hq, self.mask_emb_dev,
+            self.inject_meta_dev, self.draft_meta_dev,
         ] {
             dev.raw_free_dev(p);
         }
@@ -33178,6 +33792,10 @@ impl DFlash2Rank {
         if !self.emb_host.is_null() {
             dev.raw_free_host(self.emb_host);
             self.emb_host = std::ptr::null_mut();
+        }
+        if !self.meta_host.is_null() {
+            dev.raw_free_host(self.meta_host);
+            self.meta_host = std::ptr::null_mut();
         }
         if !self.gate_host.is_null() {
             dev.raw_free_host(self.gate_host);
@@ -33403,11 +34021,68 @@ impl DFlash2Engine {
             DFlash2Inner::Single { cpu, rank0 } => {
                 let (plan, dev) = target_single.ok_or("missing single target for DFlash2 inject")?;
                 dev.set_device_active();
+                let ring_ptrs = rank0.snapshot_ring_ptrs();
+                let can_graph = dflash_draft_graph_live()
+                    && !debug_sync_on()
+                    && b_cnt <= MAX_LOGIT_B
+                    && slot_id <= u8::MAX as usize
+                    && !rank0.graph_disabled.load(Ordering::Relaxed);
+                if can_graph {
+                    let gkey = DFlashInjectGraphKey {
+                        slot_id: slot_id as u8,
+                        b_cnt: b_cnt as u8,
+                    };
+                    let mut g_exec = rank0.inject_graphs.lock().unwrap().get(&gkey).copied();
+                    if g_exec.is_none() {
+                        if rank0.inject_graphs.lock().unwrap().len() >= MAX_DFLASH_GRAPHS {
+                            let _ = dev.raw_stream_sync();
+                            for (_, ge) in rank0.inject_graphs.lock().unwrap().drain() {
+                                unsafe { dev.raw_graph_destroy(ge as *mut core::ffi::c_void); }
+                            }
+                        }
+                        let cap_res = unsafe {
+                            dev.raw_stream_begin_capture().and_then(|()| {
+                                rank0.launch_inject_pre_ar(dev, plan, &cpu.cfg, b_cnt);
+                                rank0.launch_inject_post_ar_ex(
+                                    dev, plan, &cpu.cfg, &ring_ptrs, slot_id, pos0, b_cnt, rank0.inject_meta_dev,
+                                );
+                                dev.raw_stream_end_capture_and_instantiate()
+                            })
+                        };
+                        match cap_res {
+                            Ok(exec) => {
+                                let eu = exec as usize;
+                                rank0.inject_graphs.lock().unwrap().insert(gkey, eu);
+                                g_exec = Some(eu);
+                            }
+                            Err(_) => {
+                                rank0.graph_disabled.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    if let Some(eu) = g_exec {
+                        unsafe {
+                            *rank0.inject_meta_host_ptr() = StepMeta {
+                                pos0: pos0 as i32,
+                                ..Default::default()
+                            };
+                            let _ = dev.raw_h2d_async(
+                                rank0.inject_meta_dev,
+                                rank0.inject_meta_host_ptr() as *const _,
+                                std::mem::size_of::<StepMeta>(),
+                            );
+                            dev.raw_graph_launch(eu as *mut core::ffi::c_void)?;
+                        }
+                        return Ok(());
+                    }
+                }
                 unsafe {
                     rank0.launch_inject_pre_ar(dev, plan, &cpu.cfg, b_cnt);
-                    rank0.launch_inject_post_ar(dev, plan, &cpu.cfg, slot_id, pos0, b_cnt);
+                    rank0.launch_inject_post_ar_ex(dev, plan, &cpu.cfg, &ring_ptrs, slot_id, pos0, b_cnt, std::ptr::null_mut());
                 }
-                debug_sync_checkpoint(dev, &format!("inject_kv_done b={} pos0={} slot={}", b_cnt, pos0, slot_id));
+                if debug_sync_on() {
+                    debug_sync_checkpoint(dev, &format!("inject_kv_done b={} pos0={} slot={}", b_cnt, pos0, slot_id));
+                }
                 Ok(())
             }
             DFlash2Inner::DualTp2 { cpu, ranks } => {
@@ -33416,6 +34091,8 @@ impl DFlash2Engine {
                     return Err("DFlash2 DualTp2 requires Tp2 target".to_string());
                 };
                 let _tp_g = tp.mu.lock().unwrap();
+                let ring0 = ranks[0].snapshot_ring_ptrs();
+                let ring1 = ranks[1].snapshot_ring_ptrs();
                 if tp.mt_enabled {
                     if let Some(worker) = &tp.worker {
                         let ar_start = tp.ar_seq.load(Ordering::Relaxed);
@@ -33431,13 +34108,133 @@ impl DFlash2Engine {
                         if use_flag {
                             let fgen = (tp.flag_gen.fetch_add(1, Ordering::Relaxed) as u32).wrapping_add(1).max(1);
                             unsafe { *(tp.flag_err_host as *mut u32) = 0u32; }
+                            let can_graph = tp.graph_enabled
+                                && !tp.graph_disabled.load(Ordering::Relaxed)
+                                && dflash_tp2_graph_live()
+                                && dflash_draft_graph_live()
+                                && !debug_sync_on()
+                                && slot_id <= u8::MAX as usize
+                                && !ranks[0].graph_disabled.load(Ordering::Relaxed)
+                                && !ranks[1].graph_disabled.load(Ordering::Relaxed);
+                            if can_graph {
+                                let gkey = DFlashInjectGraphKey {
+                                    slot_id: slot_id as u8,
+                                    b_cnt: b_cnt as u8,
+                                };
+                                let mut g0_exec = ranks[0].inject_graphs.lock().unwrap().get(&gkey).copied();
+                                let mut g1_exec = ranks[1].inject_graphs.lock().unwrap().get(&gkey).copied();
+                                if g0_exec.is_none() || g1_exec.is_none() {
+                                    if ranks[0].inject_graphs.lock().unwrap().len() >= MAX_DFLASH_GRAPHS
+                                        || ranks[1].inject_graphs.lock().unwrap().len() >= MAX_DFLASH_GRAPHS
+                                    {
+                                        let _ = dev0.raw_stream_sync();
+                                        let _ = dev1.raw_stream_sync();
+                                        dev0.set_device_active();
+                                        for (_, ge) in ranks[0].inject_graphs.lock().unwrap().drain() {
+                                            unsafe { dev0.raw_graph_destroy(ge as *mut core::ffi::c_void); }
+                                        }
+                                        dev1.set_device_active();
+                                        for (_, ge) in ranks[1].inject_graphs.lock().unwrap().drain() {
+                                            unsafe { dev1.raw_graph_destroy(ge as *mut core::ffi::c_void); }
+                                        }
+                                        g0_exec = None;
+                                        g1_exec = None;
+                                    }
+                                    let (c0, c1) = worker.run_dual(
+                                        || unsafe {
+                                            if let Some(eu) = g0_exec {
+                                                return Ok::<usize, String>(eu);
+                                            }
+                                            dev0.set_device_active();
+                                            dev0.raw_stream_begin_capture()?;
+                                            let mdev = ranks[0].inject_meta_dev;
+                                            ranks[0].launch_inject_pre_ar(dev0, &tp.ranks[0], &cpu.cfg, b_cnt);
+                                            tp.rank_ar_publish_flag(0, dev0, flag_base, b_cnt, ranks[0].block_out, ar_elems, fgen, mdev);
+                                            tp.rank_ar_buf_consume_flag(0, dev0, flag_base, b_cnt, ranks[0].block_out, ar_elems, fgen, mdev);
+                                            ranks[0].launch_inject_post_ar_ex(dev0, &tp.ranks[0], &cpu.cfg, &ring0, slot_id, pos0, b_cnt, mdev);
+                                            dev0.raw_stream_end_capture_and_instantiate().map(|e| e as usize)
+                                        },
+                                        || unsafe {
+                                            if let Some(eu) = g1_exec {
+                                                return Ok::<usize, String>(eu);
+                                            }
+                                            dev1.set_device_active();
+                                            dev1.raw_stream_begin_capture()?;
+                                            let mdev = ranks[1].inject_meta_dev;
+                                            ranks[1].launch_inject_pre_ar(dev1, &tp.ranks[1], &cpu.cfg, b_cnt);
+                                            tp.rank_ar_publish_flag(1, dev1, flag_base, b_cnt, ranks[1].block_out, ar_elems, fgen, mdev);
+                                            tp.rank_ar_buf_consume_flag(1, dev1, flag_base, b_cnt, ranks[1].block_out, ar_elems, fgen, mdev);
+                                            ranks[1].launch_inject_post_ar_ex(dev1, &tp.ranks[1], &cpu.cfg, &ring1, slot_id, pos0, b_cnt, mdev);
+                                            dev1.raw_stream_end_capture_and_instantiate().map(|e| e as usize)
+                                        },
+                                    );
+                                    match (c0, c1) {
+                                        (Ok(e0u), Ok(e1u)) => {
+                                            ranks[0].inject_graphs.lock().unwrap().insert(gkey, e0u);
+                                            ranks[1].inject_graphs.lock().unwrap().insert(gkey, e1u);
+                                            g0_exec = Some(e0u);
+                                            g1_exec = Some(e1u);
+                                        }
+                                        (r0c, r1c) => {
+                                            if g0_exec.is_none() {
+                                                if let Ok(e0u) = r0c {
+                                                    dev0.set_device_active();
+                                                    unsafe { dev0.raw_graph_destroy(e0u as *mut core::ffi::c_void); }
+                                                }
+                                            }
+                                            if g1_exec.is_none() {
+                                                if let Ok(e1u) = r1c {
+                                                    dev1.set_device_active();
+                                                    unsafe { dev1.raw_graph_destroy(e1u as *mut core::ffi::c_void); }
+                                                }
+                                            }
+                                            ranks[0].graph_disabled.store(true, Ordering::Release);
+                                            ranks[1].graph_disabled.store(true, Ordering::Release);
+                                            g0_exec = None;
+                                            g1_exec = None;
+                                        }
+                                    }
+                                }
+                                if let (Some(e0u), Some(e1u)) = (g0_exec, g1_exec) {
+                                    let meta = StepMeta {
+                                        pos0: pos0 as i32,
+                                        ar_gen: fgen,
+                                        ..Default::default()
+                                    };
+                                    let (lr0, lr1) = worker.run_dual(
+                                        || unsafe {
+                                            dev0.set_device_active();
+                                            *ranks[0].inject_meta_host_ptr() = meta;
+                                            let _ = dev0.raw_h2d_async(
+                                                ranks[0].inject_meta_dev,
+                                                ranks[0].inject_meta_host_ptr() as *const _,
+                                                std::mem::size_of::<StepMeta>(),
+                                            );
+                                            dev0.raw_graph_launch(e0u as *mut core::ffi::c_void)
+                                        },
+                                        || unsafe {
+                                            dev1.set_device_active();
+                                            *ranks[1].inject_meta_host_ptr() = meta;
+                                            let _ = dev1.raw_h2d_async(
+                                                ranks[1].inject_meta_dev,
+                                                ranks[1].inject_meta_host_ptr() as *const _,
+                                                std::mem::size_of::<StepMeta>(),
+                                            );
+                                            dev1.raw_graph_launch(e1u as *mut core::ffi::c_void)
+                                        },
+                                    );
+                                    lr0?;
+                                    lr1?;
+                                    return Ok(());
+                                }
+                            }
                             let (r0_res, r1_res) = worker.run_dual(
                                 || unsafe {
                                     dev0.set_device_active();
                                     ranks[0].launch_inject_pre_ar(dev0, &tp.ranks[0], &cpu.cfg, b_cnt);
                                     tp.rank_ar_publish_flag(0, dev0, flag_base, b_cnt, ranks[0].block_out, ar_elems, fgen, std::ptr::null_mut());
                                     tp.rank_ar_buf_consume_flag(0, dev0, flag_base, b_cnt, ranks[0].block_out, ar_elems, fgen, std::ptr::null_mut());
-                                    ranks[0].launch_inject_post_ar(dev0, &tp.ranks[0], &cpu.cfg, slot_id, pos0, b_cnt);
+                                    ranks[0].launch_inject_post_ar_ex(dev0, &tp.ranks[0], &cpu.cfg, &ring0, slot_id, pos0, b_cnt, std::ptr::null_mut());
                                     Ok::<(), String>(())
                                 },
                                 || unsafe {
@@ -33445,7 +34242,7 @@ impl DFlash2Engine {
                                     ranks[1].launch_inject_pre_ar(dev1, &tp.ranks[1], &cpu.cfg, b_cnt);
                                     tp.rank_ar_publish_flag(1, dev1, flag_base, b_cnt, ranks[1].block_out, ar_elems, fgen, std::ptr::null_mut());
                                     tp.rank_ar_buf_consume_flag(1, dev1, flag_base, b_cnt, ranks[1].block_out, ar_elems, fgen, std::ptr::null_mut());
-                                    ranks[1].launch_inject_post_ar(dev1, &tp.ranks[1], &cpu.cfg, slot_id, pos0, b_cnt);
+                                    ranks[1].launch_inject_post_ar_ex(dev1, &tp.ranks[1], &cpu.cfg, &ring1, slot_id, pos0, b_cnt, std::ptr::null_mut());
                                     Ok::<(), String>(())
                                 },
                             );
@@ -33459,7 +34256,7 @@ impl DFlash2Engine {
                                 ranks[0].launch_inject_pre_ar(dev0, &tp.ranks[0], &cpu.cfg, b_cnt);
                                 tp.rank_ar_publish(0, dev0, ar_start, ranks[0].block_out, ar_elems, ar_mode, true);
                                 tp.rank_ar_buf_consume(0, dev0, ar_start, ranks[0].block_out, ar_elems, ar_mode, true);
-                                ranks[0].launch_inject_post_ar(dev0, &tp.ranks[0], &cpu.cfg, slot_id, pos0, b_cnt);
+                                ranks[0].launch_inject_post_ar_ex(dev0, &tp.ranks[0], &cpu.cfg, &ring0, slot_id, pos0, b_cnt, std::ptr::null_mut());
                                 Ok::<usize, String>(ar_start + 1)
                             },
                             || unsafe {
@@ -33467,7 +34264,7 @@ impl DFlash2Engine {
                                 ranks[1].launch_inject_pre_ar(dev1, &tp.ranks[1], &cpu.cfg, b_cnt);
                                 tp.rank_ar_publish(1, dev1, ar_start, ranks[1].block_out, ar_elems, ar_mode, true);
                                 tp.rank_ar_buf_consume(1, dev1, ar_start, ranks[1].block_out, ar_elems, ar_mode, true);
-                                ranks[1].launch_inject_post_ar(dev1, &tp.ranks[1], &cpu.cfg, slot_id, pos0, b_cnt);
+                                ranks[1].launch_inject_post_ar_ex(dev1, &tp.ranks[1], &cpu.cfg, &ring1, slot_id, pos0, b_cnt, std::ptr::null_mut());
                                 Ok::<(), String>(())
                             },
                         );
@@ -33484,18 +34281,15 @@ impl DFlash2Engine {
                     ranks[1].launch_inject_pre_ar(dev1, &tp.ranks[1], &cpu.cfg, b_cnt);
                     tp.all_reduce_buf(dev0, dev1, ranks[0].block_out, ranks[1].block_out, b_cnt * cpu.cfg.n_embd);
                     dev0.set_device_active();
-                    ranks[0].launch_inject_post_ar(dev0, &tp.ranks[0], &cpu.cfg, slot_id, pos0, b_cnt);
+                    ranks[0].launch_inject_post_ar_ex(dev0, &tp.ranks[0], &cpu.cfg, &ring0, slot_id, pos0, b_cnt, std::ptr::null_mut());
                     dev1.set_device_active();
-                    ranks[1].launch_inject_post_ar(dev1, &tp.ranks[1], &cpu.cfg, slot_id, pos0, b_cnt);
+                    ranks[1].launch_inject_post_ar_ex(dev1, &tp.ranks[1], &cpu.cfg, &ring1, slot_id, pos0, b_cnt, std::ptr::null_mut());
                 }
                 Ok(())
             }
         }
     }
 
-    /// Run `fc.weight` on the target taps captured during the previous forward pass and read
-    /// back `b_cnt * n_embd` projected encoder features (`fc_out`) for DFlash-2 distillation
-    /// across both Single-GPU and Dual-GPU TP=2 targets.
     pub fn project_taps_to_host(
         &self,
         target_single: Option<(&GpuStreamPlan, &dyn StreamGpuDevice)>,
@@ -33612,22 +34406,122 @@ impl DFlash2Engine {
                 let eff_top_k = top_k_override.unwrap_or(cpu.cfg.selector_top_k).clamp(1, MAX_GPU_TOPK);
                 let (plan, dev) = target_single.ok_or("missing single target for DFlash2 draft")?;
                 dev.set_device_active();
-                rank0.stage_block_input(dev, plan, &cpu.cfg, cur_tok_emb, eff_d_gpu);
-                debug_sync_checkpoint(dev, &format!("draft_stage b={} pos={}", b_cnt, cur_pos));
-                unsafe {
-                    for l in 0..cpu.cfg.n_layers {
-                        rank0.launch_draft_layer_attn(dev, plan, &cpu.cfg, l, slot_id, cur_pos, b_cnt);
-                        rank0.launch_draft_layer_post_add(dev, plan, &cpu.cfg, l, "attn", b_cnt);
-                        debug_sync_checkpoint(dev, &format!("draft_layer{}_attn_post b={}", l, b_cnt));
-                        rank0.launch_draft_layer_ffn(dev, plan, &cpu.cfg, l, b_cnt);
-                        rank0.launch_draft_layer_post_add(dev, plan, &cpu.cfg, l, "ffn", b_cnt);
-                        debug_sync_checkpoint(dev, &format!("draft_layer{}_ffn_post b={}", l, b_cnt));
+                let ring_ptrs = rank0.snapshot_ring_ptrs();
+                let split_k = rank0.compute_draft_split_k(&cpu.cfg, cur_pos, b_cnt);
+                let fused_post = DFlash2Rank::can_fuse_post_conv_prenorm(&cpu.cfg);
+                let v_local = plan.local_cfg.vocab_size;
+                let n_blk_tk = (v_local + TOPK_CHUNK_SZ - 1) / TOPK_CHUNK_SZ;
+                let k_eff_expected = eff_top_k.min(v_local);
+                let topk_ok = eff_top_k > 0
+                    && eff_top_k <= MAX_GPU_TOPK
+                    && n_blk_tk > 0
+                    && n_blk_tk <= MAX_TOPK_BLOCKS
+                    && eff_d_gpu <= MAX_LOGIT_B
+                    && n_blk_tk * k_eff_expected <= 4096;
+                if !topk_ok {
+                    return Err("DFlash2 launch_topk unsupported for vocab/k".to_string());
+                }
+                let record_single = |meta_ptr: *mut core::ffi::c_void| -> Result<usize, String> {
+                    unsafe {
+                        rank0.launch_init_block_input_only(dev, plan, &cpu.cfg, b_cnt);
+                        let mut skip_next_attn_norm = false;
+                        for l in 0..cpu.cfg.n_layers {
+                            let rl = &rank0.resolved_layers[l];
+                            rank0.launch_draft_layer_attn_ex(
+                                dev, plan, &cpu.cfg, &ring_ptrs, l, slot_id, cur_pos, b_cnt, split_k, skip_next_attn_norm, meta_ptr,
+                            );
+                            let ffn_has_conv = rl.ffn_conv_proj.is_some() && !rl.ffn_conv_base.is_null();
+                            let fused_ffn_norm = rank0.launch_draft_layer_post_add_ex(
+                                dev, plan, &cpu.cfg, rl.attn_conv_base, rl.ffn_norm, ffn_has_conv, true, b_cnt,
+                            );
+                            rank0.launch_draft_layer_ffn_ex(dev, plan, &cpu.cfg, l, b_cnt, fused_ffn_norm);
+                            let (next_anw, next_acv, fuse_next_a) = if l + 1 < cpu.cfg.n_layers {
+                                let nrl = &rank0.resolved_layers[l + 1];
+                                (nrl.attn_norm, nrl.attn_conv_proj.is_some() && !nrl.attn_conv_base.is_null(), true)
+                            } else {
+                                (std::ptr::null_mut(), false, false)
+                            };
+                            skip_next_attn_norm = rank0.launch_draft_layer_post_add_ex(
+                                dev, plan, &cpu.cfg, rl.ffn_conv_base, next_anw, next_acv, fuse_next_a, b_cnt,
+                            );
+                        }
+                        rank0
+                            .launch_head_and_topk(dev, plan, &cpu.cfg, eff_d_gpu, eff_top_k, true)
+                            .ok_or_else(|| "DFlash2 launch_topk unsupported for vocab/k".to_string())
                     }
-                    let ke = rank0
-                        .launch_head_and_topk(dev, plan, &cpu.cfg, eff_d_gpu, eff_top_k, true)
-                        .ok_or("DFlash2 launch_topk unsupported for vocab/k")?;
-                    debug_sync_checkpoint(dev, &format!("draft_head_topk eff_d={}", eff_d_gpu));
-                    dev.raw_stream_sync()?;
+                };
+
+                let can_graph = dflash_draft_graph_live()
+                    && !debug_sync_on()
+                    && b_cnt <= MAX_LOGIT_B
+                    && slot_id <= u8::MAX as usize
+                    && !rank0.graph_disabled.load(Ordering::Relaxed);
+                if can_graph {
+                    let gkey = DFlashDraftGraphKey {
+                        slot_id: slot_id as u8,
+                        b_cnt: b_cnt as u8,
+                        split_k: split_k as u8,
+                        req_top_k: eff_top_k as u8,
+                        fused_post,
+                    };
+                    let mut g_exec = rank0.draft_graphs.lock().unwrap().get(&gkey).copied();
+                    if g_exec.is_none() {
+                        if rank0.draft_graphs.lock().unwrap().len() >= MAX_DFLASH_GRAPHS {
+                            let _ = dev.raw_stream_sync();
+                            for (_, ge) in rank0.draft_graphs.lock().unwrap().drain() {
+                                unsafe { dev.raw_graph_destroy(ge as *mut core::ffi::c_void); }
+                            }
+                        }
+                        let cap_res = unsafe {
+                            dev.raw_stream_begin_capture().and_then(|()| {
+                                let r = record_single(rank0.draft_meta_dev);
+                                match (r, dev.raw_stream_end_capture_and_instantiate()) {
+                                    (Ok(_), Ok(exec)) => Ok(exec),
+                                    (Err(e), Ok(exec)) => { dev.raw_graph_destroy(exec); Err(e) }
+                                    (_, Err(e)) => Err(e),
+                                }
+                            })
+                        };
+                        match cap_res {
+                            Ok(exec) => {
+                                let eu = exec as usize;
+                                rank0.draft_graphs.lock().unwrap().insert(gkey, eu);
+                                g_exec = Some(eu);
+                            }
+                            Err(_) => {
+                                rank0.graph_disabled.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    if let Some(eu) = g_exec {
+                        rank0.copy_cur_emb_to_mapped(&cpu.cfg, cur_tok_emb);
+                        unsafe {
+                            *rank0.draft_meta_host_ptr() = StepMeta {
+                                pos0: cur_pos as i32,
+                                ..Default::default()
+                            };
+                            let _ = dev.raw_h2d_async(
+                                rank0.draft_meta_dev,
+                                rank0.draft_meta_host_ptr() as *const _,
+                                std::mem::size_of::<StepMeta>(),
+                            );
+                            dev.raw_graph_launch(eu as *mut core::ffi::c_void)?;
+                            dev.raw_stream_sync()?;
+                            let pairs = std::slice::from_raw_parts(plan.sc.topk_out_host as *const TopKPair, eff_d_gpu * k_eff_expected);
+                            let mut cands = Vec::with_capacity(eff_d_gpu);
+                            for p in 0..eff_d_gpu {
+                                cands.push(pairs[p * k_eff_expected..(p + 1) * k_eff_expected].iter().take(eff_top_k).map(|it| (it.id, it.val)).collect());
+                            }
+                            let gates = std::slice::from_raw_parts(rank0.gate_host as *const f32, eff_d_gpu * cpu.cfg.selector_rank);
+                            return Ok(cpu.build_draft_tree(cur_tok, &cands, gates, p_min, temp, rng_seed, self.linear_only, eff_d));
+                        }
+                    }
+                }
+
+                rank0.copy_cur_emb_to_mapped(&cpu.cfg, cur_tok_emb);
+                let ke = record_single(std::ptr::null_mut())?;
+                dev.raw_stream_sync()?;
+                unsafe {
                     let pairs = std::slice::from_raw_parts(plan.sc.topk_out_host as *const TopKPair, eff_d_gpu * ke);
                     let mut cands = Vec::with_capacity(eff_d_gpu);
                     for p in 0..eff_d_gpu {
@@ -33644,6 +34538,10 @@ impl DFlash2Engine {
                     return Err("DFlash2 DualTp2 requires Tp2 target".to_string());
                 };
                 let _tp_g = tp.mu.lock().unwrap();
+                let ring0 = ranks[0].snapshot_ring_ptrs();
+                let ring1 = ranks[1].snapshot_ring_ptrs();
+                let split_k = ranks[0].compute_draft_split_k(&cpu.cfg, cur_pos, b_cnt);
+                let fused_post = DFlash2Rank::can_fuse_post_conv_prenorm(&cpu.cfg);
                 if tp.mt_enabled {
                     if let Some(worker) = &tp.worker {
                         let ar_start = tp.ar_seq.load(Ordering::Relaxed);
@@ -33662,46 +34560,231 @@ impl DFlash2Engine {
                         } else {
                             0u32
                         };
-                        let run_one = |idx: usize, dev: &dyn StreamGpuDevice, rk: &DFlash2Rank, is_r0: bool| -> Result<(usize, usize), String> {
+
+                        let record_rank = |idx: usize,
+                                           dev: &dyn StreamGpuDevice,
+                                           rk: &DFlash2Rank,
+                                           ring_ptrs: &[(usize, usize)],
+                                           is_r0: bool,
+                                           meta_ptr: *mut core::ffi::c_void|
+                         -> Result<(usize, usize), String> {
                             unsafe {
-                                dev.set_device_active();
                                 let trk = &tp.ranks[idx];
-                                rk.stage_block_input(dev, trk, &cpu.cfg, cur_tok_emb, eff_d_gpu);
+                                rk.launch_init_block_input_only(dev, trk, &cpu.cfg, b_cnt);
                                 let mut ar_c = ar_start;
+                                let mut skip_next_attn_norm = false;
                                 for l in 0..cpu.cfg.n_layers {
-                                    rk.launch_draft_layer_attn(dev, trk, &cpu.cfg, l, slot_id, cur_pos, b_cnt);
+                                    let rl = &rk.resolved_layers[l];
+                                    rk.launch_draft_layer_attn_ex(
+                                        dev, trk, &cpu.cfg, ring_ptrs, l, slot_id, cur_pos, b_cnt, split_k, skip_next_attn_norm, meta_ptr,
+                                    );
                                     if use_flag {
                                         let sk = flag_base + l * 2;
-                                        tp.rank_ar_publish_flag(idx, dev, sk, b_cnt, rk.block_out, ar_elems, fgen, std::ptr::null_mut());
-                                        tp.rank_ar_buf_consume_flag(idx, dev, sk, b_cnt, rk.block_out, ar_elems, fgen, std::ptr::null_mut());
+                                        tp.rank_ar_publish_flag(idx, dev, sk, b_cnt, rk.block_out, ar_elems, fgen, meta_ptr);
+                                        tp.rank_ar_buf_consume_flag(idx, dev, sk, b_cnt, rk.block_out, ar_elems, fgen, meta_ptr);
                                     } else {
                                         tp.rank_ar_publish(idx, dev, ar_c, rk.block_out, ar_elems, ar_mode, true);
                                         tp.rank_ar_buf_consume(idx, dev, ar_c, rk.block_out, ar_elems, ar_mode, true);
                                         ar_c += 1;
                                     }
-                                    rk.launch_draft_layer_post_add(dev, trk, &cpu.cfg, l, "attn", b_cnt);
-                                    rk.launch_draft_layer_ffn(dev, trk, &cpu.cfg, l, b_cnt);
+                                    let ffn_has_conv = rl.ffn_conv_proj.is_some() && !rl.ffn_conv_base.is_null();
+                                    let fused_ffn_norm = rk.launch_draft_layer_post_add_ex(
+                                        dev, trk, &cpu.cfg, rl.attn_conv_base, rl.ffn_norm, ffn_has_conv, true, b_cnt,
+                                    );
+                                    rk.launch_draft_layer_ffn_ex(dev, trk, &cpu.cfg, l, b_cnt, fused_ffn_norm);
                                     if use_flag {
                                         let sk = flag_base + l * 2 + 1;
-                                        tp.rank_ar_publish_flag(idx, dev, sk, b_cnt, rk.block_out, ar_elems, fgen, std::ptr::null_mut());
-                                        tp.rank_ar_buf_consume_flag(idx, dev, sk, b_cnt, rk.block_out, ar_elems, fgen, std::ptr::null_mut());
+                                        tp.rank_ar_publish_flag(idx, dev, sk, b_cnt, rk.block_out, ar_elems, fgen, meta_ptr);
+                                        tp.rank_ar_buf_consume_flag(idx, dev, sk, b_cnt, rk.block_out, ar_elems, fgen, meta_ptr);
                                     } else {
                                         tp.rank_ar_publish(idx, dev, ar_c, rk.block_out, ar_elems, ar_mode, true);
                                         tp.rank_ar_buf_consume(idx, dev, ar_c, rk.block_out, ar_elems, ar_mode, true);
                                         ar_c += 1;
                                     }
-                                    rk.launch_draft_layer_post_add(dev, trk, &cpu.cfg, l, "ffn", b_cnt);
+                                    let (next_anw, next_acv, fuse_next_a) = if l + 1 < cpu.cfg.n_layers {
+                                        let nrl = &rk.resolved_layers[l + 1];
+                                        (nrl.attn_norm, nrl.attn_conv_proj.is_some() && !nrl.attn_conv_base.is_null(), true)
+                                    } else {
+                                        (std::ptr::null_mut(), false, false)
+                                    };
+                                    skip_next_attn_norm = rk.launch_draft_layer_post_add_ex(
+                                        dev, trk, &cpu.cfg, rl.ffn_conv_base, next_anw, next_acv, fuse_next_a, b_cnt,
+                                    );
                                 }
                                 let ke = rk
                                     .launch_head_and_topk(dev, trk, &cpu.cfg, eff_d_gpu, eff_top_k, is_r0)
-                                    .ok_or("DFlash2 TP=2 launch_topk unsupported")?;
-                                dev.raw_stream_sync()?;
+                                    .ok_or_else(|| "DFlash2 TP=2 launch_topk unsupported".to_string())?;
                                 Ok((ar_c, ke))
                             }
                         };
+
+                        let ke0_expected = eff_top_k.min(tp.ranks[0].local_cfg.vocab_size);
+                        let ke1_expected = eff_top_k.min(tp.ranks[1].local_cfg.vocab_size);
+                        let can_graph = use_flag
+                            && tp.graph_enabled
+                            && !tp.graph_disabled.load(Ordering::Relaxed)
+                            && dflash_tp2_graph_live()
+                            && dflash_draft_graph_live()
+                            && !debug_sync_on()
+                            && slot_id <= u8::MAX as usize
+                            && !ranks[0].graph_disabled.load(Ordering::Relaxed)
+                            && !ranks[1].graph_disabled.load(Ordering::Relaxed);
+                        if can_graph {
+                            let gkey = DFlashDraftGraphKey {
+                                slot_id: slot_id as u8,
+                                b_cnt: b_cnt as u8,
+                                split_k: split_k as u8,
+                                req_top_k: eff_top_k as u8,
+                                fused_post,
+                            };
+                            let mut g0_exec = ranks[0].draft_graphs.lock().unwrap().get(&gkey).copied();
+                            let mut g1_exec = ranks[1].draft_graphs.lock().unwrap().get(&gkey).copied();
+                            if g0_exec.is_none() || g1_exec.is_none() {
+                                if ranks[0].draft_graphs.lock().unwrap().len() >= MAX_DFLASH_GRAPHS
+                                    || ranks[1].draft_graphs.lock().unwrap().len() >= MAX_DFLASH_GRAPHS
+                                {
+                                    let _ = dev0.raw_stream_sync();
+                                    let _ = dev1.raw_stream_sync();
+                                    dev0.set_device_active();
+                                    for (_, ge) in ranks[0].draft_graphs.lock().unwrap().drain() {
+                                        unsafe { dev0.raw_graph_destroy(ge as *mut core::ffi::c_void); }
+                                    }
+                                    dev1.set_device_active();
+                                    for (_, ge) in ranks[1].draft_graphs.lock().unwrap().drain() {
+                                        unsafe { dev1.raw_graph_destroy(ge as *mut core::ffi::c_void); }
+                                    }
+                                    g0_exec = None;
+                                    g1_exec = None;
+                                }
+                                let (c0, c1) = worker.run_dual(
+                                    || unsafe {
+                                        if let Some(eu) = g0_exec {
+                                            return Ok::<usize, String>(eu);
+                                        }
+                                        dev0.set_device_active();
+                                        dev0.raw_stream_begin_capture()?;
+                                        let r = record_rank(0, dev0, &ranks[0], &ring0, true, ranks[0].draft_meta_dev);
+                                        match (r, dev0.raw_stream_end_capture_and_instantiate()) {
+                                            (Ok(_), Ok(exec)) => Ok(exec as usize),
+                                            (Err(e), Ok(exec)) => { dev0.raw_graph_destroy(exec); Err(e) }
+                                            (_, Err(e)) => Err(e),
+                                        }
+                                    },
+                                    || unsafe {
+                                        if let Some(eu) = g1_exec {
+                                            return Ok::<usize, String>(eu);
+                                        }
+                                        dev1.set_device_active();
+                                        dev1.raw_stream_begin_capture()?;
+                                        let r = record_rank(1, dev1, &ranks[1], &ring1, false, ranks[1].draft_meta_dev);
+                                        match (r, dev1.raw_stream_end_capture_and_instantiate()) {
+                                            (Ok(_), Ok(exec)) => Ok(exec as usize),
+                                            (Err(e), Ok(exec)) => { dev1.raw_graph_destroy(exec); Err(e) }
+                                            (_, Err(e)) => Err(e),
+                                        }
+                                    },
+                                );
+                                match (c0, c1) {
+                                    (Ok(e0u), Ok(e1u)) => {
+                                        ranks[0].draft_graphs.lock().unwrap().insert(gkey, e0u);
+                                        ranks[1].draft_graphs.lock().unwrap().insert(gkey, e1u);
+                                        g0_exec = Some(e0u);
+                                        g1_exec = Some(e1u);
+                                    }
+                                    (r0c, r1c) => {
+                                        if g0_exec.is_none() {
+                                            if let Ok(e0u) = r0c {
+                                                dev0.set_device_active();
+                                                unsafe { dev0.raw_graph_destroy(e0u as *mut core::ffi::c_void); }
+                                            }
+                                        }
+                                        if g1_exec.is_none() {
+                                            if let Ok(e1u) = r1c {
+                                                dev1.set_device_active();
+                                                unsafe { dev1.raw_graph_destroy(e1u as *mut core::ffi::c_void); }
+                                            }
+                                        }
+                                        ranks[0].graph_disabled.store(true, Ordering::Release);
+                                        ranks[1].graph_disabled.store(true, Ordering::Release);
+                                        g0_exec = None;
+                                        g1_exec = None;
+                                    }
+                                }
+                            }
+                            if let (Some(e0u), Some(e1u)) = (g0_exec, g1_exec) {
+                                let meta = StepMeta {
+                                    pos0: cur_pos as i32,
+                                    ar_gen: fgen,
+                                    ..Default::default()
+                                };
+                                let (lr0, lr1) = worker.run_dual(
+                                    || unsafe {
+                                        dev0.set_device_active();
+                                        ranks[0].copy_cur_emb_to_mapped(&cpu.cfg, cur_tok_emb);
+                                        *ranks[0].draft_meta_host_ptr() = meta;
+                                        let _ = dev0.raw_h2d_async(
+                                            ranks[0].draft_meta_dev,
+                                            ranks[0].draft_meta_host_ptr() as *const _,
+                                            std::mem::size_of::<StepMeta>(),
+                                        );
+                                        dev0.raw_graph_launch(e0u as *mut core::ffi::c_void)?;
+                                        dev0.raw_stream_sync()
+                                    },
+                                    || unsafe {
+                                        dev1.set_device_active();
+                                        ranks[1].copy_cur_emb_to_mapped(&cpu.cfg, cur_tok_emb);
+                                        *ranks[1].draft_meta_host_ptr() = meta;
+                                        let _ = dev1.raw_h2d_async(
+                                            ranks[1].draft_meta_dev,
+                                            ranks[1].draft_meta_host_ptr() as *const _,
+                                            std::mem::size_of::<StepMeta>(),
+                                        );
+                                        dev1.raw_graph_launch(e1u as *mut core::ffi::c_void)?;
+                                        dev1.raw_stream_sync()
+                                    },
+                                );
+                                lr0?;
+                                lr1?;
+                                if unsafe { *(tp.flag_err_host as *const u32) } != 0 {
+                                    return Err("TP=2 DFlash2 flag AllReduce watchdog timeout (graph)".to_string());
+                                }
+                                unsafe {
+                                    let s0 = std::slice::from_raw_parts(tp.ranks[0].sc.topk_out_host as *const TopKPair, eff_d_gpu * ke0_expected);
+                                    let s1 = std::slice::from_raw_parts(tp.ranks[1].sc.topk_out_host as *const TopKPair, eff_d_gpu * ke1_expected);
+                                    let mut cands = Vec::with_capacity(eff_d_gpu);
+                                    for p in 0..eff_d_gpu {
+                                        let mut merged = Vec::with_capacity(ke0_expected + ke1_expected);
+                                        for it in &s0[p * ke0_expected..(p + 1) * ke0_expected] {
+                                            merged.push((it.id, it.val));
+                                        }
+                                        for it in &s1[p * ke1_expected..(p + 1) * ke1_expected] {
+                                            merged.push((it.id + tp.v0_count as u32, it.val));
+                                        }
+                                        merged.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                                        merged.truncate(eff_top_k);
+                                        cands.push(merged);
+                                    }
+                                    let gates = std::slice::from_raw_parts(ranks[0].gate_host as *const f32, eff_d_gpu * cpu.cfg.selector_rank);
+                                    return Ok(cpu.build_draft_tree(cur_tok, &cands, gates, p_min, temp, rng_seed, self.linear_only, eff_d));
+                                }
+                            }
+                        }
+
+                        let run_one = |idx: usize,
+                                       dev: &dyn StreamGpuDevice,
+                                       rk: &DFlash2Rank,
+                                       ring_ptrs: &[(usize, usize)],
+                                       is_r0: bool|
+                         -> Result<(usize, usize), String> {
+                            dev.set_device_active();
+                            rk.copy_cur_emb_to_mapped(&cpu.cfg, cur_tok_emb);
+                            let (ar_c, ke) = record_rank(idx, dev, rk, ring_ptrs, is_r0, std::ptr::null_mut())?;
+                            dev.raw_stream_sync()?;
+                            Ok((ar_c, ke))
+                        };
                         let (res0, res1) = worker.run_dual(
-                            || run_one(0, dev0, &ranks[0], true),
-                            || run_one(1, dev1, &ranks[1], false),
+                            || run_one(0, dev0, &ranks[0], &ring0, true),
+                            || run_one(1, dev1, &ranks[1], &ring1, false),
                         );
                         let (ar_end, ke0) = res0?;
                         let (_, ke1) = res1?;
@@ -33724,11 +34807,7 @@ impl DFlash2Engine {
                                 for it in &s1[p * ke1..(p + 1) * ke1] {
                                     merged.push((it.id + tp.v0_count as u32, it.val));
                                 }
-                                merged.sort_by(|a, b| {
-                                    b.1.partial_cmp(&a.1)
-                                        .unwrap_or(std::cmp::Ordering::Equal)
-                                        .then_with(|| a.0.cmp(&b.0))
-                                });
+                                merged.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
                                 merged.truncate(eff_top_k);
                                 cands.push(merged);
                             }
@@ -33737,40 +34816,61 @@ impl DFlash2Engine {
                         }
                     }
                 }
-                dev0.set_device_active();
-                ranks[0].stage_block_input(dev0, &tp.ranks[0], &cpu.cfg, cur_tok_emb, eff_d_gpu);
-                dev1.set_device_active();
-                ranks[1].stage_block_input(dev1, &tp.ranks[1], &cpu.cfg, cur_tok_emb, eff_d_gpu);
+                let n = b_cnt * cpu.cfg.n_embd;
                 unsafe {
+                    dev0.set_device_active();
+                    ranks[0].copy_cur_emb_to_mapped(&cpu.cfg, cur_tok_emb);
+                    ranks[0].launch_init_block_input_only(dev0, &tp.ranks[0], &cpu.cfg, b_cnt);
+                    dev1.set_device_active();
+                    ranks[1].copy_cur_emb_to_mapped(&cpu.cfg, cur_tok_emb);
+                    ranks[1].launch_init_block_input_only(dev1, &tp.ranks[1], &cpu.cfg, b_cnt);
+
+                    let mut skip0 = false;
+                    let mut skip1 = false;
                     for l in 0..cpu.cfg.n_layers {
+                        let rl0 = &ranks[0].resolved_layers[l];
+                        let rl1 = &ranks[1].resolved_layers[l];
                         dev0.set_device_active();
-                        ranks[0].launch_draft_layer_attn(dev0, &tp.ranks[0], &cpu.cfg, l, slot_id, cur_pos, b_cnt);
+                        ranks[0].launch_draft_layer_attn_ex(dev0, &tp.ranks[0], &cpu.cfg, &ring0, l, slot_id, cur_pos, b_cnt, split_k, skip0, std::ptr::null_mut());
                         dev1.set_device_active();
-                        ranks[1].launch_draft_layer_attn(dev1, &tp.ranks[1], &cpu.cfg, l, slot_id, cur_pos, b_cnt);
-                        tp.all_reduce_buf(dev0, dev1, ranks[0].block_out, ranks[1].block_out, b_cnt * cpu.cfg.n_embd);
+                        ranks[1].launch_draft_layer_attn_ex(dev1, &tp.ranks[1], &cpu.cfg, &ring1, l, slot_id, cur_pos, b_cnt, split_k, skip1, std::ptr::null_mut());
+                        tp.all_reduce_buf(dev0, dev1, ranks[0].block_out, ranks[1].block_out, n);
                         dev0.set_device_active();
-                        ranks[0].launch_draft_layer_post_add(dev0, &tp.ranks[0], &cpu.cfg, l, "attn", b_cnt);
-                        ranks[0].launch_draft_layer_ffn(dev0, &tp.ranks[0], &cpu.cfg, l, b_cnt);
+                        let ffn_cv0 = rl0.ffn_conv_proj.is_some() && !rl0.ffn_conv_base.is_null();
+                        let fn0 = ranks[0].launch_draft_layer_post_add_ex(dev0, &tp.ranks[0], &cpu.cfg, rl0.attn_conv_base, rl0.ffn_norm, ffn_cv0, true, b_cnt);
+                        ranks[0].launch_draft_layer_ffn_ex(dev0, &tp.ranks[0], &cpu.cfg, l, b_cnt, fn0);
                         dev1.set_device_active();
-                        ranks[1].launch_draft_layer_post_add(dev1, &tp.ranks[1], &cpu.cfg, l, "attn", b_cnt);
-                        ranks[1].launch_draft_layer_ffn(dev1, &tp.ranks[1], &cpu.cfg, l, b_cnt);
-                        tp.all_reduce_buf(dev0, dev1, ranks[0].block_out, ranks[1].block_out, b_cnt * cpu.cfg.n_embd);
+                        let ffn_cv1 = rl1.ffn_conv_proj.is_some() && !rl1.ffn_conv_base.is_null();
+                        let fn1 = ranks[1].launch_draft_layer_post_add_ex(dev1, &tp.ranks[1], &cpu.cfg, rl1.ffn_conv_base, rl1.ffn_norm, ffn_cv1, true, b_cnt);
+                        ranks[1].launch_draft_layer_ffn_ex(dev1, &tp.ranks[1], &cpu.cfg, l, b_cnt, fn1);
+                        tp.all_reduce_buf(dev0, dev1, ranks[0].block_out, ranks[1].block_out, n);
+                        let (na0, nc0, fa0) = if l + 1 < cpu.cfg.n_layers {
+                            let nrl = &ranks[0].resolved_layers[l + 1];
+                            (nrl.attn_norm, nrl.attn_conv_proj.is_some() && !nrl.attn_conv_base.is_null(), true)
+                        } else {
+                            (std::ptr::null_mut(), false, false)
+                        };
+                        let (na1, nc1, fa1) = if l + 1 < cpu.cfg.n_layers {
+                            let nrl = &ranks[1].resolved_layers[l + 1];
+                            (nrl.attn_norm, nrl.attn_conv_proj.is_some() && !nrl.attn_conv_base.is_null(), true)
+                        } else {
+                            (std::ptr::null_mut(), false, false)
+                        };
                         dev0.set_device_active();
-                        ranks[0].launch_draft_layer_post_add(dev0, &tp.ranks[0], &cpu.cfg, l, "ffn", b_cnt);
+                        skip0 = ranks[0].launch_draft_layer_post_add_ex(dev0, &tp.ranks[0], &cpu.cfg, rl0.ffn_conv_base, na0, nc0, fa0, b_cnt);
                         dev1.set_device_active();
-                        ranks[1].launch_draft_layer_post_add(dev1, &tp.ranks[1], &cpu.cfg, l, "ffn", b_cnt);
+                        skip1 = ranks[1].launch_draft_layer_post_add_ex(dev1, &tp.ranks[1], &cpu.cfg, rl1.ffn_conv_base, na1, nc1, fa1, b_cnt);
                     }
                     dev0.set_device_active();
                     let ke0 = ranks[0]
                         .launch_head_and_topk(dev0, &tp.ranks[0], &cpu.cfg, eff_d_gpu, eff_top_k, true)
-                        .ok_or("DFlash2 rank0 launch_topk unsupported")?;
+                        .ok_or("DFlash2 TP=2 rank0 launch_topk unsupported")?;
                     dev1.set_device_active();
                     let ke1 = ranks[1]
                         .launch_head_and_topk(dev1, &tp.ranks[1], &cpu.cfg, eff_d_gpu, eff_top_k, false)
-                        .ok_or("DFlash2 rank1 launch_topk unsupported")?;
+                        .ok_or("DFlash2 TP=2 rank1 launch_topk unsupported")?;
                     dev0.raw_stream_sync()?;
                     dev1.raw_stream_sync()?;
-
                     let s0 = std::slice::from_raw_parts(tp.ranks[0].sc.topk_out_host as *const TopKPair, eff_d_gpu * ke0);
                     let s1 = std::slice::from_raw_parts(tp.ranks[1].sc.topk_out_host as *const TopKPair, eff_d_gpu * ke1);
                     let mut cands = Vec::with_capacity(eff_d_gpu);
@@ -33782,11 +34882,7 @@ impl DFlash2Engine {
                         for it in &s1[p * ke1..(p + 1) * ke1] {
                             merged.push((it.id + tp.v0_count as u32, it.val));
                         }
-                        merged.sort_by(|a, b| {
-                            b.1.partial_cmp(&a.1)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                                .then_with(|| a.0.cmp(&b.0))
-                        });
+                        merged.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
                         merged.truncate(eff_top_k);
                         cands.push(merged);
                     }
@@ -35965,7 +37061,7 @@ mod tests {
             "mtp_concat_eh_k",
             "argmax_stage1_k", "argmax_stage2_k", "argmax_stage2_remap_k", "argmax_stage2_dual_k", "argmax_stage2_dual_remap_k",
             "topk_stage1_k", "topk_stage2_k",
-            "pack_f32_to_bf16_k", "add_bf16_to_f32_k", "tp_add_bf16_rms_norm_res_add_k", "tp_ar_hc_combine_rms_norm_q8_1_k", "pack_f32_to_q8_ar_k", "add_q8_ar_to_f32_k", "copy_strided_f32_k", "copy_hc_mean_f32_k", "dflash2_conv_k", "dflash_init_block_input_k", "compact_tree_kv_taps_k", "vec_scale_scalar_k", "apply_vocab_mask_k", "lora_down_f32_k", "lora_up_add_f32_k", "lora_up_add_indexed_f32_k", "gemma4_router_prep_q8_1_k",
+            "pack_f32_to_bf16_k", "add_bf16_to_f32_k", "tp_add_bf16_rms_norm_res_add_k", "tp_ar_hc_combine_rms_norm_q8_1_k", "pack_f32_to_q8_ar_k", "add_q8_ar_to_f32_k", "copy_strided_f32_k", "copy_hc_mean_f32_k", "dflash2_conv_k", "dflash_post_conv_res_add_prenorm_q8_1_k", "dflash_init_block_input_k", "compact_tree_kv_taps_k", "q4_lm_head_q6_k_argmax_b8", "vec_scale_scalar_k", "apply_vocab_mask_k", "lora_down_f32_k", "lora_up_add_f32_k", "lora_up_add_indexed_f32_k", "gemma4_router_prep_q8_1_k",
         ] {
             let f = dev.module_get_fn(module, kname).unwrap_or_else(|e| panic!("missing kernel {}: {}", kname, e));
             assert!(!f.is_null(), "null kernel {}", kname);
@@ -43350,6 +44446,431 @@ mod tests {
         set_dflash_flag_ar_override(None);
         assert_eq!(b1_tc_toks, n7_tc_b8, "TC_B8 m8n8k16 b=1 must match n_max=7 bit-for-bit");
         assert_eq!(n7_tc_b8, n7_tok_flag_graph, "TC_B8 m8n8k16 greedy rollout must match dp4a rollout");
+
+        drop(m);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase11_kill_switches_kernel_sources_and_cpu_reference_parity() {
+        let _guard = gpu_env_test_guard();
+        assert!(parse_default_true_toggle(None));
+        assert!(parse_default_true_toggle(Some("1")));
+        assert!(!parse_default_true_toggle(Some("0")));
+        assert!(!parse_default_true_toggle(Some("off")));
+
+        set_dflash_draft_graph_override(Some(false));
+        assert!(!dflash_draft_graph_live());
+        set_dflash_draft_graph_override(Some(true));
+        assert!(dflash_draft_graph_live());
+        set_dflash_draft_graph_override(None);
+
+        set_fused_lm_head_b8_override(Some(false));
+        assert!(!fused_lm_head_b8_live());
+        set_fused_lm_head_b8_override(Some(true));
+        assert!(fused_lm_head_b8_live());
+        set_fused_lm_head_b8_override(None);
+
+        set_dflash_fused_post_override(Some(false));
+        assert!(!dflash_fused_post_live());
+        set_dflash_fused_post_override(Some(true));
+        assert!(dflash_fused_post_live());
+        set_dflash_fused_post_override(None);
+
+        let cuda_src = include_str!("gpu_stream.rs");
+        assert!(cuda_src.contains("q4_lm_head_q6_k_argmax_b8"));
+        assert!(cuda_src.contains("dflash_post_conv_res_add_prenorm_q8_1_k"));
+        assert!(cuda_src.contains("constexpr int KP = (BN <= 8) ? 2 : 1;"));
+        assert!(cuda_src.contains("(non_causal_end < 0) ? (eff_pos0 - non_causal_end)"));
+        assert!(cuda_src.contains("non_causal_end == 0 && eff_ta != 0ULL"));
+
+        for pos0 in [0i32, 19, 127, 255, 1024, 1980] {
+            for b_cnt in [2i32, 4, 8] {
+                let nce = -b_cnt;
+                let end_pos = if nce > 0 { nce } else if nce < 0 { pos0 - nce } else { pos0 + 1 };
+                assert_eq!(end_pos, pos0 + b_cnt);
+            }
+        }
+
+        let d = 64usize;
+        let gs = 16usize;
+        let n_groups = d / gs;
+        let b_cnt = 8usize;
+        let eps = 1e-5f32;
+        let block_out: Vec<f32> = (0..b_cnt * d).map(|i| ((i * 17 + 3) % 97) as f32 * 0.03 - 1.4).collect();
+        let inp_init: Vec<f32> = (0..b_cnt * d).map(|i| ((i * 23 + 11) % 89) as f32 * 0.02 - 0.9).collect();
+        let conv_dyn: Vec<f32> = (0..b_cnt * 4 * n_groups).map(|i| ((i * 7 + 5) % 41) as f32 * 0.01 - 0.2).collect();
+        let conv_base: Vec<f32> = (0..4 * d).map(|i| ((i * 13 + 9) % 53) as f32 * 0.02 + 0.5).collect();
+        let norm_w: Vec<f32> = (0..d).map(|i| 0.8 + (i as f32) * 0.005).collect();
+
+        let mut inp_ref = inp_init.clone();
+        let mut norm_ref = vec![0.0f32; b_cnt * d];
+        for t in 0..b_cnt {
+            for c in 0..d {
+                let g = c / gs;
+                let dyn_off = ((t * 2 + 1) * 2) * n_groups + g;
+                let w0 = conv_dyn[dyn_off] + conv_base[2 * d + c];
+                let w1 = conv_dyn[dyn_off + n_groups] + conv_base[3 * d + c];
+                let h0 = block_out[t * d + c];
+                let h1 = if t > 0 { block_out[(t - 1) * d + c] } else { 0.0 };
+                inp_ref[t * d + c] += w0 * h0 + w1 * h1;
+            }
+            let ss: f32 = inp_ref[t * d..(t + 1) * d].iter().map(|v| v * v).sum();
+            let sc = 1.0 / ((ss / d as f32) + eps).sqrt();
+            for c in 0..d {
+                norm_ref[t * d + c] = inp_ref[t * d + c] * sc * norm_w[c];
+            }
+        }
+
+        let mut inp_fused = inp_init.clone();
+        let mut norm_fused = vec![0.0f32; b_cnt * d];
+        for t in (0..b_cnt).rev() {
+            let dyn_base = ((t * 2 + 1) * 2) * n_groups;
+            let mut ss = 0.0f32;
+            for c in 0..d {
+                let g = c / gs;
+                let w0 = conv_dyn[dyn_base + g] + conv_base[2 * d + c];
+                let w1 = conv_dyn[dyn_base + n_groups + g] + conv_base[3 * d + c];
+                let h0 = block_out[t * d + c];
+                let h1 = if t > 0 { block_out[(t - 1) * d + c] } else { 0.0 };
+                let v = w0 * h0 + w1 * h1;
+                let u = inp_fused[t * d + c] + v;
+                inp_fused[t * d + c] = u;
+                ss += u * u;
+            }
+            let sc = 1.0 / ((ss / d as f32) + eps).sqrt();
+            for c in 0..d {
+                norm_fused[t * d + c] = inp_fused[t * d + c] * sc * norm_w[c];
+            }
+        }
+        assert_eq!(inp_fused, inp_ref);
+        assert_eq!(norm_fused, norm_ref);
+
+        // Also verify fused Q6_K LM-head top-1 reduction tie-breaking parity against CPU Stage-1+Stage-2:
+        let rows = 580usize;
+        let b_test = 4usize;
+        let n_blocks = 256usize;
+        let logit_scale = 0.85f32;
+        let softcap = 30.0f32;
+        let mut raw_logits = vec![0.0f32; b_test * rows];
+        for b in 0..b_test {
+            for r in 0..rows {
+                raw_logits[b * rows + r] = (((b * 131 + r * 37 + 19) % 211) as f32 - 105.0) * 0.15;
+            }
+        }
+        // Inject an exact tie across different CTAs / warps to test `ov == bv && oi < bi`:
+        raw_logits[1 * rows + 17] = 42.0;
+        raw_logits[1 * rows + 337] = 42.0;
+
+        let apply_sc = |mut v: f32| -> f32 {
+            if logit_scale != 1.0 { v *= logit_scale; }
+            if softcap > 0.0 { v = softcap * (v / softcap).tanh(); }
+            v
+        };
+
+        let mut winners_ref = vec![0u32; b_test];
+        for b in 0..b_test {
+            let mut bv = -1e30f32;
+            let mut bi = 0u32;
+            for r in 0..rows {
+                let v = apply_sc(raw_logits[b * rows + r]);
+                if v > bv || (v == bv && (r as u32) < bi) {
+                    bv = v;
+                    bi = r as u32;
+                }
+            }
+            winners_ref[b] = bi;
+        }
+
+        // Simulate `q4_lm_head_q6_k_argmax_b8` CTA tiling (`m0 = blk * 16; m0 < rows; m0 += 256 * 16`, 8 warps x RG=2):
+        let mut part_v = vec![-1e30f32; b_test * n_blocks];
+        let mut part_i = vec![0u32; b_test * n_blocks];
+        for blk in 0..n_blocks {
+            let mut warp_bv = [[-1e30f32; 8]; 4];
+            let mut warp_bi = [[0u32; 8]; 4];
+            let mut m0 = blk * 16;
+            while m0 < rows {
+                for wid in 0..8usize {
+                    for g in 0..2usize {
+                        let r = m0 + wid * 2 + g;
+                        if r < rows {
+                            for t in 0..b_test {
+                                let sv = apply_sc(raw_logits[t * rows + r]);
+                                let ur = r as u32;
+                                if sv > warp_bv[t][wid] || (sv == warp_bv[t][wid] && ur < warp_bi[t][wid]) {
+                                    warp_bv[t][wid] = sv;
+                                    warp_bi[t][wid] = ur;
+                                }
+                            }
+                        }
+                    }
+                }
+                m0 += n_blocks * 16;
+            }
+            for t in 0..b_test {
+                let mut bv = -1e30f32;
+                let mut bi = 0u32;
+                for wid in 0..8usize {
+                    let ov = warp_bv[t][wid];
+                    let oi = warp_bi[t][wid];
+                    if ov > bv || (ov == bv && oi < bi) {
+                        bv = ov;
+                        bi = oi;
+                    }
+                }
+                part_v[t * n_blocks + blk] = bv;
+                part_i[t * n_blocks + blk] = bi;
+            }
+        }
+        let mut winners_fused = vec![0u32; b_test];
+        for t in 0..b_test {
+            let mut bv = -1e30f32;
+            let mut bi = 0u32;
+            for blk in 0..n_blocks {
+                let ov = part_v[t * n_blocks + blk];
+                let oi = part_i[t * n_blocks + blk];
+                if ov > bv || (ov == bv && oi < bi) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            winners_fused[t] = bi;
+        }
+        assert_eq!(winners_fused, winners_ref);
+        assert_eq!(winners_fused[1], 17);
+    }
+
+    #[test]
+    fn phase11_long_cols_b1_vs_b8_splitk_and_dflash_draft_graph_parity_if_gpu() {
+        use crate::gguf::{GgufBuilder, GgufValue};
+        use crate::hybrid::{BackendChoice, DeviceSpec, HybridEngine, MultiGpuMode};
+        use crate::model::{LoadOptions, Model};
+        use crate::quant::{quantize_f32_to_q4_k, GgmlType};
+
+        let _guard = gpu_env_test_guard();
+        let probe_eng = HybridEngine::init(BackendChoice::Auto, None, 2, None);
+        if probe_eng.gpu.as_ref().and_then(|g| g.as_stream_device()).is_none() {
+            return;
+        }
+        drop(probe_eng);
+
+        let embd = 1024usize;
+        let ff = 2048usize;
+        let n_heads = 8usize;
+        let n_kv = 2usize;
+        let hd = 128usize;
+        let q_dim = n_heads * hd;
+        let kv_dim = n_kv * hd;
+        let v_sz = 640usize;
+
+        let mk_f32 = |n: usize, seed: usize, scale: f32| -> Vec<f32> {
+            (0..n).map(|i| (((i * 19 + seed * 31 + 5) % 101) as f32 - 50.0) * scale).collect()
+        };
+        let mk_q4k = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+            let f = mk_f32(rows * cols, seed, 0.006);
+            let mut q = Vec::new();
+            quantize_f32_to_q4_k(&f, &mut q);
+            q
+        };
+        let mk_q6k = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+            let nb = cols / 256;
+            let mut out = vec![0u8; rows * nb * 210];
+            let d_bits = crate::quant::f32_to_f16(0.012);
+            for r in 0..rows {
+                for b in 0..nb {
+                    let off = (r * nb + b) * 210;
+                    for i in 0..128 {
+                        let lo = ((r * 7 + b * 11 + i * 3 + seed) % 16) as u8;
+                        let hi = ((r * 5 + b * 13 + i * 7 + seed) % 16) as u8;
+                        out[off + i] = lo | (hi << 4);
+                    }
+                    for i in 0..64 {
+                        out[off + 128 + i] = ((r * 3 + b * 17 + i * 5 + seed) & 0xff) as u8;
+                    }
+                    for i in 0..16 {
+                        out[off + 192 + i] = ((((r + b + i + seed) % 9) as i32 - 4) as i8) as u8;
+                    }
+                    out[off + 208] = d_bits as u8;
+                    out[off + 209] = (d_bits >> 8) as u8;
+                }
+            }
+            out
+        };
+
+        let toks: Vec<GgufValue> = (0..v_sz).map(|i| GgufValue::Str(format!("t{i}"))).collect();
+        let ones_d = vec![1.0f32; embd];
+        let ones_hd = vec![1.0f32; hd];
+        let mut tb = GgufBuilder::new()
+            .kv_str("general.architecture", "muse-glimmer")
+            .kv_str("general.name", "mini-muse-phase11")
+            .kv_u32("muse-glimmer.embedding_length", embd as u32)
+            .kv_u32("muse-glimmer.block_count", 2)
+            .kv_u32("muse-glimmer.feed_forward_length", ff as u32)
+            .kv_u32("muse-glimmer.attention.head_count", n_heads as u32)
+            .kv_u32("muse-glimmer.attention.head_count_kv", n_kv as u32)
+            .kv_u32("muse-glimmer.attention.key_length", hd as u32)
+            .kv_u32("muse-glimmer.rope.dimension_count", hd as u32)
+            .kv_f32("muse-glimmer.rope.freq_base", 500000.0)
+            .kv_f32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5)
+            .kv_str("tokenizer.ggml.model", "gpt2")
+            .kv_arr("tokenizer.ggml.tokens", toks.clone())
+            .kv_u32("tokenizer.ggml.eos_token_id", 2)
+            .tensor_f32("token_embd.weight", vec![embd, v_sz], &mk_f32(v_sz * embd, 1, 0.01))
+            .tensor_raw("output.weight", vec![embd, v_sz], GgmlType::Q6K, mk_q6k(v_sz, embd, 2))
+            .tensor_f32("output_norm.weight", vec![embd], &ones_d);
+        for l in 0..2usize {
+            let p = format!("blk.{l}");
+            let s = 30 + l * 17;
+            tb = tb
+                .tensor_f32(&format!("{p}.attn_norm.weight"), vec![embd], &ones_d)
+                .tensor_raw(&format!("{p}.attn_q.weight"), vec![embd, q_dim], GgmlType::Q4K, mk_q4k(q_dim, embd, s + 1))
+                .tensor_raw(&format!("{p}.attn_gate.weight"), vec![embd, q_dim], GgmlType::Q4K, mk_q4k(q_dim, embd, s + 2))
+                .tensor_raw(&format!("{p}.attn_k.weight"), vec![embd, kv_dim], GgmlType::Q4K, mk_q4k(kv_dim, embd, s + 3))
+                .tensor_raw(&format!("{p}.attn_v.weight"), vec![embd, kv_dim], GgmlType::Q6K, mk_q6k(kv_dim, embd, s + 4))
+                .tensor_f32(&format!("{p}.attn_q_norm.weight"), vec![hd], &ones_hd)
+                .tensor_f32(&format!("{p}.attn_k_norm.weight"), vec![hd], &ones_hd)
+                .tensor_raw(&format!("{p}.attn_output.weight"), vec![q_dim, embd], GgmlType::Q4K, mk_q4k(embd, q_dim, s + 5))
+                .tensor_f32(&format!("{p}.attn_post_norm.weight"), vec![embd], &ones_d)
+                .tensor_f32(&format!("{p}.ffn_norm.weight"), vec![embd], &ones_d)
+                .tensor_raw(&format!("{p}.ffn_gate.weight"), vec![embd, ff], GgmlType::Q4K, mk_q4k(ff, embd, s + 6))
+                .tensor_raw(&format!("{p}.ffn_up.weight"), vec![embd, ff], GgmlType::Q4K, mk_q4k(ff, embd, s + 7))
+                .tensor_raw(&format!("{p}.ffn_down.weight"), vec![ff, embd], GgmlType::Q6K, mk_q6k(embd, ff, s + 8))
+                .tensor_f32(&format!("{p}.ffn_post_norm.weight"), vec![embd], &ones_d);
+        }
+
+        let conv_rows = 2 * 2 * (embd / 16);
+        let mut conv_base = vec![0.0f32; embd * 2 * 2];
+        for side in 0..2 {
+            for c in 0..embd {
+                conv_base[(side * 2) * embd + c] = 1.0;
+                conv_base[(side * 2 + 1) * embd + c] = 0.05;
+            }
+        }
+        let mut db = GgufBuilder::new()
+            .kv_str("general.architecture", "dflash")
+            .kv_str("general.name", "mini-dflash2-phase11")
+            .kv_u32("dflash.block_count", 2)
+            .kv_u32("dflash.embedding_length", embd as u32)
+            .kv_u32("dflash.feed_forward_length", ff as u32)
+            .kv_u32("dflash.attention.head_count", 8)
+            .kv_u32("dflash.attention.head_count_kv", 4)
+            .kv_u32("dflash.attention.key_length", hd as u32)
+            .kv_f32("dflash.rope.freq_base", 500000.0)
+            .kv_f32("dflash.attention.layer_norm_rms_epsilon", 1e-5)
+            .kv_u32("dflash.block_size", 16)
+            .kv_u32("dflash.conv_kernel_size", 2)
+            .kv_u32("dflash.conv_group_size", 16)
+            .kv_u32("dflash.selector_rank", 16)
+            .kv_u32("dflash.selector_top_k", 4)
+            .kv_u32("dflash.attention.sliding_window", 256)
+            .kv_u32("dflash.attention.causal", 0)
+            .kv_arr("dflash.target_layers", vec![GgufValue::I32(0), GgufValue::I32(1)])
+            .kv_u32("tokenizer.ggml.mask_token_id", 3)
+            .kv_str("tokenizer.ggml.model", "gpt2")
+            .kv_arr("tokenizer.ggml.tokens", toks)
+            .tensor_raw("fc.weight", vec![2 * embd, embd], GgmlType::Q4K, mk_q4k(embd, 2 * embd, 91))
+            .tensor_f32("enc.output_norm.weight", vec![embd], &ones_d)
+            .tensor_f32("output_norm.weight", vec![embd], &ones_d)
+            .tensor_f32("selector_hidden.weight", vec![embd, 16], &mk_f32(embd * 16, 92, 0.01))
+            .tensor_f32("selector_predecessor.weight", vec![16, v_sz], &mk_f32(16 * v_sz, 93, 0.02))
+            .tensor_f32("selector_successor.weight", vec![16, v_sz], &mk_f32(16 * v_sz, 94, 0.02));
+        for l in 0..2usize {
+            let p = format!("blk.{l}");
+            let s = 110 + l * 13;
+            db = db
+                .tensor_f32(&format!("{p}.attn_norm.weight"), vec![embd], &ones_d)
+                .tensor_f32(&format!("{p}.attn_conv_proj.weight"), vec![embd, conv_rows], &mk_f32(embd * conv_rows, s, 0.01))
+                .tensor_f32(&format!("{p}.attn_conv_base"), vec![embd, 2, 2], &conv_base)
+                .tensor_raw(&format!("{p}.attn_q.weight"), vec![embd, 8 * hd], GgmlType::Q4K, mk_q4k(8 * hd, embd, s + 1))
+                .tensor_raw(&format!("{p}.attn_k.weight"), vec![embd, 4 * hd], GgmlType::Q4K, mk_q4k(4 * hd, embd, s + 2))
+                .tensor_raw(&format!("{p}.attn_v.weight"), vec![embd, 4 * hd], GgmlType::Q4K, mk_q4k(4 * hd, embd, s + 3))
+                .tensor_f32(&format!("{p}.attn_q_norm.weight"), vec![hd], &ones_hd)
+                .tensor_f32(&format!("{p}.attn_k_norm.weight"), vec![hd], &ones_hd)
+                .tensor_raw(&format!("{p}.attn_output.weight"), vec![8 * hd, embd], GgmlType::Q4K, mk_q4k(embd, 8 * hd, s + 4))
+                .tensor_f32(&format!("{p}.ffn_norm.weight"), vec![embd], &ones_d)
+                .tensor_f32(&format!("{p}.ffn_conv_proj.weight"), vec![embd, conv_rows], &mk_f32(embd * conv_rows, s + 9, 0.01))
+                .tensor_f32(&format!("{p}.ffn_conv_base"), vec![embd, 2, 2], &conv_base)
+                .tensor_raw(&format!("{p}.ffn_gate.weight"), vec![embd, ff], GgmlType::Q4K, mk_q4k(ff, embd, s + 5))
+                .tensor_raw(&format!("{p}.ffn_up.weight"), vec![embd, ff], GgmlType::Q4K, mk_q4k(ff, embd, s + 6))
+                .tensor_raw(&format!("{p}.ffn_down.weight"), vec![ff, embd], GgmlType::Q4K, mk_q4k(embd, ff, s + 7));
+        }
+
+        let dir = std::env::temp_dir().join(format!("ferrum_tp2_p11_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let t_path = dir.join("target_p11.gguf");
+        let d_path = dir.join("draft_p11.gguf");
+        std::fs::write(&t_path, tb.build()).unwrap();
+        std::fs::write(&d_path, db.build()).unwrap();
+
+        let eng = HybridEngine::init_multi(
+            BackendChoice::Auto,
+            DeviceSpec::Pair(0, 0),
+            MultiGpuMode::Tp,
+            None,
+            2,
+            None,
+        );
+        let mut opts = LoadOptions::default();
+        opts.n_slots = 1;
+        opts.n_ctx = 512;
+        opts.unified_kv = true;
+        opts.draft_model_path = Some(d_path);
+        let m = Model::load(&t_path, eng, opts, None).unwrap();
+
+        let prompt: Vec<u32> = (0..122).map(|i| ((i * 11 + 5) % (v_sz - 6)) as u32 + 4).collect();
+        let run_cfg = |draft_graph: bool, fused_lm: bool, fused_post: bool| -> Vec<u32> {
+            set_b1_dp4a_parity_mode_override(None);
+            set_dflash_tp2_graph_override(Some(draft_graph));
+            set_dflash_draft_graph_override(Some(draft_graph));
+            set_fused_lm_head_b8_override(Some(fused_lm));
+            set_dflash_fused_post_override(Some(fused_post));
+            let mut pool = m.new_kv_pool();
+            let (sid, reused, _) = pool.acquire_slot(&prompt).unwrap();
+            m.notify_slot_acquired(sid, reused);
+            let (f0, _, _) = m.eval_tokens_prefill_with_params(&mut pool.slots[sid], &prompt, None, false, false);
+            let mut cur = f0.unwrap();
+            let mut out = vec![cur];
+            let mut sampler = crate::sampler::Sampler::new(7);
+            let mut sp = crate::sampler::SamplingParams::default();
+            sp.temperature = 0.0;
+            sp.spec_n_max_override = Some(7);
+            sp.spec_p_min_override = Some(0.50);
+            while out.len() < 24 {
+                let (_dp, _da, toks) = m
+                    .gpu_dflash_step_with_sampler(&mut pool.slots[sid], cur, 7, &mut sampler, &prompt, &sp)
+                    .unwrap();
+                for &t in &toks {
+                    out.push(t);
+                    cur = t;
+                    if out.len() >= 24 {
+                        break;
+                    }
+                }
+            }
+            out
+        };
+
+        let p11_all_on = run_cfg(true, true, true);
+        let p11_all_off = run_cfg(false, false, false);
+        assert_eq!(p11_all_on, p11_all_off, "Phase-11 all-on must match all-off eager bit-for-bit!");
+
+        set_dflash_draft_graph_override(None);
+        set_fused_lm_head_b8_override(None);
+        set_dflash_fused_post_override(None);
+        set_dflash_tp2_graph_override(None);
+
+        let mut p_b1 = m.new_kv_pool();
+        let (sb, rb, _) = p_b1.acquire_slot(&prompt).unwrap();
+        m.notify_slot_acquired(sb, rb);
+        let (fb0, _, _) = m.eval_tokens_prefill_with_params(&mut p_b1.slots[sb], &prompt, None, false, false);
+        let mut b1_toks = vec![fb0.unwrap()];
+        let mut cb = b1_toks[0];
+        while b1_toks.len() < 24 {
+            let (nx, _) = m.eval_single_argmax(&mut p_b1.slots[sb], cb);
+            cb = nx.unwrap();
+            b1_toks.push(cb);
+        }
+        assert_eq!(b1_toks, p11_all_on, "Phase-11 b=1 dense rollout across Split-K boundary must match n_max=7 bit-for-bit!");
 
         drop(m);
         let _ = std::fs::remove_dir_all(&dir);
