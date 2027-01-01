@@ -114,9 +114,42 @@ pub fn parse_tp_flag_ar_max_b(raw: Option<&str>) -> usize {
 /// against GPU parity tests that read those toggles live: a mid-test flip
 /// changes AR/MoE paths under a running model and produced NaN logits in
 /// `v0251_qwen4_final_x_and_lora_train_gpu_dual_parity` under parallel runs.
-pub(crate) fn gpu_env_test_guard() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) struct GpuEnvTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    saved: Vec<(&'static str, Option<String>)>,
+}
+
+impl Drop for GpuEnvTestGuard {
+    fn drop(&mut self) {
+        // Restore env exactly: leaked toggles (FERRUM_TP_AR=fp32 etc.)
+        // poisoned later tests in serial runs (v022 FAILED, v030 AV).
+        for (key, val) in self.saved.drain(..) {
+            match val {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+pub(crate) fn gpu_env_test_guard() -> GpuEnvTestGuard {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    const KEYS: &[&str] = &[
+        "FERRUM_TP_AR",
+        "FERRUM_TP_MOE",
+        "FERRUM_MTP_ALLOW_D3",
+        "FERRUM_MTP_D3_MARGIN",
+        "FERRUM_MTP_D2_MARGIN",
+        "FERRUM_AUTO_MTP_TRAIN_SWA",
+        "FERRUM_TP_FLAG_AR_MAX_B",
+        "FERRUM_FUSED_FFN_B4_B16",
+        "FERRUM_FFN_FUSED_B4_B16",
+    ];
+    GpuEnvTestGuard {
+        _lock: lock,
+        saved: KEYS.iter().map(|k| (*k, std::env::var(k).ok())).collect(),
+    }
 }
 
 pub fn tp_flag_ar_max_b_live() -> usize {
