@@ -1049,7 +1049,14 @@ pub fn serve(state: Arc<ServerState>, host: &str, port: u16) -> Result<(), Strin
         st_reap.maybe_reap_idle_burst_slots();
     });
     if state.model.opts.auto_mtp && state.model.cfg.n_experts == 0 {
-        spawn_auto_mtp_daemon(Arc::clone(&state));
+        if state.model.has_gpu_dflash() {
+            auto_mtp_set_status(&state, |st| {
+                st.enabled = false;
+                st.phase = "dflash2_active".to_string();
+            });
+        } else {
+            spawn_auto_mtp_daemon(Arc::clone(&state));
+        }
     }
     for h in handles { let _ = h.join(); }
     Ok(())
@@ -1135,6 +1142,15 @@ fn run_live_promotion_gate(
         None => state.model.clear_dense_auto_mtp(),
     };
 
+    struct GateBenchGuard<'a>(&'a crate::model::Model);
+    impl<'a> Drop for GateBenchGuard<'a> {
+        fn drop(&mut self) {
+            self.0.set_gate_bench_active(false);
+        }
+    }
+    state.model.set_gate_bench_active(true);
+    let _gate_guard = GateBenchGuard(&state.model);
+
     auto_mtp_set_status(state, |st| {
         st.phase = "gate_bench".to_string();
         st.candidate_path = candidate.display().to_string();
@@ -1154,12 +1170,17 @@ fn run_live_promotion_gate(
         rollback(state);
     }
     let reset_gate_caches = |state: &Arc<ServerState>| {
+        let mut reset_ids = Vec::new();
         if let Ok(mut pool) = state.kv_pool.lock() {
             for sl in &mut pool.slots {
                 if !sl.busy {
                     sl.reset();
+                    reset_ids.push(sl.id);
                 }
             }
+        }
+        for sid in reset_ids {
+            state.model.clear_auto_mtp_slot(sid);
         }
         state.model.reset_auto_mtp_capture_state();
     };

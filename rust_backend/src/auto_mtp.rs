@@ -959,7 +959,8 @@ fn hash_ngram(toks: &[u32], ord: usize) -> u64 {
 
 pub struct SuffixCoopDrafter {
     slots: Arc<Mutex<BTreeMap<usize, SuffixSlot>>>,
-    tx: Mutex<Option<mpsc::Sender<(usize, Vec<u32>)>>>,
+    epochs: Arc<Mutex<BTreeMap<usize, u64>>>,
+    tx: Mutex<Option<mpsc::Sender<(usize, u64, Vec<u32>)>>>,
 }
 
 impl Default for SuffixCoopDrafter {
@@ -971,13 +972,31 @@ impl Default for SuffixCoopDrafter {
 impl SuffixCoopDrafter {
     pub fn new() -> Self {
         let slots: Arc<Mutex<BTreeMap<usize, SuffixSlot>>> = Arc::new(Mutex::new(BTreeMap::new()));
-        let (tx, rx) = mpsc::channel::<(usize, Vec<u32>)>();
+        let epochs: Arc<Mutex<BTreeMap<usize, u64>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let (tx, rx) = mpsc::channel::<(usize, u64, Vec<u32>)>();
         let slots_bg = Arc::clone(&slots);
+        let epochs_bg = Arc::clone(&epochs);
         let _ = thread::Builder::new()
             .name("ferrum-suffix-coop".to_string())
             .spawn(move || {
-                while let Ok((sid, toks)) = rx.recv() {
+                while let Ok((sid, ep, toks)) = rx.recv() {
+                    let cur_ep = epochs_bg
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&sid).copied())
+                        .unwrap_or(0);
+                    if cur_ep != ep {
+                        continue;
+                    }
                     if let Ok(mut map) = slots_bg.lock() {
+                        let cur_ep2 = epochs_bg
+                            .lock()
+                            .ok()
+                            .and_then(|m| m.get(&sid).copied())
+                            .unwrap_or(0);
+                        if cur_ep2 != ep {
+                            continue;
+                        }
                         let st = map.entry(sid).or_insert_with(SuffixSlot::new);
                         st.ingest(&toks);
                         let tail_start = toks.len().saturating_sub(16);
@@ -987,6 +1006,7 @@ impl SuffixCoopDrafter {
             });
         Self {
             slots,
+            epochs,
             tx: Mutex::new(Some(tx)),
         }
     }
@@ -1015,15 +1035,25 @@ impl SuffixCoopDrafter {
     }
 
     pub fn schedule_async_prefetch(&self, slot_id: usize, context_tokens: Vec<u32>) {
+        let ep = self
+            .epochs
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&slot_id).copied())
+            .unwrap_or(0);
         if let Ok(g) = self.tx.lock() {
             if let Some(ref tx) = *g {
-                let _ = tx.send((slot_id, context_tokens));
+                let _ = tx.send((slot_id, ep, context_tokens));
             }
         }
     }
 
     #[allow(dead_code)]
     pub fn clear_slot(&self, slot_id: usize) {
+        if let Ok(mut em) = self.epochs.lock() {
+            let e = em.entry(slot_id).or_insert(0);
+            *e = e.wrapping_add(1);
+        }
         if let Ok(mut map) = self.slots.lock() {
             map.remove(&slot_id);
         }

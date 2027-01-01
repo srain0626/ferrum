@@ -170,9 +170,12 @@ pub struct LoadOptions {
     pub auto_mtp_dir: Option<std::path::PathBuf>,
     pub auto_mtp_ring_mb: Option<usize>,
     pub spec_type: SpecType,
+    pub spec_type_explicit: bool,
     pub spec_draft_n_max: usize,
+    pub spec_n_max_explicit: bool,
     pub spec_draft_p_min: f32,
     pub spec_ngram_fallback: bool,
+    pub auto_discover_dflash: bool,
     pub draft_model_path: Option<std::path::PathBuf>,
     pub mtp_patch_path: Option<std::path::PathBuf>,
     pub lora_adapters: Vec<crate::lora::LoraSpec>,
@@ -199,9 +202,12 @@ impl Default for LoadOptions {
             auto_mtp_dir: None,
             auto_mtp_ring_mb: None,
             spec_type: SpecType::None,
+            spec_type_explicit: false,
             spec_draft_n_max: 0,
+            spec_n_max_explicit: false,
             spec_draft_p_min: 0.5,
             spec_ngram_fallback: false,
+            auto_discover_dflash: false,
             draft_model_path: None,
             mtp_patch_path: None,
             lora_adapters: Vec::new(),
@@ -1000,6 +1006,7 @@ pub struct Model {
     /// rank0/single, rank1) registered when no GPU sidecar owns the tap
     /// registration, so capture works before any sidecar is promoted.
     auto_mtp_capture_bufs: std::sync::Mutex<Option<(usize, usize)>>,
+    gate_bench_active: std::sync::atomic::AtomicBool,
     dual_step_mu: std::sync::Mutex<()>,
     ram_cache: std::sync::Mutex<Option<crate::ram_cache::RamKvCache>>,
     pub flywheel: std::sync::OnceLock<Arc<crate::flywheel::FlywheelCollector>>,
@@ -1163,12 +1170,8 @@ impl Model {
             }
         }
         if auto_mtp_sidecar_to_mount.is_some() {
-            if opts.spec_type == SpecType::None {
-                opts.spec_type = SpecType::DraftMtp;
-            }
-            if opts.spec_draft_n_max == 0 {
-                opts.spec_draft_n_max = 2;
-            }
+            // Defer SpecType::DraftMtp / spec_draft_n_max assignment until after DFlash2
+            // draft discovery & build so a co-present DFlash2 GGUF takes precedence.
         }
         if let Some(ref pp) = patch_to_apply {
             let n = gguf_raw.overlay_patch(pp)?;
@@ -1179,6 +1182,18 @@ impl Model {
         }
         let tok = Tokenizer::from_gguf(&gguf_raw);
         let cfg = ModelConfig::from_gguf(&gguf_raw, tok.vocab_size());
+        if opts.draft_model_path.is_none()
+            && (opts.auto_discover_dflash || opts.spec_type == SpecType::DraftDFlash)
+            && !(opts.spec_type_explicit && opts.spec_type != SpecType::DraftDFlash)
+        {
+            if let Some(df_path) = Self::discover_dflash_draft_gguf(&model_path_buf, Some(cfg.n_embd)) {
+                eprintln!(
+                    "ferrum-dflash2: auto-discovered draft model {}",
+                    df_path.display()
+                );
+                opts.draft_model_path = Some(df_path);
+            }
+        }
         let vocab_lang = crate::lang_guard::VocabLangTable::build(&tok, cfg.vocab_size);
         if opts.output_lang == "off" {
             if let Ok(ol) = std::env::var("FERRUM_OUTPUT_LANG") {
@@ -1473,12 +1488,16 @@ impl Model {
         }
 
         let mut opts = opts;
-        if opts.draft_model_path.is_some() {
-            if opts.spec_type == SpecType::None {
+        let default_dflash_n_max = if cfg.n_experts > 0 { 7 } else { 15 };
+        if let Some(ref draft_path) = opts.draft_model_path {
+            let draft_is_dflash = Self::is_dflash_draft_gguf_for(draft_path, Some(cfg.n_embd));
+            if opts.spec_type == SpecType::None
+                || (!opts.spec_type_explicit && draft_is_dflash)
+            {
                 opts.spec_type = SpecType::DraftDFlash;
             }
-            if opts.spec_draft_n_max == 0 {
-                opts.spec_draft_n_max = 15;
+            if opts.spec_type == SpecType::DraftDFlash && !opts.spec_n_max_explicit && opts.spec_draft_n_max == 0 {
+                opts.spec_draft_n_max = default_dflash_n_max;
             }
         }
         let mut dflash: Option<DFlash2Engine> = None;
@@ -1533,6 +1552,30 @@ impl Model {
                 }
             }
         }
+        if let Some(ref df) = dflash {
+            if !opts.spec_n_max_explicit && opts.spec_draft_n_max == 0 {
+                opts.spec_draft_n_max = default_dflash_n_max;
+            }
+            if auto_mtp_sidecar_to_mount.is_some() || opts.auto_mtp {
+                eprintln!(
+                    "ferrum-dflash2: active (n_max={}, {:.1} MiB VRAM); superseding 1-layer auto-mtp sidecar",
+                    opts.spec_draft_n_max,
+                    df.vram_used_bytes() as f64 / (1024.0 * 1024.0)
+                );
+                auto_mtp_sidecar_to_mount = None;
+            }
+        } else if opts.auto_mtp || auto_mtp_sidecar_to_mount.is_some() {
+            if opts.spec_type == SpecType::None
+                || (!opts.spec_type_explicit && opts.spec_type == SpecType::DraftDFlash)
+            {
+                opts.spec_type = SpecType::DraftMtp;
+            }
+            if !opts.spec_n_max_explicit
+                && (opts.spec_draft_n_max == 0 || opts.spec_draft_n_max == default_dflash_n_max)
+            {
+                opts.spec_draft_n_max = 5;
+            }
+        }
 
         // Release clean read-once GGUF mmap pages for weights already copied to GPU/pinned buffers,
         // then trim the Windows working set and re-warm small hot DFlash2 CPU selector tables.
@@ -1577,6 +1620,7 @@ impl Model {
             suffix_drafter: crate::auto_mtp::SuffixCoopDrafter::new(),
             auto_mtp_capture: std::sync::OnceLock::new(),
             auto_mtp_capture_bufs: std::sync::Mutex::new(None),
+            gate_bench_active: std::sync::atomic::AtomicBool::new(false),
             dual_step_mu: std::sync::Mutex::new(()),
             ram_cache: std::sync::Mutex::new(None),
             flywheel: std::sync::OnceLock::new(),
@@ -1886,11 +1930,123 @@ impl Model {
         true
     }
 
+    pub fn is_dflash_draft_gguf_for(path: &Path, expected_n_embd: Option<usize>) -> bool {
+        let Ok(g) = GgufModelFile::open(path) else {
+            return false;
+        };
+        let is_df = g.get_str("general.architecture").unwrap_or("") == "dflash"
+            || (g.tensors.contains_key("fc.weight")
+                && g.metadata.contains_key("dflash.block_length"));
+        if !is_df {
+            return false;
+        }
+        if let Some(exp_d) = expected_n_embd {
+            if let Some(df_d) = g.get_u32("dflash.embedding_length").map(|u| u as usize) {
+                if df_d != exp_d {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub fn discover_dflash_draft_gguf(
+        model_path: &Path,
+        expected_n_embd: Option<usize>,
+    ) -> Option<std::path::PathBuf> {
+        if let Ok(env_df) = std::env::var("FERRUM_DFLASH_MODEL") {
+            let t = env_df.trim();
+            if matches!(t.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "none") {
+                return None;
+            }
+            if !t.is_empty() {
+                let p = std::path::PathBuf::from(t);
+                if p.is_file() && Self::is_dflash_draft_gguf_for(&p, expected_n_embd) {
+                    return Some(p);
+                }
+            }
+        }
+        let parent = model_path.parent()?;
+        let stem = model_path.file_stem()?.to_str()?;
+        let exact_candidates = [
+            parent.join(format!("dflash-{}.gguf", stem)),
+            parent.join(format!("{}-dflash.gguf", stem)),
+            parent.join(format!("dflash2-{}.gguf", stem)),
+        ];
+        for cand in &exact_candidates {
+            if cand.is_file() && Self::is_dflash_draft_gguf_for(cand, expected_n_embd) {
+                return Some(cand.clone());
+            }
+        }
+        let mut family = stem.to_ascii_lowercase();
+        if family.starts_with("ferrum_df2") || family.starts_with("dflash") {
+            return None;
+        }
+        loop {
+            let mut stripped = false;
+            for suf in &[
+                "-q4_k_m", "-q4_k_s", "-q4_k", "-q5_k_m", "-q5_k", "-q6_k", "-q8_0",
+                "-iq4_xs", "-iq4_nl", "-iq3_s", "-iq3_xxs", "-iq2_xxs", "-ud",
+                "-int4", "-int8", "-bf16", "-f16", "-fp16",
+            ] {
+                if let Some(prefix) = family.strip_suffix(suf) {
+                    if prefix.len() >= 6 {
+                        family = prefix.to_string();
+                        stripped = true;
+                        break;
+                    }
+                }
+            }
+            if !stripped {
+                break;
+            }
+        }
+        if family.len() < 6 {
+            return None;
+        }
+        let mut best: Option<(u64, std::path::PathBuf)> = None;
+        if let Ok(rd) = std::fs::read_dir(parent) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|e| e.to_str()).map(|s| s.eq_ignore_ascii_case("gguf")) != Some(true) {
+                    continue;
+                }
+                let Some(fname) = p.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let fl = fname.to_ascii_lowercase();
+                if !fl.contains("dflash") || !fl.contains(&family) {
+                    continue;
+                }
+                if !Self::is_dflash_draft_gguf_for(&p, expected_n_embd) {
+                    continue;
+                }
+                let len = ent.metadata().map(|m| m.len()).unwrap_or(0);
+                if best.as_ref().map_or(true, |(b_len, _)| len > *b_len) {
+                    best = Some((len, p));
+                }
+            }
+        }
+        best.map(|(_, p)| p)
+    }
+
+    pub fn set_gate_bench_active(&self, active: bool) {
+        self.gate_bench_active
+            .store(active, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_gate_bench_active(&self) -> bool {
+        self.gate_bench_active
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Point the trunk tap registration at the capture buffers, unless a
-    /// GPU sidecar currently owns it (capture then reads the sidecar's
-    /// tap buffer, which holds the same committed rows).
+    /// GPU sidecar or DFlash2 engine currently owns it.
     pub fn register_auto_mtp_capture_taps(&self) {
-        if self.auto_mtp_capture.get().is_none() || self.dense_auto_mtp_vram_bytes() > 0 {
+        if self.dflash.is_some()
+            || self.auto_mtp_capture.get().is_none()
+            || self.dense_auto_mtp_vram_bytes() > 0
+        {
             return;
         }
         let Some((b0, b1)) = *self.auto_mtp_capture_bufs.lock().unwrap() else {
@@ -1947,6 +2103,9 @@ impl Model {
     /// burst/cooldown state. Bursts (not strides) keep the prev-tap chain
     /// intact when `keep_b == 1` in the cold suffix-only state.
     fn auto_mtp_capture_decide(&self, slot_id: usize) -> bool {
+        if self.is_gate_bench_active() || self.dflash.is_some() {
+            return false;
+        }
         let Some(sink) = self.auto_mtp_capture.get() else {
             return false;
         };
@@ -1978,6 +2137,9 @@ impl Model {
     /// Unmount the dense auto-MTP sidecar (rollback to suffix-only
     /// drafting) and hand tap registration back to live capture.
     pub fn clear_dense_auto_mtp(&self) {
+        if self.dflash.is_some() {
+            return;
+        }
         let dual_ctx = self.dual_stream.as_ref().zip(self.stream_gpu_pair());
         let single_ctx = self.gpu_stream.as_ref().zip(self.stream_gpu());
         let _dual_guard = dual_ctx.map(|_| self.dual_step_mu.lock().unwrap());
@@ -2031,6 +2193,9 @@ impl Model {
     /// Mount or atomically replace an `auto_mtp_v1` sidecar on this Dense model without
     /// modifying base weights (`0` bytes altered) and without interrupting serving slots.
     pub fn hot_swap_dense_auto_mtp(&self, sidecar_path: &Path) -> Result<(), String> {
+        if self.dflash.is_some() {
+            return Err("DFlash2 engine active; refusing to overwrite DFlash2 target taps with 1-layer auto-mtp sidecar".to_string());
+        }
         let g_side = Arc::new(GgufModelFile::open(sidecar_path)?);
         let cfg = crate::auto_mtp::AutoMtpConfig::from_base_and_sidecar(&self.cfg, &g_side)?;
         let weights = crate::auto_mtp::AutoMtpWeights::from_gguf(&g_side, &cfg)?;
@@ -2655,6 +2820,7 @@ impl Model {
         // layer-state check below keeps that true even if a future arch is
         // misclassified: any live recurrent state disables RAM capture.
         if self.opts.kv_ram_cache_mb == 0
+            || self.is_gate_bench_active()
             || self.cfg.arch.has_recurrent()
             || slot.layers.iter().any(|l| {
                 !l.ssm_state.is_empty() || !l.conv_state.is_empty() || !l.ple_conv_state.is_empty()
@@ -2707,7 +2873,7 @@ impl Model {
     /// restore it into `slot_id` and return the new reuse length.
     /// RAM-resident usable prefix length for the prompt (0 when disabled).
     pub fn ram_peek_lcp(&self, prompt: &[u32]) -> usize {
-        if self.opts.kv_ram_cache_mb == 0 || self.cfg.arch.has_recurrent() {
+        if self.opts.kv_ram_cache_mb == 0 || self.is_gate_bench_active() || self.cfg.arch.has_recurrent() {
             return 0;
         }
         let guard = self.ram_cache_init();
@@ -2715,7 +2881,7 @@ impl Model {
     }
 
     pub fn ram_try_restore(&self, slot_id: usize, prompt: &[u32], reuse_n: usize) -> Option<usize> {
-        if self.opts.kv_ram_cache_mb == 0 || self.cfg.arch.has_recurrent() {
+        if self.opts.kv_ram_cache_mb == 0 || self.is_gate_bench_active() || self.cfg.arch.has_recurrent() {
             return None;
         }
         let (entry, lcp) = {
@@ -2748,6 +2914,9 @@ impl Model {
     }
 
     pub fn notify_slot_acquired(&self, slot_id: usize, reuse_n: usize) {
+        if reuse_n == 0 {
+            self.clear_auto_mtp_slot(slot_id);
+        }
         if let Some(ppn) = &self.ppn_stream {
             ppn.on_slot_acquired(slot_id, reuse_n);
         } else if let Some(dual) = &self.dual_stream {
@@ -3081,6 +3250,9 @@ impl Model {
     }
 
     pub fn sync_gpu_slot_after_acquire(&self, slot: &Slot, reuse_n: usize) {
+        if reuse_n == 0 {
+            self.clear_auto_mtp_slot(slot.id);
+        }
         if let (Some(ppn), Some(devs)) = (&self.ppn_stream, self.stream_gpu_list()) {
             if reuse_n == 0 {
                 ppn.reset_slot_state(&devs, slot.id);
@@ -6989,7 +7161,7 @@ impl Model {
                         slot.id,
                         pos - 1,
                         &cur_emb,
-                        eff_max.min(2),
+                        eff_max.min(5),
                         |id, out| self.embed_row(id, out),
                     ) {
                         drafts = ds;
@@ -7024,19 +7196,35 @@ impl Model {
                     q_dist: Vec::new(),
                 });
                 let mut d2_opt: Option<u32> = None;
-                let allow_d2 = slot.mtp_accept_ema >= 0.36 && d1_margin >= 1.35;
-                if allow_d2 && drafts.len() >= 2 && eff_max >= 2 {
-                    let d2 = drafts[1];
-                    d2_opt = Some(d2);
+                let chain_cap = if d1_margin < 1.35 || slot.mtp_accept_ema < 0.36 {
+                    1
+                } else if slot.mtp_accept_ema >= 0.62 {
+                    eff_max.min(5)
+                } else if slot.mtp_accept_ema >= 0.50 {
+                    eff_max.min(4)
+                } else if slot.mtp_accept_ema >= 0.42 {
+                    eff_max.min(3)
+                } else {
+                    eff_max.min(2)
+                };
+                for (k, &dk) in drafts.iter().enumerate().take(chain_cap).skip(1) {
+                    let dep = k + 1;
+                    if pos + dep >= slot.n_ctx || 1 + tree_nodes.len() >= MAX_LOGIT_B {
+                        break;
+                    }
+                    if dep == 2 {
+                        d2_opt = Some(dk);
+                    }
+                    let par = tree_nodes.len();
                     tree_nodes.push(crate::gpu_stream::DraftTreeNode {
-                        tok: d2,
-                        parent: 1,
-                        depth: 2,
+                        tok: dk,
+                        parent: par,
+                        depth: dep,
                         is_primary_sample: false,
                         q_dist: Vec::new(),
                     });
                 }
-                if eff_max >= 2 && 1 + tree_nodes.len() < MAX_LOGIT_B {
+                if slot.mtp_accept_ema >= 0.36 && eff_max >= 2 && 1 + tree_nodes.len() < MAX_LOGIT_B {
                     let tail_start = slot.tokens.len().saturating_sub(15);
                     let mut tail = Vec::with_capacity(slot.tokens.len() - tail_start + 1);
                     tail.extend_from_slice(&slot.tokens[tail_start..]);
@@ -7133,7 +7321,11 @@ impl Model {
             let mut tail = Vec::with_capacity(slot.tokens.len() - tail_start + 1);
             tail.extend_from_slice(&slot.tokens[tail_start..]);
             tail.push(cur_tok);
-            let max_cb = eff_max.min(3);
+            let max_cb = if slot.mtp_accept_ema >= 0.36 {
+                eff_max.min(3)
+            } else {
+                1
+            };
             if let Some((ord, br)) = self.suffix_drafter.propose_branch(slot.id, &tail, max_cb) {
                 if ord >= 4 {
                     for (i, &bt) in br.iter().enumerate() {
@@ -7390,7 +7582,13 @@ impl Model {
                 self.embed_row(tok, &mut committed_embs[m * d..(m + 1) * d]);
             }
             let next_pos = pos + keep_b;
-            let amtp_depth = if slot.mtp_accept_ema >= 0.36 {
+            let amtp_depth = if slot.mtp_accept_ema >= 0.62 {
+                eff_max.min(5)
+            } else if slot.mtp_accept_ema >= 0.50 {
+                eff_max.min(4)
+            } else if slot.mtp_accept_ema >= 0.42 {
+                eff_max.min(3)
+            } else if slot.mtp_accept_ema >= 0.36 {
                 eff_max.min(2)
             } else {
                 1
@@ -7450,7 +7648,11 @@ impl Model {
         if let Some(&last_emitted) = out_toks.last() {
             ctx_snap.push(last_emitted);
         }
-        self.suffix_drafter.schedule_async_prefetch(slot.id, ctx_snap);
+        if self.is_gate_bench_active() {
+            self.suffix_drafter.ingest_sync(slot.id, &ctx_snap);
+        } else {
+            self.suffix_drafter.schedule_async_prefetch(slot.id, ctx_snap);
+        }
         Ok((draft_proposed, accepted, out_toks))
     }
 

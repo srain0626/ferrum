@@ -3050,23 +3050,29 @@ impl HybridCpuGpuTrainer {
     }
 
     pub fn set_neg_pool_from_samples(&mut self, samples: &[FrmtSample]) {
-        use std::collections::HashSet;
-        let mut seen = HashSet::new();
-        let mut pool = Vec::new();
-        for s in samples {
-            if (s.target_tok as usize) < self.vocab_size && seen.insert(s.target_tok) {
-                pool.push(s.target_tok);
+        use std::collections::HashMap;
+        let max_neg = std::env::var("FERRUM_AUTO_MTP_NEG_POOL")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v >= 64)
+            .unwrap_or(1024);
+        let tail_start = samples.len().saturating_sub(4096);
+        let mut freq: HashMap<u32, u32> = HashMap::with_capacity(2048);
+        for s in &samples[tail_start..] {
+            if (s.target_tok as usize) < self.vocab_size {
+                *freq.entry(s.target_tok).or_insert(0) += 3;
             }
             for &id in s.top32_ids.iter().take(4) {
-                if (id as usize) < self.vocab_size && seen.insert(id) {
-                    pool.push(id);
+                if (id as usize) < self.vocab_size {
+                    *freq.entry(id).or_insert(0) += 1;
                 }
             }
-            if pool.len() >= 2048 {
-                pool.truncate(2048);
-                break;
-            }
         }
+        let mut ranked: Vec<(u32, u32)> = freq.into_iter().collect();
+        ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(max_neg);
+        let mut pool: Vec<u32> = ranked.into_iter().map(|(id, _)| id).collect();
+        pool.sort_unstable();
         self.neg_pool = pool;
     }
 
@@ -3314,9 +3320,10 @@ impl HybridCpuGpuTrainer {
         self.use_gpu = false;
         self.gpu_adamw = false;
         self.resident_dirty = false;
-        self.clear_dequant_caches();
+        self.trim_dequant_caches();
     }
 
+    #[allow(dead_code)]
     fn clear_dequant_caches(&mut self) {
         self.emb_cache.clear();
         self.emb_cache.shrink_to_fit();
@@ -3326,6 +3333,30 @@ impl HybridCpuGpuTrainer {
         self.out_f32_cache.shrink_to_fit();
     }
 
+    /// Keep bounded hot dequantized row caches (`emb_cache <= 2048`, `out_f16_cache <= 4096`,
+    /// `<= 109 MiB` total at Glimmer `d=6656`) alive across multi-cycle `train_loop` invocations
+    /// so Cycle 2..N hits >95% of `token_embd` / `output.weight` rows without re-dequantizing Q6_K.
+    fn trim_dequant_caches(&mut self) {
+        if self.emb_cache.len() > 2048 {
+            let drop_keys: Vec<u32> = self.emb_cache.keys().copied().take(self.emb_cache.len() - 1536).collect();
+            for k in drop_keys {
+                self.emb_cache.remove(&k);
+            }
+        }
+        if self.out_f16_cache.len() > 4096 {
+            let drop_keys: Vec<u32> = self.out_f16_cache.keys().copied().take(self.out_f16_cache.len() - 3072).collect();
+            for k in drop_keys {
+                self.out_f16_cache.remove(&k);
+            }
+        }
+        if self.out_f32_cache.len() > 4096 {
+            let drop_keys: Vec<u32> = self.out_f32_cache.keys().copied().take(self.out_f32_cache.len() - 3072).collect();
+            for k in drop_keys {
+                self.out_f32_cache.remove(&k);
+            }
+        }
+    }
+
     fn cached_embed_vec(&mut self, tok_id: u32) -> Vec<f32> {
         let d = self.cfg.n_embd;
         if let Some(v) = self.emb_cache.get(&tok_id) {
@@ -3333,7 +3364,7 @@ impl HybridCpuGpuTrainer {
         }
         let mut v = vec![0.0f32; d];
         self.embed_row(tok_id, &mut v);
-        if self.emb_cache.len() < 4096 {
+        if self.emb_cache.len() < 2048 {
             self.emb_cache.insert(tok_id, v.clone());
         }
         v
@@ -4056,7 +4087,7 @@ impl HybridCpuGpuTrainer {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| v > 0)
-            .unwrap_or(16);
+            .unwrap_or(12);
         let max_ctx = self.cfg.sliding_window.saturating_sub(1).min(train_cap);
         if max_ctx == 0 || indices.is_empty() {
             return vec![(Vec::new(), Vec::new()); indices.len()];
@@ -5684,6 +5715,9 @@ impl HybridCpuGpuTrainer {
             return (0.0, vec![vec![0.0f32; d]; nb], 0);
         }
 
+        // Crossover guard (`u_cnt * d <= k.buf_elems * 2`, ~1.96 MiB at Glimmer d=6656):
+        // above ~148 unique rows, uploading a 4..8 MiB pageable `Vec<u16>` via `raw_h2d_async`
+        // twice per step incurs OS page-pinning staging overhead exceeding multi-threaded L3 `mat_fwd_cpu`.
         let want_gpu = self.use_gpu
             && dev.is_some()
             && self
@@ -6441,14 +6475,17 @@ impl HybridCpuGpuTrainer {
         }
         let short_budget = steps <= 32;
         let lr_boost = if short_budget && self.step_count < 32 { 1.45f32 } else { 1.0f32 };
-        // Stage-1 d1 alignment before unrolling depth-2: during the first half of a short
-        // cold-start cycle (`step_count < 16`), skipping noisy depth-2 rollout focuses 100% of
-        // adapter capacity on top-1 depth-1 acceptance while saving ~35% wall time per step!
-        let d1_focus_steps = if short_budget && self.step_count < 16 {
+        // Stage-1 d1 alignment before unrolling depth-2: while student KL is still above 2.5
+        // (or during initial cold-start), focusing half the cycle on depth-1 avoids feeding
+        // unaligned student d1 predictions into depth-2 and keeps step latency flat across cycles.
+        let d1_focus_steps = if short_budget && (self.step_count < 32 || init_kl > 2.5) {
             (steps / 2).max(eff_warmup)
+        } else if short_budget {
+            (steps / 4).max(eff_warmup)
         } else {
             eff_warmup
         };
+        let span_len = 4usize.min(bs).max(1);
         for step in 0..steps {
             if should_yield() {
                 preempted = true;
@@ -6461,8 +6498,14 @@ impl HybridCpuGpuTrainer {
                 lr * lr_boost * (0.25 + 0.375 * (1.0 + (std::f32::consts::PI * p).cos()))
             };
             let step_gamma = if step < d1_focus_steps { 0.0f32 } else { 0.7f32 };
+            // Contiguous mini-span priority tournament sampling (4 spans x 4 consecutive tokens):
+            // 16 independent random indices across a 4,347-sample ring shattered SWA prefix
+            // deduplication (`unique_pidxs = 256` -> 16 GPU prefix chunks/step, +65 ms/step).
+            // Sampling 4 priority-tournament anchor spans of length 4 shares 11/12 prefix positions
+            // within each span, bounding `unique_pidxs <= 60` (`<= 4` GPU prefix chunks) at O(1)
+            // regardless of replay ring size (`79 -> 100,000+`)!
             let mut bidx = Vec::with_capacity(bs);
-            for _ in 0..bs {
+            while bidx.len() < bs {
                 rng ^= rng << 13;
                 rng ^= rng >> 7;
                 rng ^= rng << 17;
@@ -6471,12 +6514,28 @@ impl HybridCpuGpuTrainer {
                 rng ^= rng >> 7;
                 rng ^= rng << 17;
                 let c2 = (rng as usize) % tr_n;
-                let pick = if (rng & 3) != 0 && samples[c2].priority > samples[c1].priority {
+                let anchor = if (rng & 3) != 0 && samples[c2].priority > samples[c1].priority {
                     c2
                 } else {
                     c1
                 };
-                bidx.push(pick);
+                bidx.push(anchor);
+                let base_seq = samples[anchor].seq_id;
+                let base_pos = samples[anchor].pos;
+                for off in 1..span_len {
+                    if bidx.len() >= bs {
+                        break;
+                    }
+                    let nxt = anchor + off;
+                    if nxt < tr_n
+                        && samples[nxt].seq_id == base_seq
+                        && samples[nxt].pos == base_pos.wrapping_add(off as u32)
+                    {
+                        bidx.push(nxt);
+                    } else {
+                        break;
+                    }
+                }
             }
             let (l, _) = self.train_one_step(dev, samples, &bidx, eff_lr, eff_warmup, step_gamma, 1e-4);
             last_kl = l;
@@ -6495,7 +6554,7 @@ impl HybridCpuGpuTrainer {
         let t_eval1 = Instant::now();
         let (val_kl, tau_sim) = self.eval_samples_in_context(dev, samples, val_start, samples.len());
         eval_s += t_eval1.elapsed().as_secs_f64();
-        self.clear_dequant_caches();
+        self.trim_dequant_caches();
         TrainMetrics {
             steps_done,
             initial_kl: init_kl,
@@ -8527,7 +8586,10 @@ mod phase3_tests {
             );
             assert!(m16.val_kl < m16.initial_kl, "16-step Q8+LoRA must reduce val_kl: {} -> {}", m16.initial_kl, m16.val_kl);
             assert!(tr.params_all_finite(dev));
-            assert!(tr.emb_cache.is_empty() && tr.out_f16_cache.is_empty(), "train_loop must release temporary dequant caches on exit");
+            assert!(
+                tr.emb_cache.len() <= 2048 && tr.out_f16_cache.len() <= 4096 && tr.out_f32_cache.len() <= 4096,
+                "train_loop must bound persistent dequant caches"
+            );
             tr.release_gpu(dev);
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -8766,5 +8828,277 @@ mod phase3_tests {
         );
         tr.release_gpu(Some(dev));
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn phase5_large_ring_4347_flat_step_time_regression() {
+        use crate::gguf::{GgufBuilder, GgufValue};
+        use crate::tiered_store::FrmtSample;
+
+        let eng = crate::HybridEngine::init(crate::BackendChoice::Auto, None, 1, None);
+        let Some(dev) = eng.gpu.as_ref().and_then(|g| g.as_stream_device()) else {
+            return;
+        };
+        if dev.free_vram() < 1200 * 1024 * 1024 {
+            return;
+        }
+        // Exact Muse-Glimmer 30B sidecar dimensions (`d=6656, ff=7680, n_heads=52, n_kv=2, hd=128`)
+        // with `vocab=4096` so `neg_pool` (old=2048 vs new=1024) and `out_f16_cache` experience the
+        // exact multi-cycle growth from `ring = 79 -> 4,347` observed on the 2x RTX 2080 Ti lab host!
+        let (d, ff, vocab) = (6656usize, 7680usize, 4096usize);
+        let q6_row_bytes = GgmlType::Q6K.row_bytes(d);
+        let q4_row_bytes = GgmlType::Q4K.row_bytes(d);
+        let mut emb_raw = vec![0u8; vocab * q4_row_bytes];
+        let mut out_raw = vec![0u8; vocab * q6_row_bytes];
+        for (i, b) in emb_raw.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(17)) & 0x3f) as u8;
+        }
+        for (i, b) in out_raw.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(29)) & 0x3f) as u8;
+        }
+        for r in 0..vocab {
+            let e0 = r * q4_row_bytes;
+            for sb in 0..(d / 256) {
+                let o = e0 + sb * 144;
+                emb_raw[o..o + 2].copy_from_slice(&0x2400u16.to_le_bytes());
+                emb_raw[o + 2..o + 4].copy_from_slice(&0x2000u16.to_le_bytes());
+            }
+            let u0 = r * q6_row_bytes;
+            for sb in 0..(d / 256) {
+                let o = u0 + sb * 210 + 208;
+                out_raw[o..o + 2].copy_from_slice(&0x2400u16.to_le_bytes());
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("ferrum_p5_ring4347_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gguf_p = dir.join("glimmer30b_v4096.gguf");
+        let gb = GgufBuilder::new()
+            .kv_str("general.architecture", "muse-glimmer")
+            .kv_u32("muse-glimmer.context_length", 2048)
+            .kv_u32("muse-glimmer.embedding_length", d as u32)
+            .kv_u32("muse-glimmer.block_count", 1)
+            .kv_u32("muse-glimmer.feed_forward_length", ff as u32)
+            .kv_u32("muse-glimmer.attention.head_count", 52)
+            .kv_u32("muse-glimmer.attention.head_count_kv", 2)
+            .kv_u32("muse-glimmer.attention.key_length", 128)
+            .kv_f32("muse-glimmer.logit_scale", 0.25)
+            .kv_str("tokenizer.ggml.model", "gpt2")
+            .kv_arr(
+                "tokenizer.ggml.tokens",
+                (0..vocab).map(|i| GgufValue::Str(format!("v{i}"))).collect(),
+            )
+            .tensor_raw("token_embd.weight", vec![d, vocab], GgmlType::Q4K, emb_raw)
+            .tensor_raw("output.weight", vec![d, vocab], GgmlType::Q6K, out_raw);
+        std::fs::write(&gguf_p, gb.build()).unwrap();
+        let base_gguf = Arc::new(GgufModelFile::open(&gguf_p).unwrap());
+
+        let cfg = AutoMtpConfig {
+            arch: crate::model::ModelArch::MuseGlimmer,
+            base_layers: 52,
+            tap_layers: [2, 26, 51],
+            n_embd: d,
+            n_heads: 52,
+            n_kv_heads: 2,
+            head_dim: 128,
+            ffn_dim: ff,
+            rms_eps: 1e-6,
+            post_norm_eps: 1e-6,
+            embd_norm: false,
+            rope_freq_base: 10000.0,
+            rope_dim: 128,
+            rope_is_norm: false,
+            uses_rope: true,
+            sliding_window: 512,
+            attn_scale: 1.0 / (128.0f32).sqrt(),
+            ffn_use_gelu: false,
+            v_unit_norm: false,
+            embd_scale: 1.0,
+            logit_scale: 0.25,
+            final_logit_softcap: 0.0,
+        };
+        let (r_eh, r_lo, kv_dim) = (56usize, 28usize, 256usize);
+        let mut params = vec![
+            ParamOptBuf::new("tap_norms", true, 3 * d, 1, vec![1.0f32; 3 * d]),
+            ParamOptBuf::new("enorm", true, d, 1, vec![1.0f32; d]),
+            ParamOptBuf::placeholder("eh_proj", true),
+            ParamOptBuf::new("attn_norm", false, d, 1, vec![1.0f32; d]),
+            ParamOptBuf::placeholder("wq", false),
+            ParamOptBuf::new("wk", false, d, kv_dim, vec![0.002f32; kv_dim * d]),
+            ParamOptBuf::new("wv", false, d, kv_dim, vec![0.002f32; kv_dim * d]),
+            ParamOptBuf::placeholder("wo", false),
+            ParamOptBuf::new("ffn_norm", false, d, 1, vec![1.0f32; d]),
+            ParamOptBuf::placeholder("w_gate", false),
+            ParamOptBuf::placeholder("w_up", false),
+            ParamOptBuf::placeholder("w_down", false),
+            ParamOptBuf::new("head_norm", true, d, 1, vec![1.0f32; d]),
+            ParamOptBuf::placeholder("w_attn_gate", false),
+            ParamOptBuf::new("q_norm", false, 128, 1, vec![1.0f32; 128]),
+            ParamOptBuf::new("k_norm", false, 128, 1, vec![1.0f32; 128]),
+        ];
+        let mut q8_adapters = Vec::new();
+        let diag_idx = params.len();
+        params.push(ParamOptBuf::new_with_lr("eh_diag", true, 1.5, 4 * d, 1, vec![0.25f32; 4 * d]));
+        let eh_a = params.len();
+        params.push(ParamOptBuf::new_with_lr("eh_a", true, 1.25, 4 * d, r_eh, kaiming_lora_a(r_eh, 4 * d, 0x11)));
+        let eh_b = params.len();
+        params.push(ParamOptBuf::new_with_lr("eh_b", true, 1.75, r_eh, d, vec![0.0f32; d * r_eh]));
+        q8_adapters.push(Q8LoraAdapter {
+            slot_idx: 2,
+            cols: 4 * d,
+            rows: d,
+            q8_bytes: Vec::new(),
+            d_w_q8: std::ptr::null_mut(),
+            diag_idx: Some(diag_idx),
+            lora_a_idx: eh_a,
+            lora_b_idx: eh_b,
+            rank: r_eh,
+            lora_scale: 1.0,
+        });
+        let q8_dd = vec![0u8; d * (d / 32) * 34];
+        let q8_fd = vec![0u8; ff * (d / 32) * 34];
+        let q8_df = vec![0u8; d * (ff / 32) * 34];
+        for &(slot, cols, rows, ref q8b, sd) in &[
+            (4usize, d, d, &q8_dd, 0x21u64),
+            (7usize, d, d, &q8_dd, 0x22u64),
+            (9usize, d, ff, &q8_fd, 0x23u64),
+            (10usize, d, ff, &q8_fd, 0x24u64),
+            (11usize, ff, d, &q8_df, 0x25u64),
+            (13usize, d, d, &q8_dd, 0x26u64),
+        ] {
+            let ia = params.len();
+            params.push(ParamOptBuf::new_with_lr("la", false, 1.25, cols, r_lo, kaiming_lora_a(r_lo, cols, sd)));
+            let ib = params.len();
+            params.push(ParamOptBuf::new_with_lr("lb", false, 1.75, r_lo, rows, vec![0.0f32; rows * r_lo]));
+            q8_adapters.push(Q8LoraAdapter {
+                slot_idx: slot,
+                cols,
+                rows,
+                q8_bytes: (*q8b).clone(),
+                d_w_q8: std::ptr::null_mut(),
+                diag_idx: None,
+                lora_a_idx: ia,
+                lora_b_idx: ib,
+                rank: r_lo,
+                lora_scale: 1.0,
+            });
+        }
+        let mut tr = HybridCpuGpuTrainer {
+            cfg,
+            arch_str: "muse-glimmer".to_string(),
+            cpu_pool: Arc::new(CpuPool::new(8)),
+            params,
+            idx_ag: Some(13),
+            idx_qn: Some(14),
+            idx_kn: Some(15),
+            idx_pan: None,
+            idx_pfn: None,
+            q8_adapters,
+            q8_lora_active: true,
+            base_gguf,
+            vocab_size: vocab,
+            out_tensor_name: "output.weight".to_string(),
+            neg_pool: Vec::new(),
+            step_count: 0,
+            gpu_k: None,
+            force_cpu: false,
+            use_gpu: false,
+            gpu_adamw: false,
+            resident_dirty: false,
+            micro_batch: 16,
+            emb_cache: std::collections::HashMap::new(),
+            out_f16_cache: std::collections::HashMap::new(),
+            out_f32_cache: std::collections::HashMap::new(),
+        };
+        tr.init_or_reacquire_gpu(Some(dev), false);
+        assert!(tr.use_gpu && tr.gpu_adamw);
+
+        // Build `4,347` contiguous burst samples (48-token live/self-play sequences) with Zipf-like
+        // vocabulary distribution matching real live capture (`4,347` samples).
+        let shared_taps = vec![0.02f32; 3 * d];
+        let mut ring_samples = Vec::with_capacity(4347);
+        for i in 0..4347usize {
+            let mut ids = [0u32; FRMT_TOP_K];
+            let mut lgs = [0.0f32; FRMT_TOP_K];
+            let zipf_base = if i % 4 != 0 {
+                (i * 13) % 384
+            } else {
+                384 + ((i * 97) % (vocab - 384))
+            };
+            for k in 0..FRMT_TOP_K {
+                ids[k] = ((zipf_base + k * 29) % vocab) as u32;
+                lgs[k] = 7.2 - 0.19 * (k as f32);
+            }
+            ring_samples.push(FrmtSample {
+                seq_id: (i / 48) as u32 + 1,
+                pos: (i % 48) as u32,
+                cur_tok: ((zipf_base + 7) % vocab) as u32,
+                target_tok: ids[0],
+                next_tok: ids[1],
+                flags: 0,
+                priority: 1.5 + ((i % 7) as f32) * 0.2,
+                tail_lse: 3.4,
+                top32_ids: ids,
+                top32_logits: lgs,
+                taps_f32: shared_taps.clone(),
+            });
+        }
+
+        // Baseline reproduction of Phase-4 pathology at `ring = 4,347`:
+        // 16 scattered indices (`stride = 263`), `SWA = 16`, `neg_pool = 2048`, cold cache + full gamma=0.7.
+        tr.clear_dequant_caches();
+        tr.neg_pool = (0..2048u32).collect();
+        std::env::set_var("FERRUM_AUTO_MTP_TRAIN_SWA", "16");
+        let scattered_bidx: Vec<usize> = (0..16).map(|j| 24 + j * 263).collect();
+        let t_old = Instant::now();
+        for step in 0..4 {
+            if step == 0 {
+                tr.clear_dequant_caches();
+            }
+            let _ = tr.train_one_step(Some(dev), &ring_samples, &scattered_bidx, 4e-4, 0, 0.7, 1e-4);
+        }
+        let legacy_scattered_4347_ms = t_old.elapsed().as_secs_f64() * 1000.0 / 4.0;
+        std::env::remove_var("FERRUM_AUTO_MTP_TRAIN_SWA");
+
+        // Phase-5 5-cycle progression (`ring = 79 -> 400 -> 1600 -> 3000 -> 4347`) via `train_loop`:
+        tr.clear_dequant_caches();
+        tr.step_count = 0;
+        let ring_sizes = [79usize, 400, 1600, 3000, 4347];
+        let mut cycle_ms = Vec::with_capacity(ring_sizes.len());
+        for &r_len in &ring_sizes {
+            let m = tr.train_loop(Some(dev), &ring_samples[..r_len], 16, 16, 4e-4, 2, &|| false);
+            cycle_ms.push(m.ms_per_step());
+        }
+        eprintln!(
+            "PHASE5_RING_SCALING_JSON={{\"legacy_scattered_4347_ms\":{:.2},\"c1_ring79_ms\":{:.2},\"c2_ring400_ms\":{:.2},\"c3_ring1600_ms\":{:.2},\"c4_ring3000_ms\":{:.2},\"c5_ring4347_ms\":{:.2},\"emb_cache\":{},\"out_f16_cache\":{},\"out_f32_cache\":{},\"neg_pool\":{}}}",
+            legacy_scattered_4347_ms,
+            cycle_ms[0],
+            cycle_ms[1],
+            cycle_ms[2],
+            cycle_ms[3],
+            cycle_ms[4],
+            tr.emb_cache.len(),
+            tr.out_f16_cache.len(),
+            tr.out_f32_cache.len(),
+            tr.neg_pool.len(),
+        );
+        assert!(
+            cycle_ms[4] < legacy_scattered_4347_ms * 0.72,
+            "Phase-5 ring=4347 ms/step ({:.2}) must beat legacy scattered ring=4347 ({:.2}) by >28%",
+            cycle_ms[4],
+            legacy_scattered_4347_ms
+        );
+        assert!(
+            cycle_ms[4] <= cycle_ms[0] * 1.30 + 5.0,
+            "Phase-5 ms/step must stay flat across ring=79 -> 4347: c1={:.2} ms vs c5={:.2} ms",
+            cycle_ms[0],
+            cycle_ms[4]
+        );
+        assert!(!tr.out_f16_cache.is_empty() || !tr.out_f32_cache.is_empty());
+        assert!(tr.emb_cache.len() <= 2048 && tr.out_f16_cache.len() <= 4096 && tr.out_f32_cache.len() <= 4096);
+        assert!(tr.neg_pool.len() <= 1024);
+
+        tr.release_gpu(Some(dev));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

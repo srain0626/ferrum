@@ -553,8 +553,10 @@ fn main() {
             }
             "--spec-type" => {
                 let st = next(&mut i);
+                let st_trim = st.trim().to_ascii_lowercase();
                 opts.spec_type = SpecType::parse(&st);
-                opts.spec_ngram_fallback = st.to_ascii_lowercase().contains("ngram");
+                opts.spec_type_explicit = !matches!(st_trim.as_str(), "" | "auto");
+                opts.spec_ngram_fallback = st_trim.contains("ngram");
             }
             "-md" | "--model-draft" => {
                 let p = next(&mut i);
@@ -599,7 +601,10 @@ fn main() {
             "-ngld" | "--n-gpu-layers-draft" => {
                 let _ = next(&mut i);
             }
-            "--spec-draft-n-max" => opts.spec_draft_n_max = next(&mut i).parse().unwrap_or(0),
+            "--spec-draft-n-max" => {
+                opts.spec_draft_n_max = next(&mut i).parse().unwrap_or(0);
+                opts.spec_n_max_explicit = true;
+            }
             "--auto" => auto = true,
             "--auto-dry-run" => { auto = true; auto_dry_run = true; }
             "--auto-candidate" => {
@@ -624,13 +629,16 @@ fn main() {
         i += 1;
     }
 
+    if matches!(cmd, "serve" | "run")
+        && (!opts.spec_type_explicit || opts.spec_type == SpecType::DraftDFlash)
+    {
+        opts.auto_discover_dflash = true;
+    }
+
     if opts.auto_mtp {
-        if opts.spec_type == SpecType::None {
-            opts.spec_type = SpecType::DraftMtp;
-        }
-        if opts.spec_draft_n_max == 0 {
-            opts.spec_draft_n_max = 2;
-        }
+        // Defer `SpecType::DraftMtp` / `spec_draft_n_max` fallback to `Model::load` so an explicit
+        // `-md dflash-*.gguf` or auto-discovered sibling DFlash2 draft model takes precedence over
+        // the 1-layer online MTP sidecar instead of being silently skipped.
         if opts.mtp_patch_path.is_none() {
             // Only the gate-passed incumbent recorded by the daemon is
             // auto-mounted at startup. Scanning for the newest gen_*.gguf
@@ -670,9 +678,17 @@ fn main() {
             .into_iter()
             .filter_map(auto_tune::candidate_from_path)
             .collect();
+        let discovered_dflash = if opts.draft_model_path.is_none() && opts.auto_discover_dflash {
+            cands
+                .iter()
+                .find_map(|c| Model::discover_dflash_draft_gguf(&c.path, None))
+        } else {
+            None
+        };
         let draft_bytes = opts
             .draft_model_path
             .as_ref()
+            .or(discovered_dflash.as_ref())
             .and_then(|p| std::fs::metadata(p).ok())
             .map(|m| m.len())
             .unwrap_or(0);
@@ -714,8 +730,17 @@ fn main() {
                 if !explicit(&["--kv-ram-cache-mb"]) {
                     opts.kv_ram_cache_mb = plan.kv_ram_cache_mb;
                 }
-                if plan.use_draft && !explicit(&["--spec-draft-n-max"]) {
-                    opts.spec_draft_n_max = plan.spec_n_max;
+                if plan.use_draft {
+                    if opts.draft_model_path.is_none() {
+                        opts.draft_model_path = Model::discover_dflash_draft_gguf(
+                            &PathBuf::from(&model_path),
+                            None,
+                        )
+                        .or(discovered_dflash);
+                    }
+                    if !explicit(&["--spec-draft-n-max"]) {
+                        opts.spec_draft_n_max = plan.spec_n_max;
+                    }
                 }
                 std::env::set_var("FERRUM_PREFILL_PATH", plan.prefill.label());
             }
