@@ -1012,6 +1012,7 @@ mod tests {
 
     #[test]
     fn v0251_qwen4_final_x_and_lora_train_gpu_dual_parity() {
+        let _gpu_env_guard = crate::gpu_stream::gpu_env_test_guard();
         let dir = std::env::temp_dir().join(format!("ferrum_v0251_q4fx_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();

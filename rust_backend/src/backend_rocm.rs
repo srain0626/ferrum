@@ -67,7 +67,24 @@ type HipGraphExecDestroy = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
 type HipGraphDestroy = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
 type HipModuleLoadData = unsafe extern "C" fn(*mut *mut core::ffi::c_void, *const core::ffi::c_void) -> i32;
 type HipModuleGetFunction = unsafe extern "C" fn(*mut *mut core::ffi::c_void, *mut core::ffi::c_void, *const core::ffi::c_char) -> i32;
+type HipFuncGetAttributes = unsafe extern "C" fn(*mut HipFuncAttributesRaw, *const core::ffi::c_void) -> i32;
 type HipModuleUnload = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
+
+#[repr(C)]
+#[derive(Default)]
+struct HipFuncAttributesRaw {
+    binary_version: i32,
+    cache_mode_ca: i32,
+    const_size_bytes: usize,
+    local_size_bytes: usize,
+    max_dynamic_shared_size_bytes: i32,
+    max_threads_per_block: i32,
+    num_regs: i32,
+    preferred_shm_carveout: i32,
+    ptx_version: i32,
+    shared_size_bytes: usize,
+    _pad: [u64; 4],
+}
 type HipModuleLaunchKernel = unsafe extern "C" fn(
     *mut core::ffi::c_void,
     u32, u32, u32,
@@ -137,6 +154,7 @@ struct HipApi {
     graph_destroy: Option<HipGraphDestroy>,
     module_load: HipModuleLoadData,
     module_get_fn: HipModuleGetFunction,
+    func_get_attrs: Option<HipFuncGetAttributes>,
     module_unload: HipModuleUnload,
     launch: HipModuleLaunchKernel,
 }
@@ -260,6 +278,7 @@ fn load_hip_api() -> Result<HipApi, String> {
                     graph_destroy: lib.raw_sym("hipGraphDestroy").ok().map(|p| std::mem::transmute(p)),
                     module_load: std::mem::transmute(lib.raw_sym("hipModuleLoadData")?),
                     module_get_fn: std::mem::transmute(lib.raw_sym("hipModuleGetFunction")?),
+                    func_get_attrs: lib.raw_sym("hipFuncGetAttributes").ok().map(|p| std::mem::transmute(p)),
                     module_unload: std::mem::transmute(lib.raw_sym("hipModuleUnload")?),
                     launch: std::mem::transmute(lib.raw_sym("hipModuleLaunchKernel")?),
                     _lib: lib,
@@ -1543,6 +1562,25 @@ impl StreamGpuDevice for RocmBackend {
     }
     fn module_get_fn(&self, module: *mut core::ffi::c_void, fn_name: &str) -> Result<*mut core::ffi::c_void, String> {
         RocmBackend::module_get_fn(self, module, fn_name)
+    }
+    fn query_fn_resource_attrs(
+        &self,
+        func: *mut core::ffi::c_void,
+    ) -> Option<crate::gpu_stream::GpuFnResourceAttrs> {
+        if func.is_null() {
+            return None;
+        }
+        let get_attrs = self.api.func_get_attrs?;
+        self.set_device_active();
+        let mut raw = HipFuncAttributesRaw::default();
+        if unsafe { get_attrs(&mut raw, func as *const core::ffi::c_void) } != 0 {
+            return None;
+        }
+        Some(crate::gpu_stream::GpuFnResourceAttrs {
+            num_regs: raw.num_regs.max(0) as usize,
+            local_size_bytes: raw.local_size_bytes,
+            shared_size_bytes: raw.shared_size_bytes,
+        })
     }
     fn module_unload(&self, module: *mut core::ffi::c_void) {
         RocmBackend::module_unload(self, module);

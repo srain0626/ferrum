@@ -94,6 +94,7 @@ type CuGraphDestroy = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
 type CuModuleLoadData = unsafe extern "C" fn(*mut *mut core::ffi::c_void, *const core::ffi::c_void) -> i32;
 type CuModuleGetFunction =
     unsafe extern "C" fn(*mut *mut core::ffi::c_void, *mut core::ffi::c_void, *const core::ffi::c_char) -> i32;
+type CuFuncGetAttribute = unsafe extern "C" fn(*mut i32, i32, *mut core::ffi::c_void) -> i32;
 type CuModuleUnload = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
 type CuLaunchKernel = unsafe extern "C" fn(
     *mut core::ffi::c_void,
@@ -127,6 +128,9 @@ const CU_EVENT_DISABLE_TIMING: u32 = 0x02;
 const CU_STREAM_CAPTURE_MODE_RELAXED: u32 = 2;
 const CU_DEVICE_ATTRIBUTE_CC_MAJOR: i32 = 75;
 const CU_DEVICE_ATTRIBUTE_CC_MINOR: i32 = 76;
+const CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: i32 = 1;
+const CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES: i32 = 3;
+const CU_FUNC_ATTRIBUTE_NUM_REGS: i32 = 4;
 
 struct CudaApi {
     _lib: DynLib,
@@ -173,6 +177,7 @@ struct CudaApi {
     graph_destroy: Option<CuGraphDestroy>,
     module_load: CuModuleLoadData,
     module_get_fn: CuModuleGetFunction,
+    func_get_attr: Option<CuFuncGetAttribute>,
     module_unload: CuModuleUnload,
     launch: CuLaunchKernel,
 }
@@ -298,6 +303,7 @@ fn load_cuda_api() -> Result<CudaApi, String> {
                     graph_destroy: lib.raw_sym("cuGraphDestroy").ok().map(|p| std::mem::transmute(p)),
                     module_load: std::mem::transmute(lib.raw_sym("cuModuleLoadData")?),
                     module_get_fn: std::mem::transmute(lib.raw_sym("cuModuleGetFunction")?),
+                    func_get_attr: lib.raw_sym("cuFuncGetAttribute").ok().map(|p| std::mem::transmute(p)),
                     module_unload: std::mem::transmute(lib.raw_sym("cuModuleUnload")?),
                     launch: std::mem::transmute(lib.raw_sym("cuLaunchKernel")?),
                     _lib: lib,
@@ -1733,6 +1739,36 @@ impl StreamGpuDevice for CudaBackend {
             return Err(format!("cuModuleGetFunction({}) failed: {}", fn_name, rc));
         }
         Ok(fn_ptr)
+    }
+
+    fn query_fn_resource_attrs(
+        &self,
+        func: *mut core::ffi::c_void,
+    ) -> Option<crate::gpu_stream::GpuFnResourceAttrs> {
+        if func.is_null() {
+            return None;
+        }
+        let get_attr = self.api.func_get_attr?;
+        self.ensure_ctx();
+        let mut num_regs = 0i32;
+        let mut local_bytes = 0i32;
+        let mut shared_bytes = 0i32;
+        unsafe {
+            if get_attr(&mut num_regs, CU_FUNC_ATTRIBUTE_NUM_REGS, func) != 0 {
+                return None;
+            }
+            if get_attr(&mut local_bytes, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, func) != 0 {
+                return None;
+            }
+            if get_attr(&mut shared_bytes, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, func) != 0 {
+                return None;
+            }
+        }
+        Some(crate::gpu_stream::GpuFnResourceAttrs {
+            num_regs: num_regs.max(0) as usize,
+            local_size_bytes: local_bytes.max(0) as usize,
+            shared_size_bytes: shared_bytes.max(0) as usize,
+        })
     }
 
     fn module_unload(&self, module: *mut core::ffi::c_void) {

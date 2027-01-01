@@ -33,6 +33,131 @@ pub struct StreamWeightBuf {
 unsafe impl Send for StreamWeightBuf {}
 unsafe impl Sync for StreamWeightBuf {}
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuFnResourceAttrs {
+    pub num_regs: usize,
+    pub local_size_bytes: usize,
+    pub shared_size_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FusedFfnB4B16Mode {
+    /// Default: `b4` (`2..=4`) + `b8` (`5..=8`) + `b16_w8` (`9..=16`, `WARPS=8, RG=1`),
+    /// auto-falling back to `b8_grid_y` (`gridDim.y = (b_cnt + 7) / 8`) if `b16_w8` spills.
+    Auto,
+    /// Force `q4_ffn_gate_up_swiglu_q4_k_b8` with `gridDim.y = (b_cnt + 7) / 8` for `9..=16`.
+    B8GridY,
+    /// Disable S2 `b4`/`b16` fusion (`5..=8` stays on `b8`, `2..=4` & `9..=16` use unfused GEMM).
+    Off,
+}
+
+/// Runtime toggle `FERRUM_FUSED_FFN_B4_B16` (alias `FERRUM_FFN_FUSED_B4_B16`):
+/// - `"1"` / `"auto"` / unset -> `FusedFfnB4B16Mode::Auto`
+/// - `"b8_grid_y"` / `"grid_y"` / `"y"` -> `FusedFfnB4B16Mode::B8GridY`
+/// - `"0"` / `"off"` / `"false"` -> `FusedFfnB4B16Mode::Off`
+pub fn parse_fused_ffn_b4_b16_mode(raw: Option<&str>) -> FusedFfnB4B16Mode {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0") | Some("off") | Some("false") => FusedFfnB4B16Mode::Off,
+        Some("b8_grid_y") | Some("grid_y") | Some("b8y") | Some("y") => FusedFfnB4B16Mode::B8GridY,
+        _ => FusedFfnB4B16Mode::Auto,
+    }
+}
+
+thread_local! {
+    /// Test-only override so ablation tests never mutate process env
+    /// (parallel tests would race on `set_var`).
+    static FUSED_FFN_MODE_OVERRIDE: std::cell::Cell<Option<FusedFfnB4B16Mode>> =
+        const { std::cell::Cell::new(None) };
+    static TP_FLAG_AR_MAX_B_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub fn set_fused_ffn_b4_b16_mode_override(mode: Option<FusedFfnB4B16Mode>) {
+    FUSED_FFN_MODE_OVERRIDE.with(|c| c.set(mode));
+}
+
+pub fn set_tp_flag_ar_max_b_override(max_b: Option<usize>) {
+    TP_FLAG_AR_MAX_B_OVERRIDE.with(|c| c.set(max_b));
+}
+
+/// Env is read once and cached: launch hot paths must not re-read env
+/// (overhead + mid-run changes would make launches inconsistent).
+pub fn fused_ffn_b4_b16_mode_live() -> FusedFfnB4B16Mode {
+    if let Some(mode) = FUSED_FFN_MODE_OVERRIDE.with(|c| c.get()) {
+        return mode;
+    }
+    static CACHED: std::sync::OnceLock<FusedFfnB4B16Mode> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let v = std::env::var("FERRUM_FUSED_FFN_B4_B16")
+            .ok()
+            .or_else(|| std::env::var("FERRUM_FFN_FUSED_B4_B16").ok());
+        parse_fused_ffn_b4_b16_mode(v.as_deref())
+    })
+}
+
+/// Runtime toggle `FERRUM_TP_FLAG_AR_MAX_B` (Phase-8 S2 blk-2):
+/// Controls the maximum batch size `b_cnt` (`total_elems <= max_b * n_embd`) that stays on
+/// zero-event `BF16` Flag-AR (`ar_mode == 1`) before switching to `Q8_AR` (`ar_mode == 2`).
+/// Clamped to `0..=MAX_LOGIT_B` (`16`, matching `flag_ring_slot_bytes`); `0` is the kill-switch
+/// (every batch falls back to `Q8_AR`, Flag-AR never used). Defaults to `16` (`MAX_LOGIT_B`),
+/// while setting `FERRUM_TP_FLAG_AR_MAX_B=8` (or `15`) immediately bisects `Q8_AR` vs `BF16` Flag-AR at `b=16`
+/// without recompiling.
+pub fn parse_tp_flag_ar_max_b(raw: Option<&str>) -> usize {
+    match raw.and_then(|s| s.trim().parse::<usize>().ok()) {
+        Some(0) => 0,
+        Some(v) => v.min(MAX_LOGIT_B),
+        None => MAX_LOGIT_B,
+    }
+}
+
+/// Serializes tests that mutate process env (`FERRUM_TP_*`, `FERRUM_MTP_*`)
+/// against GPU parity tests that read those toggles live: a mid-test flip
+/// changes AR/MoE paths under a running model and produced NaN logits in
+/// `v0251_qwen4_final_x_and_lora_train_gpu_dual_parity` under parallel runs.
+pub(crate) fn gpu_env_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn tp_flag_ar_max_b_live() -> usize {
+    if let Some(max_b) = TP_FLAG_AR_MAX_B_OVERRIDE.with(|c| c.get()) {
+        return max_b;
+    }
+    static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let v = std::env::var("FERRUM_TP_FLAG_AR_MAX_B").ok();
+        parse_tp_flag_ar_max_b(v.as_deref())
+    })
+}
+
+#[inline]
+pub fn ar_mode_non_p2p_with_max_b(
+    ar_mode_kind: u8,
+    total_elems: usize,
+    n_embd: usize,
+    flag_ar_max_b: usize,
+) -> i32 {
+    match ar_mode_kind {
+        0 => {
+            let max_b = flag_ar_max_b.min(MAX_LOGIT_B);
+            if total_elems > max_b.saturating_mul(n_embd) && total_elems % 32 == 0 {
+                2
+            } else {
+                1
+            }
+        }
+        2 => {
+            if total_elems % 32 == 0 {
+                2
+            } else {
+                1
+            }
+        }
+        1 => 1,
+        _ => 0,
+    }
+}
+
 pub trait StreamGpuDevice: Send + Sync {
     fn backend_tag(&self) -> &'static str;
     /// Device architecture string (`gfx1201`, `sm_75`, ...); empty when
@@ -59,6 +184,9 @@ pub trait StreamGpuDevice: Send + Sync {
     ) -> i32;
     fn compile_module_from_src(&self, src: &str, name: &str) -> Result<*mut core::ffi::c_void, String>;
     fn module_get_fn(&self, module: *mut core::ffi::c_void, fn_name: &str) -> Result<*mut core::ffi::c_void, String>;
+    fn query_fn_resource_attrs(&self, _func: *mut core::ffi::c_void) -> Option<GpuFnResourceAttrs> {
+        None
+    }
     fn module_unload(&self, module: *mut core::ffi::c_void);
     fn upload_weight_auto(
         &self,
@@ -3227,9 +3355,19 @@ extern "C" __global__ void q4_qkvg_q4_k_b32(
     q4k_multi4_impl<4, 32, 1, 2>(w0, w1, w2, w3, xq, y0, y1, y2, y3, cols, r0, r1, r2, r3, b_cnt);
 }
 
-// Fused coalesced Q4_K FFN gate+up+SwiGLU (+ direct on-SMEM Q8_1 quantization) for b_cnt in 5..=8 (`M_TILE=32`, `N_TILE=8`, `KB=2`, `RG=2`).
-// Shares SMEM `sq4`/`sds` across gate & up and eliminates `ff_g`/`ff_u` global round-trips, SwiGLU launch, and `quantize_q8_1`!
-extern "C" __global__ void q4_ffn_gate_up_swiglu_q4_k_b8(
+// Fused coalesced Q4_K FFN gate+up+SwiGLU (+ direct on-SMEM Q8_1 quantization) template for `b_cnt in 2..=16`.
+// Phase-8 S2 blk-1 resolution:
+//   - Parameterizes `<WARPS, N_TILE, KB, RG>` so `MT = WARPS * 4 * RG` is ALWAYS `32` (`block_q8_1` width) while
+//     keeping per-thread accumulator registers `ag[RG][N_TILE] + au[RG][N_TILE] <= 32` (`0` local-memory spill on `sm_75`):
+//       * `b4`    (`b_cnt in 2..=4`):  `WARPS=4` (`128` threads), `N_TILE=4`,  `KB=2`, `RG=2` -> `16` acc regs, `2.5 KiB` SMEM.
+//       * `b8`    (`b_cnt in 5..=8`, and `gridDim.y=(b_cnt+7)/8` fallback for `9..=16`):
+//                                      `WARPS=4` (`128` threads), `N_TILE=8`,  `KB=2`, `RG=2` -> `32` acc regs, `5.0 KiB` SMEM.
+//       * `b16_w8` (`b_cnt in 9..=16`): `WARPS=8` (`256` threads), `N_TILE=16`, `KB=1`, `RG=1` -> `32` acc regs, `5.0 KiB` SMEM
+//                                      (eliminates the naive `<WARPS=4, N_TILE=16, RG=2>` 64-acc-reg `sm_75` spill cliff!).
+//   - Fixes `sout` zeroing (`for (int i = tid; i < N_TILE * MT; i += WARPS * 32)`) across all `(WARPS, N_TILE)` pairs.
+//   - Keeps all five `b=1` `sxq[320]` (`11,520 B`) kernels 100% untouched.
+template<int WARPS, int N_TILE, int KB, int RG>
+__device__ void q4k_ffn_gu_swiglu_impl(
     const uint8_t* __restrict__ wg,
     const uint8_t* __restrict__ wu,
     const block_q8_1* __restrict__ xq,
@@ -3237,12 +3375,10 @@ extern "C" __global__ void q4_ffn_gate_up_swiglu_q4_k_b8(
     block_q8_1* __restrict__ hq_out,
     int cols, int ff, int b_cnt
 ) {
-    constexpr int WARPS = 4;
-    constexpr int N_TILE = 8;
-    constexpr int KB = 2;
-    constexpr int RG = 2;
     constexpr int RPW = 4 * RG;
     constexpr int MT = WARPS * RPW;
+    static_assert(MT == 32, "q4k_ffn_gu_swiglu_impl requires MT == 32 for 1-warp block_q8_1 quantization");
+    static_assert(KB * N_TILE >= 8, "sq4 buffer must hold >= N_TILE * 32 floats for sout reuse");
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
     int lane = tid & 31;
@@ -3350,7 +3486,7 @@ extern "C" __global__ void q4_ffn_gate_up_swiglu_q4_k_b8(
     }
     if (hq_out != nullptr && (ff & 31) == 0) {
         float* sout = (float*)sq4;
-        if (tid < N_TILE * 32) sout[tid] = 0.0f;
+        for (int i = tid; i < N_TILE * MT; i += WARPS * 32) sout[i] = 0.0f;
         __syncthreads();
         #pragma unroll
         for (int g = 0; g < RG; ++g) {
@@ -3361,7 +3497,11 @@ extern "C" __global__ void q4_ffn_gate_up_swiglu_q4_k_b8(
                     float vg = ag[g][t], vu = au[g][t];
                     vg += FERRUM_SHFL_DOWN(vg, 4); vg += FERRUM_SHFL_DOWN(vg, 2); vg += FERRUM_SHFL_DOWN(vg, 1);
                     vu += FERRUM_SHFL_DOWN(vu, 4); vu += FERRUM_SHFL_DOWN(vu, 2); vu += FERRUM_SHFL_DOWN(vu, 1);
-                    if (lk == 0 && r < ff) sout[t * 32 + row_in_tile + g] = silu_f(vg) * vu;
+                    if (lk == 0 && r < ff) {
+                        float val = silu_f(vg) * vu;
+                        sout[t * 32 + row_in_tile + g] = val;
+                        if (h_out != nullptr) h_out[(size_t)(b0 + t) * ff + r] = val;
+                    }
                 }
             }
         }
@@ -3399,6 +3539,39 @@ extern "C" __global__ void q4_ffn_gate_up_swiglu_q4_k_b8(
             }
         }
     }
+}
+
+extern "C" __global__ void q4_ffn_gate_up_swiglu_q4_k_b4(
+    const uint8_t* __restrict__ wg,
+    const uint8_t* __restrict__ wu,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ h_out,
+    block_q8_1* __restrict__ hq_out,
+    int cols, int ff, int b_cnt
+) {
+    q4k_ffn_gu_swiglu_impl<4, 4, 2, 2>(wg, wu, xq, h_out, hq_out, cols, ff, b_cnt);
+}
+
+extern "C" __global__ void q4_ffn_gate_up_swiglu_q4_k_b8(
+    const uint8_t* __restrict__ wg,
+    const uint8_t* __restrict__ wu,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ h_out,
+    block_q8_1* __restrict__ hq_out,
+    int cols, int ff, int b_cnt
+) {
+    q4k_ffn_gu_swiglu_impl<4, 8, 2, 2>(wg, wu, xq, h_out, hq_out, cols, ff, b_cnt);
+}
+
+extern "C" __global__ void q4_ffn_gate_up_swiglu_q4_k_b16_w8(
+    const uint8_t* __restrict__ wg,
+    const uint8_t* __restrict__ wu,
+    const block_q8_1* __restrict__ xq,
+    float* __restrict__ h_out,
+    block_q8_1* __restrict__ hq_out,
+    int cols, int ff, int b_cnt
+) {
+    q4k_ffn_gu_swiglu_impl<8, 16, 1, 1>(wg, wu, xq, h_out, hq_out, cols, ff, b_cnt);
 }
 
 // Decode-optimized LDS-cached Q4_K GEMV (`b_cnt == 1`, `cols <= 10240`, `rows >= 512`):
@@ -5545,11 +5718,13 @@ extern "C" __global__ void NAME( \
             const uint8_t* rg = bg + row_idx * nb256 * BLK_BYTES; \
             const uint8_t* ru = bu + row_idx * nb256 * BLK_BYTES; \
             float sg = 0.0f, su = 0.0f; \
+            /* Keep the gate/up dot order identical to DEFINE_MOE_GATE_UP_SB256: \
+               pre-unpacking both rows lets the compiler contract the dot \
+               multiply-add differently, breaking bitwise parity at large \
+               magnitudes (diff ~2 ULP, > 1e-5 absolute). */ \
             for (int bi = (lane >> 4); bi < nb256; bi += 2) { \
-                const UNPACK_TY ug = UNPACK_FN(rg + bi * BLK_BYTES, sub); \
-                const UNPACK_TY uu = UNPACK_FN(ru + bi * BLK_BYTES, sub); \
-                sg += DOT_U_FN(ug, shq + bi * 8); \
-                su += DOT_U_FN(uu, shq + bi * 8); \
+                sg += DOT_U_FN(UNPACK_FN(rg + bi * BLK_BYTES, sub), shq + bi * 8); \
+                su += DOT_U_FN(UNPACK_FN(ru + bi * BLK_BYTES, sub), shq + bi * 8); \
             } \
             float gv = warp_sum(sg); \
             float uv = warp_sum(su); \
@@ -11417,7 +11592,12 @@ struct Kernels {
     qkvg_q4_k_b16: *mut core::ffi::c_void,
     qkvg_q4_k_b32: *mut core::ffi::c_void,
     ffn_gu_swiglu_q4_k_b1_lds: *mut core::ffi::c_void,
+    ffn_gu_swiglu_q4_k_b4: *mut core::ffi::c_void,
     ffn_gu_swiglu_q4_k_b8: *mut core::ffi::c_void,
+    ffn_gu_swiglu_q4_k_b16_w8: *mut core::ffi::c_void,
+    ffn_b4_spill_safe: bool,
+    ffn_b8_spill_safe: bool,
+    ffn_b16_w8_spill_safe: bool,
     logit_scale_softcap: *mut core::ffi::c_void,
     gemm_q5_k: *mut core::ffi::c_void,
     gemm_q5_k_b8: *mut core::ffi::c_void,
@@ -11557,6 +11737,58 @@ struct Kernels {
     moe_gu_gen: [*mut core::ffi::c_void; 15],
     moe_down_gen: [*mut core::ffi::c_void; 15],
     embed_gen: [*mut core::ffi::c_void; 15],
+}
+
+impl Kernels {
+    /// Phase-8 S2 blk-1/blk-2 FFN kernel selector for `b_cnt in 2..=16`:
+    /// Returns `Some((kernel_fn, grid_y, block_x))` or `None` (unfused fallback).
+    /// - `FusedFfnB4B16Mode::Off`: only `5..=8` uses `b8` (`gy=1, bx=128`); `2..=4` and `9..=16` fall back to unfused GEMM.
+    /// - `FusedFfnB4B16Mode::B8GridY`: `2..=4` uses `b4` (if spill-safe), `5..=16` uses 0-spill `b8` with `gridDim.y = (b_cnt + 7) / 8`.
+    /// - `FusedFfnB4B16Mode::Auto`: `2..=4` uses `b4`, `5..=8` uses `b8`, `9..=16` uses `b16_w8` (`WARPS=8, RG=1`, `gy=1, bx=256`),
+    ///   auto-falling back to `b8` with `gridDim.y = (b_cnt + 7) / 8` if `b16_w8` reported local spill on `sm_75`.
+    #[inline]
+    pub(crate) fn select_q4k_fused_ffn(
+        &self,
+        b_cnt: usize,
+        mode: FusedFfnB4B16Mode,
+    ) -> Option<(*mut core::ffi::c_void, u32, u32)> {
+        match b_cnt {
+            2..=4 => {
+                if mode != FusedFfnB4B16Mode::Off && self.ffn_b4_spill_safe {
+                    Some((self.ffn_gu_swiglu_q4_k_b4, 1, 128))
+                } else {
+                    None
+                }
+            }
+            5..=8 => {
+                if self.ffn_b8_spill_safe {
+                    Some((self.ffn_gu_swiglu_q4_k_b8, 1, 128))
+                } else {
+                    None
+                }
+            }
+            9..=16 => match mode {
+                FusedFfnB4B16Mode::Off => None,
+                FusedFfnB4B16Mode::B8GridY => {
+                    if self.ffn_b8_spill_safe {
+                        Some((self.ffn_gu_swiglu_q4_k_b8, ((b_cnt + 7) / 8) as u32, 128))
+                    } else {
+                        None
+                    }
+                }
+                FusedFfnB4B16Mode::Auto => {
+                    if self.ffn_b16_w8_spill_safe {
+                        Some((self.ffn_gu_swiglu_q4_k_b16_w8, 1, 256))
+                    } else if self.ffn_b8_spill_safe {
+                        Some((self.ffn_gu_swiglu_q4_k_b8, ((b_cnt + 7) / 8) as u32, 128))
+                    } else {
+                        None
+                    }
+                }
+            },
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -12409,7 +12641,7 @@ impl GpuStreamPlan {
             moe_down_gen[i] = get_k(&format!("moe_down_gen_{}", nm))?;
             embed_gen[i] = get_k(&format!("embed_tok_gen_{}", nm))?;
         }
-        let k = Kernels {
+        let mut k = Kernels {
             quantize_q8_1: get_k("quantize_q8_1")?,
             embed_tok_q5_k: get_k("embed_tok_q5_k")?,
             embed_tok_f32: get_k("embed_tok_f32")?,
@@ -12531,7 +12763,12 @@ impl GpuStreamPlan {
             qkvg_q4_k_b16: get_k("q4_qkvg_q4_k_b16")?,
             qkvg_q4_k_b32: get_k("q4_qkvg_q4_k_b32")?,
             ffn_gu_swiglu_q4_k_b1_lds: get_k("q4_ffn_gate_up_swiglu_q4_k_b1_lds")?,
+            ffn_gu_swiglu_q4_k_b4: get_k("q4_ffn_gate_up_swiglu_q4_k_b4")?,
             ffn_gu_swiglu_q4_k_b8: get_k("q4_ffn_gate_up_swiglu_q4_k_b8")?,
+            ffn_gu_swiglu_q4_k_b16_w8: get_k("q4_ffn_gate_up_swiglu_q4_k_b16_w8")?,
+            ffn_b4_spill_safe: true,
+            ffn_b8_spill_safe: true,
+            ffn_b16_w8_spill_safe: true,
             logit_scale_softcap: get_k("logit_scale_softcap_k")?,
             gemm_q5_k: get_k("q4_gemm_q5_k")?,
             gemm_q5_k_b8: get_k("q4_gemm_q5_k_b8")?,
@@ -12670,6 +12907,28 @@ impl GpuStreamPlan {
             moe_down_gen,
             embed_gen,
         };
+        let check_ffn_spill = |kfn: *mut core::ffi::c_void, max_regs: usize, label: &str| -> bool {
+            let Some(attrs) = rocm.query_fn_resource_attrs(kfn) else {
+                return true;
+            };
+            let ok = attrs.local_size_bytes == 0 && (attrs.num_regs == 0 || attrs.num_regs <= max_regs);
+            if !ok {
+                eprintln!(
+                    "ferrum [phase8-s2 SG-1]: {} local_size_bytes={} num_regs={} (limit={}) on {} — auto-falling back to 0-spill path",
+                    label,
+                    attrs.local_size_bytes,
+                    attrs.num_regs,
+                    max_regs,
+                    rocm.arch_tag()
+                );
+            }
+            ok
+        };
+        // `b4`/`b8` run 128 threads/CTA (<=128 regs -> >=4 CTAs/SM on sm_75 `65536` regs/SM);
+        // `b16_w8` runs 256 threads/CTA (<=128 regs -> >=2 CTAs/SM = 50% warp occupancy on sm_75).
+        k.ffn_b4_spill_safe = check_ffn_spill(k.ffn_gu_swiglu_q4_k_b4, 128, "q4_ffn_gate_up_swiglu_q4_k_b4");
+        k.ffn_b8_spill_safe = check_ffn_spill(k.ffn_gu_swiglu_q4_k_b8, 128, "q4_ffn_gate_up_swiglu_q4_k_b8");
+        k.ffn_b16_w8_spill_safe = check_ffn_spill(k.ffn_gu_swiglu_q4_k_b16_w8, 128, "q4_ffn_gate_up_swiglu_q4_k_b16_w8");
 
         let d = cfg.n_embd;
         let hc = cfg.hc_count;
@@ -15864,7 +16123,11 @@ impl GpuStreamPlan {
             }
         }
         self.launch_gemm(rocm, di, self.sc.xn, self.sc.xq, self.sc.lo_inj, b_cnt, di.rows);
-        if lr % 32 == 0 {
+        // `hc_post_down_q8_1_k` writes only the Q8_1 copy of `lo_act`; an
+        // F32/F16/BF16 `up` GEMM reads the F32 buffer, so it must take the
+        // `hc_post_down_k` + quantize path that materializes both copies.
+        let up_needs_f32 = matches!(up.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+        if lr % 32 == 0 && !up_needs_f32 {
             let nb_lr = lr / 32;
             let mut lip = self.sc.lo_inj;
             let mut laq = self.sc.xq;
@@ -17154,45 +17417,53 @@ impl GpuStreamPlan {
             }
             if !skip_fused_ffn
                 && !cfg.ffn_use_gelu
-                && (5..=8).contains(&b_cnt)
+                && (2..=16).contains(&b_cnt)
                 && wg.qtype == GgmlType::Q4K
                 && wu.qtype == GgmlType::Q4K
                 && wg.cols == wu.cols
                 && wg.cols % 256 == 0
                 && ff >= 256
             {
-                let fused_q8 = ff % 32 == 0;
-                let mut wgp = wg.ptr;
-                let mut wup = wu.ptr;
-                let mut xp = self.sc.block_in_q;
-                let mut hp = self.sc.sh_h;
-                let mut hqp = if fused_q8 { self.sc.sh_hq } else { std::ptr::null_mut() };
-                let mut ci = wg.cols as i32;
-                let mut ffi = ff as i32;
-                let mut bc = b_cnt as i32;
-                let mut ps: [*mut core::ffi::c_void; 8] = [
-                    &mut wgp as *mut _ as *mut _, &mut wup as *mut _ as *mut _,
-                    &mut xp as *mut _ as *mut _, &mut hp as *mut _ as *mut _,
-                    &mut hqp as *mut _ as *mut _,
-                    &mut ci as *mut _ as *mut _, &mut ffi as *mut _ as *mut _,
-                    &mut bc as *mut _ as *mut _,
-                ];
-                let _ = rocm.raw_launch(
-                    self.k.ffn_gu_swiglu_q4_k_b8,
-                    ((ff + 31) / 32) as u32,
-                    1,
-                    1,
-                    128,
-                    1,
-                    1,
-                    0,
-                    &mut ps,
-                );
-                if !fused_q8 {
-                    self.launch_quant(rocm, self.sc.sh_h, self.sc.sh_hq, b_cnt * ff);
+                if let Some((kfn, gy, bx)) = self.k.select_q4k_fused_ffn(b_cnt, fused_ffn_b4_b16_mode_live()) {
+                    let fused_q8 = ff % 32 == 0;
+                    let need_f32_h =
+                        matches!(wdn.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) || has_dn_lora;
+                    let mut wgp = wg.ptr;
+                    let mut wup = wu.ptr;
+                    let mut xp = self.sc.block_in_q;
+                    let mut hp = if !fused_q8 || need_f32_h {
+                        self.sc.sh_h
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    let mut hqp = if fused_q8 { self.sc.sh_hq } else { std::ptr::null_mut() };
+                    let mut ci = wg.cols as i32;
+                    let mut ffi = ff as i32;
+                    let mut bc = b_cnt as i32;
+                    let mut ps: [*mut core::ffi::c_void; 8] = [
+                        &mut wgp as *mut _ as *mut _, &mut wup as *mut _ as *mut _,
+                        &mut xp as *mut _ as *mut _, &mut hp as *mut _ as *mut _,
+                        &mut hqp as *mut _ as *mut _,
+                        &mut ci as *mut _ as *mut _, &mut ffi as *mut _ as *mut _,
+                        &mut bc as *mut _ as *mut _,
+                    ];
+                    let _ = rocm.raw_launch(
+                        kfn,
+                        ((ff + 31) / 32) as u32,
+                        gy,
+                        1,
+                        bx,
+                        1,
+                        1,
+                        0,
+                        &mut ps,
+                    );
+                    if !fused_q8 {
+                        self.launch_quant(rocm, self.sc.sh_h, self.sc.sh_hq, b_cnt * ff);
+                    }
+                    self.launch_gemm(rocm, wdn, self.sc.sh_h, self.sc.sh_hq, self.sc.block_out, b_cnt, cfg.n_embd);
+                    return wg.is_mapped || wu.is_mapped || wdn.is_mapped;
                 }
-                self.launch_gemm(rocm, wdn, self.sc.sh_h, self.sc.sh_hq, self.sc.block_out, b_cnt, cfg.n_embd);
-                return wg.is_mapped || wu.is_mapped || wdn.is_mapped;
             }
             if !self.try_launch_gu2_wmma(rocm, wg, wu, self.sc.block_in_q, self.sc.sh_g, self.sc.sh_u, b_cnt) {
                 self.launch_gemm(rocm, wg, self.sc.block_in, self.sc.block_in_q, self.sc.sh_g, b_cnt, ff);
@@ -22860,7 +23131,7 @@ impl Tp2StreamPlan {
             && dev1.supports_graph_capture()
             && gpu_graph_enabled(dev0.backend_tag());
 
-        // Zero-event system-scope flag ring (`TP_FLAG_SLOTS = 96`: 80 trunk + 6 MTP + headroom, B <= 8 BF16).
+        // Zero-event system-scope flag ring (`TP_FLAG_SLOTS = 160`: 60..80 trunk + 6 MTP + headroom, B <= MAX_LOGIT_B=16 BF16).
         let flag_ring_slot_bytes = ((MAX_LOGIT_B * cfg.n_embd * 2).max(256) + 255) & !255;
         let flag_ring_total = flag_ring_slot_bytes * TP_FLAG_SLOTS;
         let flag_arr_bytes = TP_FLAG_SLOTS * TP_FLAG_STRIDE_U32 * 4;
@@ -23021,19 +23292,12 @@ impl Tp2StreamPlan {
 
     #[inline]
     fn ar_mode_non_p2p(&self, total_elems: usize) -> i32 {
-        match self.ar_mode_kind {
-            0 => {
-                // Batch-adaptive: low-latency BF16 for decode/verify, compact Q8_AR (43.75% smaller) for prefill chunks!
-                if total_elems >= 16 * self.full_cfg.n_embd && total_elems % 32 == 0 {
-                    2
-                } else {
-                    1
-                }
-            }
-            2 => if total_elems % 32 == 0 { 2 } else { 1 },
-            1 => 1,
-            _ => 0,
-        }
+        ar_mode_non_p2p_with_max_b(
+            self.ar_mode_kind,
+            total_elems,
+            self.full_cfg.n_embd,
+            tp_flag_ar_max_b_live(),
+        )
     }
 
     #[inline]
@@ -31609,36 +31873,44 @@ impl DFlash2Rank {
             return;
         }
         if !has_gu_lora
-            && (5..=8).contains(&b_cnt)
+            && (2..=16).contains(&b_cnt)
             && wg.qtype == GgmlType::Q4K
             && wu.qtype == GgmlType::Q4K
             && wg.cols == wu.cols
             && wg.cols % 256 == 0
             && ff >= 256
         {
-            let fused_q8 = ff % 32 == 0;
-            let mut wgp = wg.ptr;
-            let mut wup = wu.ptr;
-            let mut xp = act_q;
-            let mut hp = self.ff_h;
-            let mut hqp = if fused_q8 { self.ff_hq } else { std::ptr::null_mut() };
-            let mut ci = wg.cols as i32;
-            let mut ffi = ff as i32;
-            let mut bc = b_cnt as i32;
-            let mut ps: [*mut core::ffi::c_void; 8] = [
-                &mut wgp as *mut _ as *mut _, &mut wup as *mut _ as *mut _,
-                &mut xp as *mut _ as *mut _, &mut hp as *mut _ as *mut _,
-                &mut hqp as *mut _ as *mut _,
-                &mut ci as *mut _ as *mut _, &mut ffi as *mut _ as *mut _,
-                &mut bc as *mut _ as *mut _,
-            ];
-            let _ = dev.raw_launch(target.k.ffn_gu_swiglu_q4_k_b8, ((ff + 31) / 32) as u32, 1, 1, 128, 1, 1, 0, &mut ps);
-            if !fused_q8 {
-                target.launch_quant(dev, self.ff_h, self.ff_hq, b_cnt * ff);
+            if let Some((kfn, gy, bx)) = target.k.select_q4k_fused_ffn(b_cnt, fused_ffn_b4_b16_mode_live()) {
+                let fused_q8 = ff % 32 == 0;
+                let need_f32_h =
+                    matches!(wdn.qtype, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16) || has_dn_lora;
+                let mut wgp = wg.ptr;
+                let mut wup = wu.ptr;
+                let mut xp = act_q;
+                let mut hp = if !fused_q8 || need_f32_h {
+                    self.ff_h
+                } else {
+                    std::ptr::null_mut()
+                };
+                let mut hqp = if fused_q8 { self.ff_hq } else { std::ptr::null_mut() };
+                let mut ci = wg.cols as i32;
+                let mut ffi = ff as i32;
+                let mut bc = b_cnt as i32;
+                let mut ps: [*mut core::ffi::c_void; 8] = [
+                    &mut wgp as *mut _ as *mut _, &mut wup as *mut _ as *mut _,
+                    &mut xp as *mut _ as *mut _, &mut hp as *mut _ as *mut _,
+                    &mut hqp as *mut _ as *mut _,
+                    &mut ci as *mut _ as *mut _, &mut ffi as *mut _ as *mut _,
+                    &mut bc as *mut _ as *mut _,
+                ];
+                let _ = dev.raw_launch(kfn, ((ff + 31) / 32) as u32, gy, 1, bx, 1, 1, 0, &mut ps);
+                if !fused_q8 {
+                    target.launch_quant(dev, self.ff_h, self.ff_hq, b_cnt * ff);
+                }
+                target.launch_gemm(dev, wdn, self.ff_h, self.ff_hq, self.block_out, b_cnt, d);
+                self.maybe_add_lora(dev, target, &format!("{}.ffn_down.weight", p), self.ff_h, self.ff_hq, self.block_out, b_cnt);
+                return;
             }
-            target.launch_gemm(dev, wdn, self.ff_h, self.ff_hq, self.block_out, b_cnt, d);
-            self.maybe_add_lora(dev, target, &format!("{}.ffn_down.weight", p), self.ff_h, self.ff_hq, self.block_out, b_cnt);
-            return;
         }
         if !target.try_launch_gu2_wmma(dev, wg, wu, act_q, self.ff_g, self.ff_u, b_cnt) {
             target.launch_gemm(dev, wg, act_f, act_q, self.ff_g, b_cnt, ff);
@@ -33916,6 +34188,7 @@ mod tests {
 
     #[test]
     fn v018_multigpu_draft3_mismatch_greedy_parity() {
+        let _gpu_env_guard = gpu_env_test_guard();
         use crate::hybrid::{BackendChoice, DeviceSpec, HybridEngine, MultiGpuMode};
         use crate::model::{LoadOptions, Model};
         let eng0 = HybridEngine::init(BackendChoice::Auto, Some(0), 2, None);
@@ -36493,6 +36766,7 @@ mod tests {
 
     #[test]
     fn dual_gpu_tp2_and_pp2_match_single_gpu_qwen4_prefill_decode_and_mtp() {
+        let _gpu_env_guard = gpu_env_test_guard();
         use crate::hybrid::{BackendChoice, DeviceSpec, HybridEngine, MultiGpuMode};
         use crate::model::{LoadOptions, Model};
 
@@ -38288,6 +38562,7 @@ mod tests {
 
     #[test]
     fn v017_parallel_gpu_kernels_and_ep_shortlist_and_pp_split_parity() {
+        let _gpu_env_guard = gpu_env_test_guard();
         // 1. CPU checks: asymmetric PP layer partitioning + decoupled EP=2 / TP-shexp sharding.
         assert_eq!(crate::hybrid::DeviceSpec::parse("0,1,2"), Some(crate::hybrid::DeviceSpec::List(vec![0, 1, 2])));
         let ws3 = crate::hybrid::parse_tensor_split_weights("2,1,1").unwrap();
@@ -38999,7 +39274,8 @@ mod tests {
             tp.ar_mode_kind = 0; // auto
             assert_eq!(tp.ar_mode_non_p2p(1 * cfg.n_embd), 1);
             assert_eq!(tp.ar_mode_non_p2p(8 * cfg.n_embd), 1);
-            assert_eq!(tp.ar_mode_non_p2p(16 * cfg.n_embd), 2);
+            assert_eq!(tp.ar_mode_non_p2p(16 * cfg.n_embd), 1);
+            assert_eq!(tp.ar_mode_non_p2p(17 * cfg.n_embd), 2);
             assert_eq!(tp.ar_mode_non_p2p(64 * cfg.n_embd), 2);
             tp.free_all(dev, dev);
             let _ = std::fs::remove_file(&p_path);
@@ -39221,6 +39497,7 @@ mod tests {
 
     #[test]
     fn v026_multi_slot_lockstep_batched_decode_and_ep2_b1_parity() {
+        let _gpu_env_guard = gpu_env_test_guard();
         use std::sync::Arc;
         let eng = crate::hybrid::HybridEngine::init(crate::hybrid::BackendChoice::Auto, None, 2, None);
         let Some(dev) = eng.gpu.as_ref().and_then(|g| g.as_stream_device()) else { return; };
@@ -40816,6 +41093,389 @@ mod tests {
 
         drop(ms);
         drop(mtp);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase8_s2_blk1_blk2_toggles_spill_fallback_and_ar_mode_split() {
+        let d = 6656usize; // Lab Glimmer 30B n_embd
+        assert_eq!(parse_tp_flag_ar_max_b(None), MAX_LOGIT_B);
+        assert_eq!(parse_tp_flag_ar_max_b(Some("16")), 16);
+        assert_eq!(parse_tp_flag_ar_max_b(Some("32")), MAX_LOGIT_B);
+        assert_eq!(parse_tp_flag_ar_max_b(Some("8")), 8);
+        assert_eq!(parse_tp_flag_ar_max_b(Some("0")), 0);
+
+        // Default max_b=16: b_cnt in 1..=16 stays on BF16 Flag-AR (mode 1), >=17 switches to Q8_AR (mode 2).
+        for b_cnt in 1..=MAX_LOGIT_B {
+            assert_eq!(ar_mode_non_p2p_with_max_b(0, b_cnt * d, d, 16), 1);
+        }
+        assert_eq!(ar_mode_non_p2p_with_max_b(0, 17 * d, d, 16), 2);
+        assert_eq!(ar_mode_non_p2p_with_max_b(0, 64 * d, d, 16), 2);
+
+        // Runtime fallback `FERRUM_TP_FLAG_AR_MAX_B=8`: b_cnt=9..=16 immediately falls back to Q8_AR (mode 2) without recompile!
+        for b_cnt in 1..=8 {
+            assert_eq!(ar_mode_non_p2p_with_max_b(0, b_cnt * d, d, 8), 1);
+        }
+        for b_cnt in 9..=16 {
+            assert_eq!(ar_mode_non_p2p_with_max_b(0, b_cnt * d, d, 8), 2);
+        }
+
+        assert_eq!(parse_fused_ffn_b4_b16_mode(None), FusedFfnB4B16Mode::Auto);
+        assert_eq!(parse_fused_ffn_b4_b16_mode(Some("1")), FusedFfnB4B16Mode::Auto);
+        assert_eq!(parse_fused_ffn_b4_b16_mode(Some("b8_grid_y")), FusedFfnB4B16Mode::B8GridY);
+        assert_eq!(parse_fused_ffn_b4_b16_mode(Some("0")), FusedFfnB4B16Mode::Off);
+
+        // Verify `select_q4k_fused_ffn` blk-1 spill fallback & gridDim.y=(b_cnt+7)/8 dispatch:
+        let mut dummy_k: Kernels = unsafe { std::mem::zeroed() };
+        dummy_k.ffn_gu_swiglu_q4_k_b4 = 0x1004 as *mut _;
+        dummy_k.ffn_gu_swiglu_q4_k_b8 = 0x1008 as *mut _;
+        dummy_k.ffn_gu_swiglu_q4_k_b16_w8 = 0x1016 as *mut _;
+        dummy_k.ffn_b4_spill_safe = true;
+        dummy_k.ffn_b8_spill_safe = true;
+        dummy_k.ffn_b16_w8_spill_safe = true;
+
+        assert_eq!(
+            dummy_k.select_q4k_fused_ffn(3, FusedFfnB4B16Mode::Auto),
+            Some((0x1004 as *mut _, 1, 128))
+        );
+        assert_eq!(
+            dummy_k.select_q4k_fused_ffn(8, FusedFfnB4B16Mode::Auto),
+            Some((0x1008 as *mut _, 1, 128))
+        );
+        assert_eq!(
+            dummy_k.select_q4k_fused_ffn(16, FusedFfnB4B16Mode::Auto),
+            Some((0x1016 as *mut _, 1, 256))
+        );
+        // Mode B8GridY forces b8 with gridDim.y = 2 for b_cnt in 9..=16:
+        assert_eq!(
+            dummy_k.select_q4k_fused_ffn(9, FusedFfnB4B16Mode::B8GridY),
+            Some((0x1008 as *mut _, 2, 128))
+        );
+        assert_eq!(
+            dummy_k.select_q4k_fused_ffn(16, FusedFfnB4B16Mode::B8GridY),
+            Some((0x1008 as *mut _, 2, 128))
+        );
+        // Mode Off disables b4 & b16 while keeping Phase-5 b8 untouched:
+        assert_eq!(dummy_k.select_q4k_fused_ffn(4, FusedFfnB4B16Mode::Off), None);
+        assert_eq!(
+            dummy_k.select_q4k_fused_ffn(8, FusedFfnB4B16Mode::Off),
+            Some((0x1008 as *mut _, 1, 128))
+        );
+        assert_eq!(dummy_k.select_q4k_fused_ffn(16, FusedFfnB4B16Mode::Off), None);
+
+        // Simulated sm_75 local spill on `b16_w8`: Auto MUST fall back to 0-spill `b8` with `gridDim.y = 2`!
+        dummy_k.ffn_b16_w8_spill_safe = false;
+        assert_eq!(
+            dummy_k.select_q4k_fused_ffn(15, FusedFfnB4B16Mode::Auto),
+            Some((0x1008 as *mut _, 2, 128))
+        );
+
+        // b=1 sxq[320] & `!has_dflash_taps()` CUDA-graph invariants strictly preserved:
+        assert_eq!(
+            GPU_STREAM_SRC.matches("__shared__ block_q8_1 sxq[320];").count(),
+            5
+        );
+        assert!(!GPU_STREAM_SRC.contains("q4k_ffn_gu_swiglu_impl<16, 1, 2>"));
+        assert!(!GPU_STREAM_SRC.contains("q4k_ffn_gu_swiglu_impl<4, 16, 1, 2>"));
+        assert!(GPU_STREAM_SRC.contains("q4k_ffn_gu_swiglu_impl<8, 16, 1, 1>"));
+    }
+
+    #[test]
+    fn phase8_s2_gpu_q4k_ffn_b4_b16_w8_b8_gridy_and_flag_ar_numerical_fidelity() {
+        use crate::gguf::{GgufBuilder, GgufValue};
+        use crate::hybrid::{BackendChoice, DeviceSpec, HybridEngine, MultiGpuMode};
+        use crate::model::{LoadOptions, Model};
+        use crate::quant::{dequantize_row, f32_to_f16, GgmlType};
+
+        let probe = HybridEngine::init(BackendChoice::Auto, None, 2, None);
+        let Some(dev0) = probe.gpu.as_ref().and_then(|g| g.as_stream_device()) else {
+            return;
+        };
+        // Verify SG-1 runtime function resource attribute query (`local_size_bytes == 0`):
+        dev0.set_device_active();
+        if let Ok(module) = dev0.compile_module_from_src(GPU_STREAM_SRC, "ferrum_gpu_stream") {
+            for kname in [
+                "q4_ffn_gate_up_swiglu_q4_k_b4",
+                "q4_ffn_gate_up_swiglu_q4_k_b8",
+                "q4_ffn_gate_up_swiglu_q4_k_b16_w8",
+            ] {
+                let fn_ptr = dev0.module_get_fn(module, kname).unwrap();
+                if let Some(attrs) = dev0.query_fn_resource_attrs(fn_ptr) {
+                    assert_eq!(
+                        attrs.local_size_bytes, 0,
+                        "SG-1 spill gate failed on {}: local_size_bytes={} num_regs={}",
+                        kname, attrs.local_size_bytes, attrs.num_regs
+                    );
+                }
+            }
+            for b1_kname in [
+                "q4_qkvg_q4_k_b1_lds",
+                "q4_gemm_q4_k_b1_lds",
+                "q4_gemm_iq4_xs_b1_lds",
+                "q4_gemm_q5_k_b1_lds",
+                "q4_ffn_gate_up_swiglu_q4_k_b1_lds",
+            ] {
+                let fn_ptr = dev0.module_get_fn(module, b1_kname).unwrap();
+                if let Some(attrs) = dev0.query_fn_resource_attrs(fn_ptr) {
+                    assert!(
+                        attrs.shared_size_bytes <= 16384,
+                        "b=1 kernel {} shared_size_bytes={} exceeded sxq[320] budget",
+                        b1_kname,
+                        attrs.shared_size_bytes
+                    );
+                }
+            }
+            dev0.module_unload(module);
+        }
+        drop(probe);
+
+        let pack_q4k_and_f32 = |rows: usize, cols: usize, seed: u32| -> (Vec<u8>, Vec<f32>) {
+            assert_eq!(cols % 256, 0);
+            let nb256 = cols / 256;
+            let mut rng = seed;
+            let mut raw = Vec::with_capacity(rows * nb256 * 144);
+            for _ in 0..(rows * nb256) {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let d_bits = f32_to_f16(0.008 + (((rng >> 16) & 0xff) as f32) * 0.00004);
+                let dm_bits = f32_to_f16(0.020 + (((rng >> 24) & 0x7f) as f32) * 0.00005);
+                raw.extend_from_slice(&d_bits.to_le_bytes());
+                raw.extend_from_slice(&dm_bits.to_le_bytes());
+                for _ in 0..12 {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    raw.push(((rng >> 18) as u8) & 0x1f);
+                }
+                for _ in 0..128 {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    raw.push((rng >> 16) as u8);
+                }
+            }
+            let rb = nb256 * 144;
+            let mut f32_out = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                dequantize_row(
+                    GgmlType::Q4K,
+                    &raw[r * rb..(r + 1) * rb],
+                    &mut f32_out[r * cols..(r + 1) * cols],
+                );
+            }
+            (raw, f32_out)
+        };
+
+        let (vocab, embd, n_heads, n_kv, head_dim, ff) = (128usize, 256usize, 8usize, 4usize, 64usize, 512usize);
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv * head_dim;
+        let mut rng = 0x5280_4096u32;
+        let mut rf = || -> f32 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            (((rng >> 16) as f32) / 32768.0 - 1.0) * 0.05
+        };
+        let mut rv = |n: usize| -> Vec<f32> { (0..n).map(|_| rf()).collect() };
+        let ones = vec![1.0f32; embd];
+        let ones_hd = vec![1.0f32; head_dim];
+        let tokens: Vec<GgufValue> = (0..vocab).map(|i| GgufValue::Str(format!("t{}", i))).collect();
+        let emb_w = rv(vocab * embd);
+        let out_w = rv(vocab * embd);
+
+        let build_header = || {
+            GgufBuilder::new()
+                .kv_str("general.architecture", "muse-glimmer")
+                .kv_str("general.name", "mini-muse-phase8-s2")
+                .kv_u32("muse-glimmer.embedding_length", embd as u32)
+                .kv_u32("muse-glimmer.block_count", 4)
+                .kv_u32("muse-glimmer.feed_forward_length", ff as u32)
+                .kv_u32("muse-glimmer.attention.head_count", n_heads as u32)
+                .kv_u32("muse-glimmer.attention.head_count_kv", n_kv as u32)
+                .kv_u32("muse-glimmer.attention.key_length", head_dim as u32)
+                .kv_u32("muse-glimmer.rope.dimension_count", head_dim as u32)
+                .kv_f32("muse-glimmer.rope.freq_base", 500000.0)
+                .kv_f32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5)
+                .kv_f32("muse-glimmer.logit_scale", 0.25)
+                .kv_f32("muse-glimmer.final_logit_softcapping", 20.0)
+                .kv_u32("muse-glimmer.attention.sliding_window", 32)
+                .kv_arr(
+                    "muse-glimmer.attention.sliding_window_pattern",
+                    vec![true, true, true, false]
+                        .into_iter()
+                        .map(GgufValue::Bool)
+                        .collect(),
+                )
+                .kv_str("tokenizer.ggml.model", "gpt2")
+                .kv_arr("tokenizer.ggml.tokens", tokens.clone())
+                .kv_u32("tokenizer.ggml.eos_token_id", 2)
+                .tensor_f32("token_embd.weight", vec![embd, vocab], &emb_w)
+                .tensor_f32("output.weight", vec![embd, vocab], &out_w)
+                .tensor_f32("output_norm.weight", vec![embd], &ones)
+        };
+        let mut qb = build_header();
+        let mut fb = build_header();
+        for l in 0..4usize {
+            let p = format!("blk.{}", l);
+            let sbase = 0x9100_0000u32 + (l as u32) * 31;
+            let (wq_q, wq_f) = pack_q4k_and_f32(q_dim, embd, sbase + 1);
+            let (wgt_q, wgt_f) = pack_q4k_and_f32(q_dim, embd, sbase + 2);
+            let (wk_q, wk_f) = pack_q4k_and_f32(kv_dim, embd, sbase + 3);
+            let (wv_q, wv_f) = pack_q4k_and_f32(kv_dim, embd, sbase + 4);
+            let (wo_q, wo_f) = pack_q4k_and_f32(embd, q_dim, sbase + 5);
+            let (wfg_q, wfg_f) = pack_q4k_and_f32(ff, embd, sbase + 6);
+            let (wfu_q, wfu_f) = pack_q4k_and_f32(ff, embd, sbase + 7);
+            let (wfd_q, wfd_f) = pack_q4k_and_f32(embd, ff, sbase + 8);
+
+            qb = qb
+                .tensor_f32(&format!("{}.attn_norm.weight", p), vec![embd], &ones)
+                .tensor_raw(&format!("{}.attn_q.weight", p), vec![embd, q_dim], GgmlType::Q4K, wq_q)
+                .tensor_raw(&format!("{}.attn_gate.weight", p), vec![embd, q_dim], GgmlType::Q4K, wgt_q)
+                .tensor_raw(&format!("{}.attn_k.weight", p), vec![embd, kv_dim], GgmlType::Q4K, wk_q)
+                .tensor_raw(&format!("{}.attn_v.weight", p), vec![embd, kv_dim], GgmlType::Q4K, wv_q)
+                .tensor_f32(&format!("{}.attn_q_norm.weight", p), vec![head_dim], &ones_hd)
+                .tensor_f32(&format!("{}.attn_k_norm.weight", p), vec![head_dim], &ones_hd)
+                .tensor_raw(&format!("{}.attn_output.weight", p), vec![q_dim, embd], GgmlType::Q4K, wo_q)
+                .tensor_f32(&format!("{}.attn_post_norm.weight", p), vec![embd], &ones)
+                .tensor_f32(&format!("{}.ffn_norm.weight", p), vec![embd], &ones)
+                .tensor_raw(&format!("{}.ffn_gate.weight", p), vec![embd, ff], GgmlType::Q4K, wfg_q)
+                .tensor_raw(&format!("{}.ffn_up.weight", p), vec![embd, ff], GgmlType::Q4K, wfu_q)
+                .tensor_raw(&format!("{}.ffn_down.weight", p), vec![ff, embd], GgmlType::Q4K, wfd_q)
+                .tensor_f32(&format!("{}.ffn_post_norm.weight", p), vec![embd], &ones);
+
+            fb = fb
+                .tensor_f32(&format!("{}.attn_norm.weight", p), vec![embd], &ones)
+                .tensor_f32(&format!("{}.attn_q.weight", p), vec![embd, q_dim], &wq_f)
+                .tensor_f32(&format!("{}.attn_gate.weight", p), vec![embd, q_dim], &wgt_f)
+                .tensor_f32(&format!("{}.attn_k.weight", p), vec![embd, kv_dim], &wk_f)
+                .tensor_f32(&format!("{}.attn_v.weight", p), vec![embd, kv_dim], &wv_f)
+                .tensor_f32(&format!("{}.attn_q_norm.weight", p), vec![head_dim], &ones_hd)
+                .tensor_f32(&format!("{}.attn_k_norm.weight", p), vec![head_dim], &ones_hd)
+                .tensor_f32(&format!("{}.attn_output.weight", p), vec![q_dim, embd], &wo_f)
+                .tensor_f32(&format!("{}.attn_post_norm.weight", p), vec![embd], &ones)
+                .tensor_f32(&format!("{}.ffn_norm.weight", p), vec![embd], &ones)
+                .tensor_f32(&format!("{}.ffn_gate.weight", p), vec![embd, ff], &wfg_f)
+                .tensor_f32(&format!("{}.ffn_up.weight", p), vec![embd, ff], &wfu_f)
+                .tensor_f32(&format!("{}.ffn_down.weight", p), vec![ff, embd], &wfd_f)
+                .tensor_f32(&format!("{}.ffn_post_norm.weight", p), vec![embd], &ones);
+        }
+
+        let dir = std::env::temp_dir().join(format!("ferrum_phase8_s2_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let q4_path = dir.join("q4k.gguf");
+        let f32_path = dir.join("f32.gguf");
+        let df_path = dir.join("dflash.gguf");
+        std::fs::write(&q4_path, qb.build()).unwrap();
+        std::fs::write(&f32_path, fb.build()).unwrap();
+        std::fs::write(&df_path, build_mini_dflash2_gguf(embd, vocab)).unwrap();
+
+        let eng_f32 = HybridEngine::init(BackendChoice::Auto, None, 2, None);
+        let mut opts_f32 = LoadOptions::default();
+        opts_f32.n_slots = 1;
+        opts_f32.n_ctx = 128;
+        opts_f32.unified_kv = true;
+        let mf32 = Model::load(&f32_path, eng_f32, opts_f32, None).unwrap();
+
+        let eng_tp = HybridEngine::init_multi(
+            BackendChoice::Auto,
+            DeviceSpec::Pair(0, 0),
+            MultiGpuMode::Tp,
+            None,
+            2,
+            None,
+        );
+        let mut opts_tp = LoadOptions::default();
+        opts_tp.n_slots = 1;
+        opts_tp.n_ctx = 128;
+        opts_tp.unified_kv = true;
+        opts_tp.draft_model_path = Some(df_path);
+        let mtp = Model::load(&q4_path, eng_tp, opts_tp, None).unwrap();
+        assert_eq!(mtp.opts.spec_draft_p_min, 0.5);
+
+        let cosine_and_max_diff = |a: &[f32], b: &[f32]| -> (f64, f32) {
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            let mut md = 0.0f32;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                dot += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nb += (y as f64) * (y as f64);
+                md = md.max((x - y).abs());
+            }
+            (dot / (na.sqrt() * nb.sqrt()).max(1e-12), md)
+        };
+
+        // Test all 2x2 ablation combinations across `b_cnt` in {3 (`b4`), 8 (`b8`), 12 (`9..=16`), 16 (`b=16 Flag-AR vs Q8_AR`)}!
+        let seq16: Vec<u32> = (1..=16).map(|i| (i * 3) as u32).collect();
+        for &(ar_max_b, ffn_mode) in &[("16", "1"), ("16", "b8_grid_y"), ("16", "0"), ("8", "1")] {
+            set_tp_flag_ar_max_b_override(Some(parse_tp_flag_ar_max_b(Some(ar_max_b))));
+            set_fused_ffn_b4_b16_mode_override(Some(parse_fused_ffn_b4_b16_mode(Some(ffn_mode))));
+            for &blen in &[3usize, 8, 12, 16] {
+                let p_case = &seq16[..blen];
+                let mut pf = mf32.new_kv_pool();
+                let (sf, rf_r, _) = pf.acquire_slot(p_case).unwrap();
+                mf32.notify_slot_acquired(sf, rf_r);
+                let (tok_f32, _, l_f32) =
+                    mf32.eval_tokens_prefill_with_params(&mut pf.slots[sf], p_case, None, true, false);
+
+                let mut pq = mtp.new_kv_pool();
+                let (sq, rq, _) = pq.acquire_slot(p_case).unwrap();
+                mtp.notify_slot_acquired(sq, rq);
+                let (tok_q, _, l_q) =
+                    mtp.eval_tokens_prefill_with_params(&mut pq.slots[sq], p_case, None, true, false);
+
+                let (cos, max_diff) = cosine_and_max_diff(&l_f32, &l_q);
+                assert!(
+                    cos >= 0.99995 && max_diff <= 0.05,
+                    "S2 Tier-2 numerical fidelity failed (ar_max_b={}, ffn={}, b_cnt={}): cos={} max_diff={}",
+                    ar_max_b,
+                    ffn_mode,
+                    blen,
+                    cos,
+                    max_diff
+                );
+                assert_eq!(tok_q, tok_f32, "top-1 mismatch on fixed prefix (ar={}, ffn={}, b={})", ar_max_b, ffn_mode, blen);
+            }
+        }
+        set_tp_flag_ar_max_b_override(None);
+        set_fused_ffn_b4_b16_mode_override(None);
+
+        // Verify Tier-1 lossless verify invariant across `n_max` in {0, 3, 7, 15} under default S2 (`b16_w8` + `Flag-AR@b16`):
+        let prompt = &seq16[..8];
+        let mut p_ref = mtp.new_kv_pool();
+        let (sr, rr, _) = p_ref.acquire_slot(prompt).unwrap();
+        mtp.notify_slot_acquired(sr, rr);
+        let (f0, _, _) = mtp.eval_tokens_prefill_with_params(&mut p_ref.slots[sr], prompt, None, false, false);
+        let mut ref_gen = vec![f0.unwrap()];
+        let mut cur = ref_gen[0];
+        while ref_gen.len() < 16 {
+            let (nx, _) = mtp.eval_single_argmax(&mut p_ref.slots[sr], cur);
+            cur = nx.unwrap();
+            ref_gen.push(cur);
+        }
+        let mut sampler = crate::sampler::Sampler::new(7);
+        for n_max in [3usize, 7, 15] {
+            let mut sp = crate::sampler::SamplingParams::default();
+            sp.temperature = 0.0;
+            sp.spec_n_max_override = Some(n_max);
+            sp.spec_p_min_override = Some(0.0);
+            let mut pool = mtp.new_kv_pool();
+            let (sid, ruse, _) = pool.acquire_slot(prompt).unwrap();
+            mtp.notify_slot_acquired(sid, ruse);
+            let (first, _, _) = mtp.eval_tokens_prefill_with_params(&mut pool.slots[sid], prompt, None, false, false);
+            let mut gen = vec![first.unwrap()];
+            let mut ctok = gen[0];
+            while gen.len() < 16 {
+                let (_dp, _da, toks) = mtp
+                    .gpu_dflash_step_with_sampler(&mut pool.slots[sid], ctok, n_max, &mut sampler, prompt, &sp)
+                    .unwrap();
+                for &t in &toks {
+                    gen.push(t);
+                    ctok = t;
+                    if gen.len() >= 16 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(gen, ref_gen, "Phase-8 S2 DFlash2 verify parity failed at n_max={}", n_max);
+        }
+
+        drop(mtp);
+        drop(mf32);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

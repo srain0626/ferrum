@@ -945,6 +945,16 @@ fn is_mtp_patch_gguf(path: &Path) -> bool {
         && !g.tensors.contains_key("token_embd.weight")
 }
 
+/// Minimum verified sidecar d1 proposals before a cold slot may unlock
+/// multi-draft (depth-2 chain, suffix graft, width-2 runner-up) or the
+/// relaxed low-margin tier. The accept EMA starts at 0.20 and two accepted
+/// depth-1 drafts already push it to 0.42, past every unlock threshold, so
+/// EMA alone lets an untrained sidecar flood depth-2 drafts on luck (the
+/// proposals it was judged on were high-margin-selected, biasing the EMA
+/// up). 16 samples keeps trained-sidecar unlock fast (~16 depth-1 steps)
+/// while requiring sustained, not lucky, acceptance.
+const AUTO_MTP_MULTI_DRAFT_MIN_SAMPLES: u32 = 16;
+
 #[derive(Clone, Debug)]
 struct DenseAutoMtpPending {
     drafts: Vec<u32>,
@@ -7282,6 +7292,7 @@ impl Model {
         self.embed_row(cur_tok, &mut cur_emb);
 
         let mut tree_nodes: Vec<crate::gpu_stream::DraftTreeNode> = Vec::new();
+        let mut sidecar_drafted = false;
         if has_gpu_amtp && eff_max > 0 {
             let st = amtp_snap.as_ref().unwrap();
             let gm = st.gpu.as_ref().unwrap();
@@ -7315,9 +7326,14 @@ impl Model {
             // `mtp_accept_ema = 0.20`, so an under-trained 16-step sidecar must prove itself on
             // high-margin proposals (`>= 1.05`) before unlocking relaxed drafting, while a well-
             // trained sidecar (`ema >= 0.40`) quickly earns `0.15` low-margin + depth-2 drafting.
-            let min_d1_margin = if slot.mtp_accept_ema >= 0.40 {
+            // Relaxed tiers additionally require minimum verified-sample counts: the EMA crosses
+            // 0.40 after just two accepted depth-1 drafts, which is luck, not evidence.
+            let multi_draft_ok = slot.mtp_draft_samples >= AUTO_MTP_MULTI_DRAFT_MIN_SAMPLES;
+            let min_d1_margin = if slot.mtp_accept_ema >= 0.40 && multi_draft_ok {
                 0.15
-            } else if slot.mtp_accept_ema >= 0.28 {
+            } else if slot.mtp_accept_ema >= 0.28
+                && slot.mtp_draft_samples >= AUTO_MTP_MULTI_DRAFT_MIN_SAMPLES / 2
+            {
                 0.55
             } else if slot.mtp_accept_ema >= 0.16 {
                 1.05
@@ -7328,6 +7344,7 @@ impl Model {
                 drafts.clear();
             }
             if !drafts.is_empty() {
+                sidecar_drafted = true;
                 let d1 = drafts[0];
                 tree_nodes.push(crate::gpu_stream::DraftTreeNode {
                     tok: d1,
@@ -7337,7 +7354,7 @@ impl Model {
                     q_dist: Vec::new(),
                 });
                 let mut d2_opt: Option<u32> = None;
-                let chain_cap = if d1_margin < 1.35 || slot.mtp_accept_ema < 0.36 {
+                let chain_cap = if d1_margin < 1.35 || slot.mtp_accept_ema < 0.36 || !multi_draft_ok {
                     1
                 } else if slot.mtp_accept_ema >= 0.62 {
                     eff_max.min(5)
@@ -7365,7 +7382,7 @@ impl Model {
                         q_dist: Vec::new(),
                     });
                 }
-                if slot.mtp_accept_ema >= 0.36 && eff_max >= 2 && 1 + tree_nodes.len() < MAX_LOGIT_B {
+                if multi_draft_ok && slot.mtp_accept_ema >= 0.36 && eff_max >= 2 && 1 + tree_nodes.len() < MAX_LOGIT_B {
                     let tail_start = slot.tokens.len().saturating_sub(15);
                     let mut tail = Vec::with_capacity(slot.tokens.len() - tail_start + 1);
                     tail.extend_from_slice(&slot.tokens[tail_start..]);
@@ -7462,7 +7479,9 @@ impl Model {
             let mut tail = Vec::with_capacity(slot.tokens.len() - tail_start + 1);
             tail.extend_from_slice(&slot.tokens[tail_start..]);
             tail.push(cur_tok);
-            let max_cb = if slot.mtp_accept_ema >= 0.36 {
+            let max_cb = if slot.mtp_accept_ema >= 0.36
+                && slot.mtp_draft_samples >= AUTO_MTP_MULTI_DRAFT_MIN_SAMPLES
+            {
                 eff_max.min(3)
             } else {
                 1
@@ -7723,7 +7742,9 @@ impl Model {
                 self.embed_row(tok, &mut committed_embs[m * d..(m + 1) * d]);
             }
             let next_pos = pos + keep_b;
-            let amtp_depth = if slot.mtp_accept_ema >= 0.62 {
+            let amtp_depth = if slot.mtp_draft_samples < AUTO_MTP_MULTI_DRAFT_MIN_SAMPLES {
+                1
+            } else if slot.mtp_accept_ema >= 0.62 {
                 eff_max.min(5)
             } else if slot.mtp_accept_ema >= 0.50 {
                 eff_max.min(4)
@@ -7781,6 +7802,9 @@ impl Model {
         if draft_proposed > 0 {
             let step_acc = (accepted as f32 / draft_proposed as f32).clamp(0.0, 1.0);
             slot.mtp_accept_ema = 0.85 * slot.mtp_accept_ema + 0.15 * step_acc;
+        }
+        if sidecar_drafted {
+            slot.mtp_draft_samples = slot.mtp_draft_samples.saturating_add(1);
         }
         slot.spec_adapt.record(draft_depth_max, accepted);
         let tail_start = slot.tokens.len().saturating_sub(4095);

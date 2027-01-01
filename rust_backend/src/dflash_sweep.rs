@@ -84,6 +84,18 @@ pub fn default_phase8_probes() -> Vec<SweepProbe> {
     ]
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParityMode {
+    /// Phase-8 S1 strict cross-kernel SHA-256 rollout equality (`spec_n_max > 0` == `spec_n_max == 0`).
+    StrictDenseRollout,
+    /// Phase-8 S2 blk-2 two-tier parity:
+    ///   (Tier 1 — Hard Gate): exact self-consistent verify trunk invariant across `p_min` arms at fixed `n_max`,
+    ///                         plus `U+FFFD == 0` and `cache_n == 0`.
+    ///   (Tier 2 — Informational Telemetry): `parity_vs_dense` records whether free-running `b=16` (`dp4a_u8s8` + `BF16 Flag-AR`)
+    ///                         diverged from `b=1` (`dot_q4_k_one`) on a near-tied greedy logit without triggering a false `REJECT_PARITY`.
+    S2VerifySelfConsistent,
+}
+
 #[derive(Clone, Debug)]
 pub struct SweepConfig {
     pub base_url: String,
@@ -99,6 +111,8 @@ pub struct SweepConfig {
     pub min_dense_tps: f64,
     pub min_s0_mean_tps: f64,
     pub min_promote_mean_tps: f64,
+    pub s1_incumbent_mean_tps: Option<f64>,
+    pub parity_mode: ParityMode,
     pub target_80_tps: f64,
     pub strict_phase5_acc_floor: bool,
     pub min_tokens_per_arm: usize,
@@ -121,6 +135,8 @@ impl SweepConfig {
             min_dense_tps: LAB_MIN_DENSE_CANARY_TPS,
             min_s0_mean_tps: LAB_MIN_S0_REPRO_MEAN_TPS,
             min_promote_mean_tps: LAB_MIN_PROMOTE_MEAN_TPS,
+            s1_incumbent_mean_tps: None,
+            parity_mode: ParityMode::StrictDenseRollout,
             target_80_tps: LAB_TARGET_80_TPS,
             strict_phase5_acc_floor: true,
             min_tokens_per_arm: GATE_MIN_TOKENS_PER_ARM,
@@ -135,6 +151,14 @@ impl SweepConfig {
         cfg.min_promote_mean_tps = 0.0;
         cfg.strict_phase5_acc_floor = false;
         cfg
+    }
+
+    pub fn effective_promote_floor_tps(&self) -> f64 {
+        let base = self
+            .s1_incumbent_mean_tps
+            .map(|s1| (s1.max(LAB_PHASE5_MEAN_TPS)) * GATE_MIN_SPEEDUP)
+            .unwrap_or(self.min_promote_mean_tps);
+        base.max(self.min_promote_mean_tps)
     }
 }
 
@@ -161,6 +185,7 @@ pub struct ProbeRunSample {
     pub ufffd_count: usize,
     pub text_sha256: String,
     pub parity_vs_dense: bool,
+    pub parity_vs_verify_ref: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -181,6 +206,7 @@ pub struct ArmSummary {
     pub all_cache_zero: bool,
     pub all_utf8_clean: bool,
     pub all_parity_ok: bool,
+    pub all_dense_rollout_exact: bool,
     pub spec_adapt_any_active: bool,
     pub gate_vs_incumbent: Option<GateOutcome>,
     pub speedup_vs_incumbent: Option<f64>,
@@ -237,6 +263,8 @@ pub struct S1SweepReport {
     pub s3_route: Option<S3RouteDecision>,
     pub best_valid_arm_label: String,
     pub best_valid_mean_tps: f64,
+    pub effective_promote_floor_tps: f64,
+    pub parity_mode: ParityMode,
     pub target_80_tps: f64,
     pub meets_80_target: bool,
     pub release_hold: bool,
@@ -296,6 +324,17 @@ impl S1SweepReport {
         gates.insert(
             "gate_min_tokens_per_arm".into(),
             json::Val::Num(GATE_MIN_TOKENS_PER_ARM as f64),
+        );
+        gates.insert(
+            "effective_promote_floor_tps".into(),
+            json::Val::Num(round2(self.effective_promote_floor_tps)),
+        );
+        gates.insert(
+            "parity_mode".into(),
+            json::Val::Str(match self.parity_mode {
+                ParityMode::StrictDenseRollout => "strict_dense_rollout".into(),
+                ParityMode::S2VerifySelfConsistent => "s2_verify_self_consistent".into(),
+            }),
         );
         root.insert("gate_constants".into(), json::Val::Obj(gates));
 
@@ -426,6 +465,10 @@ fn arm_to_json(a: &ArmSummary) -> json::Val {
     m.insert("all_utf8_clean".into(), json::Val::Bool(a.all_utf8_clean));
     m.insert("all_parity_ok".into(), json::Val::Bool(a.all_parity_ok));
     m.insert(
+        "all_dense_rollout_exact".into(),
+        json::Val::Bool(a.all_dense_rollout_exact),
+    );
+    m.insert(
         "spec_adapt_any_active".into(),
         json::Val::Bool(a.spec_adapt_any_active),
     );
@@ -474,6 +517,10 @@ fn arm_to_json(a: &ArmSummary) -> json::Val {
             sm.insert("ufffd_count".into(), json::Val::Num(s.ufffd_count as f64));
             sm.insert("text_sha256".into(), json::Val::Str(s.text_sha256.clone()));
             sm.insert("parity_vs_dense".into(), json::Val::Bool(s.parity_vs_dense));
+            sm.insert(
+                "parity_vs_verify_ref".into(),
+                json::Val::Bool(s.parity_vs_verify_ref),
+            );
             json::Val::Obj(sm)
         })
         .collect();
@@ -560,6 +607,7 @@ fn run_single_arm(
     spec_n_max: usize,
     spec_p_min: f32,
     dense_hashes: Option<&[String]>,
+    verify_ref_hashes: Option<&[String]>,
 ) -> Result<ArmSummary, String> {
     let mut samples = Vec::with_capacity(cfg.probes.len());
     for (idx, probe) in cfg.probes.iter().enumerate() {
@@ -679,6 +727,10 @@ fn run_single_arm(
             .and_then(|hs| hs.get(idx))
             .map(|h| h == &text_sha256)
             .unwrap_or(true);
+        let parity_vs_verify_ref = verify_ref_hashes
+            .and_then(|hs| hs.get(idx))
+            .map(|h| h == &text_sha256)
+            .unwrap_or(true);
 
         samples.push(ProbeRunSample {
             probe_id: probe.id.clone(),
@@ -702,6 +754,7 @@ fn run_single_arm(
             ufffd_count,
             text_sha256,
             parity_vs_dense,
+            parity_vs_verify_ref,
         });
     }
 
@@ -740,7 +793,11 @@ fn run_single_arm(
     let mean_tok_per_step = samples.iter().map(|s| s.tok_per_step).sum::<f64>() / n;
     let all_cache_zero = samples.iter().all(|s| s.cache_n == 0);
     let all_utf8_clean = samples.iter().all(|s| s.ufffd_count == 0);
-    let all_parity_ok = samples.iter().all(|s| s.parity_vs_dense);
+    let all_dense_rollout_exact = samples.iter().all(|s| s.parity_vs_dense);
+    let all_parity_ok = match cfg.parity_mode {
+        ParityMode::StrictDenseRollout => all_dense_rollout_exact,
+        ParityMode::S2VerifySelfConsistent => samples.iter().all(|s| s.parity_vs_verify_ref),
+    };
     let spec_adapt_any_active = samples.iter().any(|s| s.spec_adapt_active);
 
     Ok(ArmSummary {
@@ -760,6 +817,7 @@ fn run_single_arm(
         all_cache_zero,
         all_utf8_clean,
         all_parity_ok,
+        all_dense_rollout_exact,
         spec_adapt_any_active,
         gate_vs_incumbent: None,
         speedup_vs_incumbent: None,
@@ -928,199 +986,135 @@ pub fn run_s1_http_sweep(cfg: &SweepConfig) -> Result<S1SweepReport, String> {
         )?;
     }
 
+    let eff_promote_floor = cfg.effective_promote_floor_tps();
+    let abort_report = |status: CanaryStatus,
+                        dense: ArmSummary,
+                        inc: Option<ArmSummary>|
+     -> S1SweepReport {
+        S1SweepReport {
+            timestamp: iso_timestamp_now(),
+            base_url: cfg.base_url.clone(),
+            canary_status: status,
+            best_valid_arm_label: dense.label.clone(),
+            best_valid_mean_tps: dense.mean_tg_tps,
+            effective_promote_floor_tps: eff_promote_floor,
+            parity_mode: cfg.parity_mode,
+            dense_arm: dense,
+            incumbent_arm: inc,
+            arm_a_runs: Vec::new(),
+            arm_b_runs: Vec::new(),
+            p_min_decision: None,
+            s3_route: None,
+            target_80_tps: cfg.target_80_tps,
+            meets_80_target: false,
+            release_hold: true,
+            elapsed_s: t0.elapsed().as_secs_f64(),
+        }
+    };
+
     // Step 1: Dense `b=1` canary (`spec_n_max = 0`, `cache_prompt = false`).
-    let dense_arm = run_single_arm(cfg, 0, 0.50, None)?;
+    let dense_arm = run_single_arm(cfg, 0, 0.50, None, None)?;
     let dense_hashes: Vec<String> = dense_arm
         .samples
         .iter()
         .map(|s| s.text_sha256.clone())
         .collect();
     if !dense_arm.all_cache_zero {
-        return Ok(S1SweepReport {
-            timestamp: iso_timestamp_now(),
-            base_url: cfg.base_url.clone(),
-            canary_status: CanaryStatus::AbortRollbackToBaseline(
+        return Ok(abort_report(
+            CanaryStatus::AbortRollbackToBaseline(
                 "Dense canary violated clean-slot isolation (cache_n != 0)".to_string(),
             ),
-            best_valid_arm_label: dense_arm.label.clone(),
-            best_valid_mean_tps: dense_arm.mean_tg_tps,
             dense_arm,
-            incumbent_arm: None,
-            arm_a_runs: Vec::new(),
-            arm_b_runs: Vec::new(),
-            p_min_decision: None,
-            s3_route: None,
-            target_80_tps: cfg.target_80_tps,
-            meets_80_target: false,
-            release_hold: true,
-            elapsed_s: t0.elapsed().as_secs_f64(),
-        });
+            None,
+        ));
     }
     if !dense_arm.all_utf8_clean {
-        return Ok(S1SweepReport {
-            timestamp: iso_timestamp_now(),
-            base_url: cfg.base_url.clone(),
-            canary_status: CanaryStatus::AbortRollbackToBaseline(
+        return Ok(abort_report(
+            CanaryStatus::AbortRollbackToBaseline(
                 "Dense canary output contained U+FFFD replacement characters".to_string(),
             ),
-            best_valid_arm_label: dense_arm.label.clone(),
-            best_valid_mean_tps: dense_arm.mean_tg_tps,
             dense_arm,
-            incumbent_arm: None,
-            arm_a_runs: Vec::new(),
-            arm_b_runs: Vec::new(),
-            p_min_decision: None,
-            s3_route: None,
-            target_80_tps: cfg.target_80_tps,
-            meets_80_target: false,
-            release_hold: true,
-            elapsed_s: t0.elapsed().as_secs_f64(),
-        });
+            None,
+        ));
     }
     if dense_arm.total_draft_proposed != 0 {
-        return Ok(S1SweepReport {
-            timestamp: iso_timestamp_now(),
-            base_url: cfg.base_url.clone(),
-            canary_status: CanaryStatus::AbortRollbackToBaseline(format!(
+        return Ok(abort_report(
+            CanaryStatus::AbortRollbackToBaseline(format!(
                 "Dense spec_n_max=0 canary proposed {} draft tokens (expected 0)",
                 dense_arm.total_draft_proposed
             )),
-            best_valid_arm_label: dense_arm.label.clone(),
-            best_valid_mean_tps: dense_arm.mean_tg_tps,
             dense_arm,
-            incumbent_arm: None,
-            arm_a_runs: Vec::new(),
-            arm_b_runs: Vec::new(),
-            p_min_decision: None,
-            s3_route: None,
-            target_80_tps: cfg.target_80_tps,
-            meets_80_target: false,
-            release_hold: true,
-            elapsed_s: t0.elapsed().as_secs_f64(),
-        });
+            None,
+        ));
     }
     if dense_arm.mean_tg_tps < cfg.min_dense_tps {
-        return Ok(S1SweepReport {
-            timestamp: iso_timestamp_now(),
-            base_url: cfg.base_url.clone(),
-            canary_status: CanaryStatus::AbortRollbackToBaseline(format!(
+        return Ok(abort_report(
+            CanaryStatus::AbortRollbackToBaseline(format!(
                 "Dense spec_n_max=0 mean {:.2} tok/s < {:.2} tok/s canary floor (<25s rollback to df3ea7e1)",
                 dense_arm.mean_tg_tps, cfg.min_dense_tps
             )),
-            best_valid_arm_label: dense_arm.label.clone(),
-            best_valid_mean_tps: dense_arm.mean_tg_tps,
             dense_arm,
-            incumbent_arm: None,
-            arm_a_runs: Vec::new(),
-            arm_b_runs: Vec::new(),
-            p_min_decision: None,
-            s3_route: None,
-            target_80_tps: cfg.target_80_tps,
-            meets_80_target: false,
-            release_hold: true,
-            elapsed_s: t0.elapsed().as_secs_f64(),
-        });
+            None,
+        ));
     }
 
-    // Step 2: S0 incumbent baseline reproduction (`spec_n_max = 15`, `spec_p_min = 0.50`).
-    let incumbent_arm = run_single_arm(cfg, cfg.arm_a_n_max, 0.50, Some(&dense_hashes))?;
+    // Step 2: S0/S2 verify incumbent reproduction (`spec_n_max = 15`, `spec_p_min = 0.50`).
+    let incumbent_arm = run_single_arm(cfg, cfg.arm_a_n_max, 0.50, Some(&dense_hashes), None)?;
     if !incumbent_arm.all_parity_ok || !incumbent_arm.all_utf8_clean || !incumbent_arm.all_cache_zero {
-        return Ok(S1SweepReport {
-            timestamp: iso_timestamp_now(),
-            base_url: cfg.base_url.clone(),
-            canary_status: CanaryStatus::AbortRollbackToBaseline(format!(
+        return Ok(abort_report(
+            CanaryStatus::AbortRollbackToBaseline(format!(
                 "S0 incumbent ({}) failed parity/UTF-8/clean-slot gate (parity={}, utf8={}, cache_zero={})",
                 incumbent_arm.label,
                 incumbent_arm.all_parity_ok,
                 incumbent_arm.all_utf8_clean,
                 incumbent_arm.all_cache_zero
             )),
-            best_valid_arm_label: dense_arm.label.clone(),
-            best_valid_mean_tps: dense_arm.mean_tg_tps,
             dense_arm,
-            incumbent_arm: Some(incumbent_arm),
-            arm_a_runs: Vec::new(),
-            arm_b_runs: Vec::new(),
-            p_min_decision: None,
-            s3_route: None,
-            target_80_tps: cfg.target_80_tps,
-            meets_80_target: false,
-            release_hold: true,
-            elapsed_s: t0.elapsed().as_secs_f64(),
-        });
+            Some(incumbent_arm),
+        ));
     }
     if incumbent_arm.spec_adapt_any_active {
-        return Ok(S1SweepReport {
-            timestamp: iso_timestamp_now(),
-            base_url: cfg.base_url.clone(),
-            canary_status: CanaryStatus::AbortRollbackToBaseline(
+        return Ok(abort_report(
+            CanaryStatus::AbortRollbackToBaseline(
                 "spec_adapt was active during S1 sweep (confounds fixed n_max/p_min isolation)"
                     .to_string(),
             ),
-            best_valid_arm_label: dense_arm.label.clone(),
-            best_valid_mean_tps: dense_arm.mean_tg_tps,
             dense_arm,
-            incumbent_arm: Some(incumbent_arm),
-            arm_a_runs: Vec::new(),
-            arm_b_runs: Vec::new(),
-            p_min_decision: None,
-            s3_route: None,
-            target_80_tps: cfg.target_80_tps,
-            meets_80_target: false,
-            release_hold: true,
-            elapsed_s: t0.elapsed().as_secs_f64(),
-        });
+            Some(incumbent_arm),
+        ));
     }
     if incumbent_arm.mean_tg_tps < cfg.min_s0_mean_tps {
-        return Ok(S1SweepReport {
-            timestamp: iso_timestamp_now(),
-            base_url: cfg.base_url.clone(),
-            canary_status: CanaryStatus::AbortRollbackToBaseline(format!(
+        return Ok(abort_report(
+            CanaryStatus::AbortRollbackToBaseline(format!(
                 "S0 incumbent mean {:.2} tok/s < {:.2} tok/s Phase-5 reproduction floor (<25s rollback)",
                 incumbent_arm.mean_tg_tps, cfg.min_s0_mean_tps
             )),
-            best_valid_arm_label: dense_arm.label.clone(),
-            best_valid_mean_tps: dense_arm.mean_tg_tps,
             dense_arm,
-            incumbent_arm: Some(incumbent_arm),
-            arm_a_runs: Vec::new(),
-            arm_b_runs: Vec::new(),
-            p_min_decision: None,
-            s3_route: None,
-            target_80_tps: cfg.target_80_tps,
-            meets_80_target: false,
-            release_hold: true,
-            elapsed_s: t0.elapsed().as_secs_f64(),
-        });
+            Some(incumbent_arm),
+        ));
     }
     if cfg.strict_phase5_acc_floor {
         for (sample, probe) in incumbent_arm.samples.iter().zip(cfg.probes.iter()) {
             if let Some(exp_acc) = probe.expected_phase5_acc {
                 if sample.accept_rate + LAB_ACC_DROP_ABORT_TOL < exp_acc {
-                    return Ok(S1SweepReport {
-                        timestamp: iso_timestamp_now(),
-                        base_url: cfg.base_url.clone(),
-                        canary_status: CanaryStatus::AbortRollbackToBaseline(format!(
+                    return Ok(abort_report(
+                        CanaryStatus::AbortRollbackToBaseline(format!(
                             "S0 incumbent probe '{}' accept_rate {:.3} dropped >= {:.3} below Phase-5 {:.3}",
                             probe.id, sample.accept_rate, LAB_ACC_DROP_ABORT_TOL, exp_acc
                         )),
-                        best_valid_arm_label: dense_arm.label.clone(),
-                        best_valid_mean_tps: dense_arm.mean_tg_tps,
                         dense_arm,
-                        incumbent_arm: Some(incumbent_arm),
-                        arm_a_runs: Vec::new(),
-                        arm_b_runs: Vec::new(),
-                        p_min_decision: None,
-                        s3_route: None,
-                        target_80_tps: cfg.target_80_tps,
-                        meets_80_target: false,
-                        release_hold: true,
-                        elapsed_s: t0.elapsed().as_secs_f64(),
-                    });
+                        Some(incumbent_arm),
+                    ));
                 }
             }
         }
     }
+
+    let b16_verify_hashes: Vec<String> = incumbent_arm
+        .samples
+        .iter()
+        .map(|s| s.text_sha256.clone())
+        .collect();
 
     // Step 3: Arm-A `p_min` grid at `spec_n_max = 15`.
     let mut arm_a_runs = Vec::with_capacity(cfg.arm_a_p_mins.len());
@@ -1134,7 +1128,13 @@ pub fn run_s1_http_sweep(cfg: &SweepConfig) -> Result<S1SweepReport, String> {
             included_050 = true;
             continue;
         }
-        let mut arm = run_single_arm(cfg, cfg.arm_a_n_max, pm, Some(&dense_hashes))?;
+        let mut arm = run_single_arm(
+            cfg,
+            cfg.arm_a_n_max,
+            pm,
+            Some(&dense_hashes),
+            Some(&b16_verify_hashes),
+        )?;
         attach_gate_vs_incumbent(&mut arm, &incumbent_arm, cfg.min_tokens_per_arm);
         arm_a_runs.push(arm);
     }
@@ -1146,7 +1146,7 @@ pub fn run_s1_http_sweep(cfg: &SweepConfig) -> Result<S1SweepReport, String> {
     }
 
     let p_min_decision =
-        select_p_min_decision(&incumbent_arm, &arm_a_runs, cfg.min_promote_mean_tps);
+        select_p_min_decision(&incumbent_arm, &arm_a_runs, eff_promote_floor);
     let chosen_p_min = match &p_min_decision {
         PMinDecision::KeepDefault050 { .. } => 0.50f32,
         PMinDecision::AdoptPMin { best_p_min, .. } => *best_p_min,
@@ -1163,8 +1163,18 @@ pub fn run_s1_http_sweep(cfg: &SweepConfig) -> Result<S1SweepReport, String> {
         b8_grid.push(chosen_p_min);
     }
     let mut arm_b_runs = Vec::with_capacity(b8_grid.len());
+    let mut b8_ref_hashes: Option<Vec<String>> = None;
     for &pm in &b8_grid {
-        let mut arm = run_single_arm(cfg, cfg.arm_b_n_max, pm, Some(&dense_hashes))?;
+        let mut arm = run_single_arm(
+            cfg,
+            cfg.arm_b_n_max,
+            pm,
+            Some(&dense_hashes),
+            b8_ref_hashes.as_deref(),
+        )?;
+        if b8_ref_hashes.is_none() {
+            b8_ref_hashes = Some(arm.samples.iter().map(|s| s.text_sha256.clone()).collect());
+        }
         attach_gate_vs_incumbent(&mut arm, &ref_b16, cfg.min_tokens_per_arm);
         arm_b_runs.push(arm);
     }
@@ -1197,6 +1207,8 @@ pub fn run_s1_http_sweep(cfg: &SweepConfig) -> Result<S1SweepReport, String> {
         s3_route: Some(s3_route),
         best_valid_arm_label: best_valid_label,
         best_valid_mean_tps: best_valid_tps,
+        effective_promote_floor_tps: eff_promote_floor,
+        parity_mode: cfg.parity_mode,
         target_80_tps: cfg.target_80_tps,
         meets_80_target,
         // Phase-8 policy: never auto-lift release hold; <80 tok/s is hard-blocked and >=80 tok/s awaits human sign-off.
@@ -1283,6 +1295,8 @@ fn print_dflash_sweep_help() {
            --min-dense-tps F         Override Dense spec_n_max=0 canary floor\n\
            --min-s0-mean-tps F       Override S0 n_max=15,p_min=0.50 baseline floor\n\
            --min-promote-tps F       Override Arm-A promotion mean tok/s floor\n\
+           --s1-incumbent-tps F      Dynamic S2 promotion anchor: enforce >= 1.03 * max(64.85, F)\n\
+           --s2-parity               Phase-8 S2 blk-2 two-tier parity (hard self-consistent verify + UTF-8; Dense SHA-256 informational)\n\
            --target-tps F            Release-hold target tok/s (default: 80.0)\n\
            --prompts-json PATH       Optional JSON array of {{\"id\",\"category\",\"prompt\"}}\n\
            --out PATH                Write full JSON report atomically to PATH\n"
@@ -1372,6 +1386,16 @@ pub fn run_cli(args: &[String]) -> i32 {
             "--min-promote-tps" if i + 1 < args.len() => {
                 cfg.min_promote_mean_tps = args[i + 1].parse().unwrap_or(cfg.min_promote_mean_tps);
                 i += 2;
+            }
+            "--s1-incumbent-tps" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<f64>() {
+                    cfg.s1_incumbent_mean_tps = Some(v);
+                }
+                i += 2;
+            }
+            "--s2-parity" => {
+                cfg.parity_mode = ParityMode::S2VerifySelfConsistent;
+                i += 1;
             }
             "--target-tps" if i + 1 < args.len() => {
                 cfg.target_80_tps = args[i + 1].parse().unwrap_or(LAB_TARGET_80_TPS);
@@ -2046,5 +2070,78 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase8_s2_two_tier_parity_accepts_consistent_b16_tiebreak_and_rejects_broken_verify() {
+        // Simulate S2 `b=16` (`BF16 Flag-AR` + `dp4a_u8s8`) producing a near-tied 1-ULP rollout string
+        // (`S2_B16_LOSSLESS_VERIFY_STREAM`) across all `n_max=15` `p_min` arms that differs from Dense `b=1`,
+        // while `p_min=0.20` intentionally corrupts verify self-consistency (`BROKEN_VERIFY_RULE_STREAM`).
+        let mut rules = base_phase5_rules();
+        for &(pm, scale) in &[(50usize, 1.07), (35, 1.13), (10, 1.09), (5, 1.05), (0, 1.01)] {
+            rules.insert(
+                (15, pm),
+                MockRule {
+                    tps_prose: LAB_PHASE5_PROSE_TPS * scale,
+                    tps_explainer: LAB_PHASE5_EXPLAINER_TPS * scale,
+                    tps_python: LAB_PHASE5_PYTHON_TPS * scale,
+                    acc_prose: LAB_PHASE5_PROSE_ACC,
+                    acc_explainer: LAB_PHASE5_EXPLAINER_ACC,
+                    acc_python: LAB_PHASE5_PYTHON_ACC,
+                    corrupt_text: Some("S2_B16_LOSSLESS_VERIFY_STREAM"),
+                    forced_cache_n: 0,
+                },
+            );
+        }
+        rules.insert(
+            (15, 20),
+            MockRule {
+                tps_prose: 95.0,
+                tps_explainer: 92.0,
+                tps_python: 99.0,
+                acc_prose: 0.50,
+                acc_explainer: 0.45,
+                acc_python: 0.60,
+                corrupt_text: Some("BROKEN_VERIFY_RULE_STREAM"),
+                forced_cache_n: 0,
+            },
+        );
+
+        let (url, _seen, handle) = spawn_mock_s1_server(34, rules);
+        let mut cfg = SweepConfig::lab_glimmer_tp2(&url);
+        cfg.parity_mode = ParityMode::S2VerifySelfConsistent;
+        cfg.s1_incumbent_mean_tps = Some(68.00); // Dynamic S2 floor = 68.00 * 1.03 = 70.04 tok/s
+        assert!((cfg.effective_promote_floor_tps() - 68.00 * 1.03).abs() < 1e-6);
+
+        let rep = run_s1_http_sweep(&cfg).unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(rep.canary_status, CanaryStatus::Pass);
+        let inc = rep.incumbent_arm.as_ref().unwrap();
+        assert!(inc.all_parity_ok, "Tier-1 self-consistent verify must pass");
+        assert!(
+            !inc.all_dense_rollout_exact,
+            "Tier-2 Dense rollout divergence must still be faithfully recorded in telemetry"
+        );
+
+        let broken_020 = rep
+            .arm_a_runs
+            .iter()
+            .find(|a| (a.spec_p_min - 0.20).abs() < 1e-5)
+            .unwrap();
+        assert!(!broken_020.all_parity_ok, "Broken verify rule at p_min=0.20 MUST fail Tier-1 parity");
+        assert!(matches!(
+            broken_020.gate_vs_incumbent,
+            Some(GateOutcome::RejectParity(_))
+        ));
+
+        match rep.p_min_decision {
+            Some(PMinDecision::AdoptPMin { best_p_min, mean_tps, .. }) => {
+                assert!((best_p_min - 0.35).abs() < 1e-5);
+                assert!(mean_tps >= 70.04);
+            }
+            other => panic!("expected AdoptPMin(0.35) under S2 two-tier parity, got {:?}", other),
+        }
+        assert!(rep.release_hold);
     }
 }

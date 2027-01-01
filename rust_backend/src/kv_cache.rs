@@ -455,6 +455,10 @@ pub struct Slot {
     pub draining: bool,
     pub last_used_seq: u64,
     pub mtp_accept_ema: f32,
+    /// Verified auto-MTP sidecar d1 proposals since slot reset. The accept
+    /// EMA alone unlocks multi-draft after ~2 lucky accepts (0.20 -> 0.42),
+    /// so depth/width/graft gates also require a minimum sample count.
+    pub mtp_draft_samples: u32,
     /// Per-depth conditional acceptance tracker for adaptive draft budget.
     pub spec_adapt: crate::spec_adapt::SpecAdapt,
     pub n_ctx: usize,
@@ -551,6 +555,7 @@ impl Slot {
             draining: false,
             last_used_seq: 0,
             mtp_accept_ema: 0.20,
+            mtp_draft_samples: 0,
             spec_adapt: crate::spec_adapt::SpecAdapt::default(),
             n_ctx,
             tokens: Vec::new(),
@@ -657,6 +662,7 @@ impl Slot {
         self.n_prompt_tokens = 0;
         self.n_prompt_tokens_cache = 0;
         self.mtp_accept_ema = 0.20;
+        self.mtp_draft_samples = 0;
         self.spec_adapt.decay_to_prior();
         self.ple_token_hist.clear();
         self.last_h_nextn.clear();
