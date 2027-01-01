@@ -26,6 +26,14 @@ pub struct SamplingParams {
     /// When `true`, speculative verification stops accepting further draft tokens after
     /// emitting a partial UTF-8 prefix token so the continuation byte is masked accurately on CPU.
     pub stop_spec_on_partial_utf8: bool,
+    /// Optional per-request override for speculative draft budget `n_max` (`Some(0)` measures plain `b=1` decode without restarting).
+    pub spec_n_max_override: Option<usize>,
+    /// Optional per-request override for DFlash2 `selector_top_k` (`1..=64`) enabling zero-downtime `top_k` sweeps.
+    pub spec_top_k_override: Option<usize>,
+    /// Optional per-request override for speculative draft `p_min` threshold (`0.0..=1.0`).
+    pub spec_p_min_override: Option<f32>,
+    /// Reuse and persist KV prefix cache across HTTP requests (`true` by default; `false` forces clean-slot `reuse_n=0` evaluation for A/B sweeps).
+    pub cache_prompt: bool,
 }
 
 impl Default for SamplingParams {
@@ -44,6 +52,10 @@ impl Default for SamplingParams {
             stop_spec_after_tok: None,
             stop_spec_after_tok_alt: None,
             stop_spec_on_partial_utf8: false,
+            spec_n_max_override: None,
+            spec_top_k_override: None,
+            spec_p_min_override: None,
+            cache_prompt: true,
         }
     }
 }

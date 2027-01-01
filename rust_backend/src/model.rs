@@ -174,6 +174,8 @@ pub struct LoadOptions {
     pub spec_draft_n_max: usize,
     pub spec_n_max_explicit: bool,
     pub spec_draft_p_min: f32,
+    pub spec_p_min_explicit: bool,
+    pub spec_draft_top_k: Option<usize>,
     pub spec_ngram_fallback: bool,
     pub auto_discover_dflash: bool,
     pub draft_model_path: Option<std::path::PathBuf>,
@@ -206,6 +208,8 @@ impl Default for LoadOptions {
             spec_draft_n_max: 0,
             spec_n_max_explicit: false,
             spec_draft_p_min: 0.5,
+            spec_p_min_explicit: false,
+            spec_draft_top_k: None,
             spec_ngram_fallback: false,
             auto_discover_dflash: false,
             draft_model_path: None,
@@ -215,6 +219,23 @@ impl Default for LoadOptions {
             output_lang_strict: false,
             vram_reserve_mb: 512,
             preserve_thinking: true,
+        }
+    }
+}
+
+pub(crate) struct DFlashTapSuspendGuard<'a> {
+    model: &'a Model,
+    single: Option<crate::gpu_stream::DFlashTapBuf>,
+    dual: Option<[Option<crate::gpu_stream::DFlashTapBuf>; 2]>,
+}
+
+impl<'a> Drop for DFlashTapSuspendGuard<'a> {
+    fn drop(&mut self) {
+        if let (Some(plan), Some(saved)) = (self.model.gpu_stream.as_ref(), self.single.take()) {
+            plan.restore_dflash_taps(Some(saved));
+        }
+        if let (Some(dual), Some(saved)) = (self.model.dual_stream.as_ref(), self.dual.take()) {
+            dual.restore_dflash_taps(saved);
         }
     }
 }
@@ -1830,6 +1851,46 @@ impl Model {
         self.dflash.is_some()
     }
 
+    /// Resolve effective per-request speculative decoding parameters (`n_max`, `p_min`,
+    /// optional `top_k`, and whether `spec_adapt` budget throttling is active) for HTTP telemetry.
+    pub fn effective_spec_telemetry(
+        &self,
+        params: &crate::sampler::SamplingParams,
+    ) -> (usize, f32, Option<usize>, bool) {
+        let eff_p_min = params
+            .spec_p_min_override
+            .unwrap_or(self.opts.spec_draft_p_min)
+            .clamp(0.0, 1.0);
+        let eff_top_k = params.spec_top_k_override.or(self.opts.spec_draft_top_k);
+        let spec_adapt_active = (self.cfg.n_experts > 0
+            || std::env::var("FERRUM_SPEC_ADAPT").ok().as_deref() == Some("1"))
+            && crate::spec_adapt::spec_adapt_enabled();
+        if params.spec_n_max_override == Some(0) {
+            return (0, eff_p_min, eff_top_k, spec_adapt_active);
+        }
+        let raw_n_max = params
+            .spec_n_max_override
+            .unwrap_or(self.opts.spec_draft_n_max);
+        let eff_n_max = if self.opts.spec_type == SpecType::DraftDFlash {
+            self.dflash
+                .as_ref()
+                .map(|df| raw_n_max.min(df.block_size().saturating_sub(1)).min(MAX_LOGIT_B - 1))
+                .unwrap_or(0)
+        } else if self.opts.spec_type == SpecType::DraftMtp && self.cfg.n_nextn_layers > 0 {
+            raw_n_max
+        } else if (self.has_dense_auto_mtp() || self.opts.auto_mtp) && self.cfg.n_experts == 0 {
+            raw_n_max
+        } else if matches!(
+            self.opts.spec_type,
+            SpecType::Ngram | SpecType::DraftMtp | SpecType::DraftDFlash
+        ) {
+            raw_n_max
+        } else {
+            0
+        };
+        (eff_n_max, eff_p_min, eff_top_k, spec_adapt_active)
+    }
+
     pub fn has_dense_auto_mtp(&self) -> bool {
         self.dense_auto_mtp.read().ok().and_then(|g| g.as_ref().map(|_| true)).unwrap_or(false)
     }
@@ -2554,9 +2615,32 @@ impl Model {
         }
     }
 
-    /// Run a single-GPU teacher chunk forward pass (`toks.len() <= MAX_BATCH` for `want_topk == 0`,
-    /// or `<= MAX_LOGIT_B` for `want_topk > 0`), projecting the captured DFlash-2 target taps through
-    /// `fc.weight` into `fc_out` (`[toks.len() * n_embd]`) and optionally returning exact GPU Top-K logits.
+    /// Temporarily detach DFlash-2 tap descriptors during an exclusive (`n_slots <= 1`)
+    /// `spec_n_max == 0` Dense `b=1` benchmark request so `can_graph = !has_dflash_taps()`
+    /// stays invariant in `gpu_stream.rs` while pure `b=1` decode incurs zero tap-copy overhead.
+    #[cfg(test)]
+    pub(crate) fn has_active_dflash_taps(&self) -> bool {
+        self.gpu_stream.as_ref().map_or(false, |p| p.has_dflash_taps())
+            || self.dual_stream.as_ref().map_or(false, |d| d.has_dflash_taps())
+    }
+
+    pub(crate) fn suspend_dflash_taps_exclusive(&self) -> Option<DFlashTapSuspendGuard<'_>> {
+        let single = self.gpu_stream.as_ref().and_then(|p| p.take_dflash_taps());
+        let dual = self.dual_stream.as_ref().and_then(|d| d.take_dflash_taps());
+        if single.is_none() && dual.is_none() {
+            return None;
+        }
+        Some(DFlashTapSuspendGuard {
+            model: self,
+            single,
+            dual,
+        })
+    }
+
+    /// Run a Single-GPU or Dual-GPU TP=2 teacher chunk forward pass (`toks.len() <= MAX_BATCH` for
+    /// `want_topk == 0`, or `<= MAX_LOGIT_B` for `want_topk > 0`), projecting the captured DFlash-2
+    /// target taps through `fc.weight` into `fc_out` (`[toks.len() * n_embd]`) and optionally returning
+    /// exact GPU Top-K logits.
     pub fn extract_teacher_chunk_fc_and_topk(
         &self,
         slot: &mut Slot,
@@ -2566,9 +2650,11 @@ impl Model {
         let Some(df) = &self.dflash else {
             return Err("dflash2 engine unavailable".to_string());
         };
-        let Some((plan, dev)) = self.gpu_stream.as_ref().zip(self.stream_gpu()) else {
-            return Err("extract_teacher_chunk_fc_and_topk requires single-GPU stream plan".to_string());
-        };
+        let dual_ctx = self.dual_stream.as_ref().zip(self.stream_gpu_pair());
+        let single_ctx = self.gpu_stream.as_ref().zip(self.stream_gpu());
+        if dual_ctx.is_none() && single_ctx.is_none() {
+            return Err("extract_teacher_chunk_fc_and_topk requires single-GPU or TP=2 stream plan".to_string());
+        }
         if toks.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -2583,26 +2669,58 @@ impl Model {
         } else {
             LogitMode::None
         };
-        let out = plan.forward_trunk_batch_tree(
-            dev,
-            &self.cfg,
-            slot.id,
-            slot.n_past,
-            b_cnt,
-            &emb_batch,
-            &[],
-            -1,
-            -1,
-            false,
-            mode,
-            false,
-            false,
-            true,
-            0,
-            0,
-        )?;
+        let _dual_guard = dual_ctx.map(|_| self.dual_step_mu.lock().unwrap());
+        let step_guard = if dual_ctx.is_none() {
+            single_ctx.map(|(plan, _)| plan.lock_decode_step())
+        } else {
+            None
+        };
+        let out = if let Some((dual, (dev0, dev1))) = dual_ctx {
+            dual.forward_trunk_batch_tree(
+                dev0,
+                dev1,
+                slot.id,
+                slot.n_past,
+                b_cnt,
+                &emb_batch,
+                &[],
+                -1,
+                -1,
+                false,
+                mode,
+                false,
+                false,
+                true,
+                0,
+                0,
+            )?
+        } else if let (Some(sg), Some((_, dev))) = (step_guard.as_ref(), single_ctx) {
+            sg.forward_trunk_batch_tree(
+                dev,
+                &self.cfg,
+                slot.id,
+                slot.n_past,
+                b_cnt,
+                &emb_batch,
+                &[],
+                -1,
+                -1,
+                false,
+                mode,
+                false,
+                false,
+                true,
+                0,
+                0,
+            )?
+        } else {
+            return Err("gpu_stream unavailable".to_string());
+        };
         let mut fc_out = vec![0.0f32; b_cnt * d];
-        df.project_taps_to_host(Some((plan, dev)), b_cnt, &mut fc_out)?;
+        let t_dual = dual_ctx.map(|(du, (d0, d1))| (du, d0, d1));
+        df.project_taps_to_host(single_ctx, t_dual, b_cnt, &mut fc_out)?;
+        drop(step_guard);
+        drop(_dual_guard);
         slot.n_past += b_cnt;
         slot.tokens.extend_from_slice(toks);
         Ok((fc_out, out.topk))
@@ -2819,8 +2937,13 @@ impl Model {
         // ssm/conv/ple state), so KV-only snapshots are exact for it. The
         // layer-state check below keeps that true even if a future arch is
         // misclassified: any live recurrent state disables RAM capture.
+        // DFlash2 keeps a separate 5-layer GPU encoder KV (`enc_k`/`enc_v`) populated
+        // during prefill `inject_kv`, which `snapshot_slot_kv`/`restore_slot_kv` do not
+        // snapshot. Restoring target KV alone would leave stale encoder features from a
+        // previous prompt in the slot and corrupt speculative acceptance.
         if self.opts.kv_ram_cache_mb == 0
             || self.is_gate_bench_active()
+            || self.has_gpu_dflash()
             || self.cfg.arch.has_recurrent()
             || slot.layers.iter().any(|l| {
                 !l.ssm_state.is_empty() || !l.conv_state.is_empty() || !l.ple_conv_state.is_empty()
@@ -2873,7 +2996,11 @@ impl Model {
     /// restore it into `slot_id` and return the new reuse length.
     /// RAM-resident usable prefix length for the prompt (0 when disabled).
     pub fn ram_peek_lcp(&self, prompt: &[u32]) -> usize {
-        if self.opts.kv_ram_cache_mb == 0 || self.is_gate_bench_active() || self.cfg.arch.has_recurrent() {
+        if self.opts.kv_ram_cache_mb == 0
+            || self.is_gate_bench_active()
+            || self.has_gpu_dflash()
+            || self.cfg.arch.has_recurrent()
+        {
             return 0;
         }
         let guard = self.ram_cache_init();
@@ -2881,7 +3008,11 @@ impl Model {
     }
 
     pub fn ram_try_restore(&self, slot_id: usize, prompt: &[u32], reuse_n: usize) -> Option<usize> {
-        if self.opts.kv_ram_cache_mb == 0 || self.is_gate_bench_active() || self.cfg.arch.has_recurrent() {
+        if self.opts.kv_ram_cache_mb == 0
+            || self.is_gate_bench_active()
+            || self.has_gpu_dflash()
+            || self.cfg.arch.has_recurrent()
+        {
             return None;
         }
         let (entry, lcp) = {
@@ -3479,11 +3610,15 @@ impl Model {
                 let has_next_tok = !is_last && offset + chunk < tokens.len();
                 let do_mtp_chunk = want_mtp && self.cfg.n_nextn_layers > 0 && (if has_next_tok { chunk >= 1 } else { chunk >= 2 });
                 let final_end_pos = slot.n_past + (tokens.len() - offset);
-                let do_dflash_chunk = self
-                    .dflash
-                    .as_ref()
-                    .map(|df| pos0 + chunk > final_end_pos.saturating_sub(df.swa_win()))
+                let skip_clean_dense_dflash = params
+                    .map(|p| !p.cache_prompt && p.spec_n_max_override == Some(0))
                     .unwrap_or(false);
+                let do_dflash_chunk = !skip_clean_dense_dflash
+                    && self
+                        .dflash
+                        .as_ref()
+                        .map(|df| pos0 + chunk > final_end_pos.saturating_sub(df.swa_win()))
+                        .unwrap_or(false);
                 let auto_mtp_snap = self.dense_auto_mtp.read().ok().and_then(|g| g.clone());
                 let do_auto_mtp_last_tap = is_last
                     && chunk >= 1
@@ -6685,10 +6820,15 @@ impl Model {
             static M15: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *M15.get_or_init(|| std::env::var("FERRUM_DFLASH_MAX15").ok().as_deref() == Some("1"))
         };
+        let eff_p_min = params
+            .spec_p_min_override
+            .unwrap_or(self.opts.spec_draft_p_min)
+            .clamp(0.0, 1.0);
+        let eff_top_k = params.spec_top_k_override.or(self.opts.spec_draft_top_k);
         let mut eff_max = eff_max_raw;
         if self.cfg.n_experts > 0
             && eff_max > 7
-            && ((self.opts.spec_draft_p_min >= 0.40 && !allow_max15) || slot.mtp_accept_ema < 0.72)
+            && ((eff_p_min >= 0.40 && !allow_max15) || slot.mtp_accept_ema < 0.72)
         {
             eff_max = 7;
         }
@@ -6740,7 +6880,8 @@ impl Model {
                 &cur_emb,
                 pos,
                 eff_max,
-                self.opts.spec_draft_p_min,
+                eff_p_min,
+                eff_top_k,
                 params.temperature,
                 rng_seed,
             )?

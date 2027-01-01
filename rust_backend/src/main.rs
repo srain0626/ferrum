@@ -17,6 +17,7 @@ mod cluster;
 mod coding_agent;
 mod continuum;
 mod dflash_extract;
+mod dflash_sweep;
 mod fast_index;
 mod flywheel;
 mod gguf;
@@ -89,6 +90,7 @@ fn print_help() {
            ferrum lora-train -m <base.gguf> --train <sft.jsonl> [--val val.jsonl] -o <lora.gguf>\n\
            ferrum lora-gate -m <base.gguf> --lora <cand.gguf> [--val sft_val.jsonl] [--promote-ota ota.json]\n\
            ferrum bench-intel (--url <http://...> | -m <model.gguf>) [--best-of 1|2|3|4|auto]\n\
+           ferrum dflash-sweep --url <http://127.0.0.1:PORT> [--lab-glimmer-tp2] [--out sweep.json]\n\
            ferrum bench [--backend auto|cuda|rocm|vulkan|cpu] [--hybrid-auto] [--rows R] [--cols C] [--qtype Q]\n\
            ferrum run   -m <model.gguf> -p <prompt> [-n MAX_TOKENS] [options]\n\
          \n\
@@ -214,6 +216,9 @@ fn main() {
     }
     if args.first().map(|s| s.as_str()) == Some("dflash-extract") {
         std::process::exit(dflash_extract::run_cli(&args[1..]));
+    }
+    if matches!(args.first().map(|s| s.as_str()), Some("dflash-sweep" | "spec-sweep")) {
+        std::process::exit(dflash_sweep::run_cli(&args[1..]));
     }
     if args.first().map(|s| s.as_str()) == Some("install") {
         std::process::exit(installer::run_cli_install(&args[1..]));
@@ -404,6 +409,12 @@ fn main() {
                 }
                 if let Some(pm) = v.get("spec_draft_p_min").and_then(|x| x.as_f64()) {
                     opts.spec_draft_p_min = pm as f32;
+                    opts.spec_p_min_explicit = true;
+                }
+                if let Some(tk) = v.get("spec_draft_top_k").and_then(|x| x.as_usize()) {
+                    if tk >= 1 {
+                        opts.spec_draft_top_k = Some(tk);
+                    }
                 }
                 if let Some(na) = v.get("no_agent").and_then(|x| x.as_bool()) {
                     no_agent = na;
@@ -597,6 +608,14 @@ fn main() {
             }
             "--spec-draft-p-min" | "--draft-p-min" => {
                 opts.spec_draft_p_min = next(&mut i).parse().unwrap_or(0.5);
+                opts.spec_p_min_explicit = true;
+            }
+            "--spec-draft-top-k" | "--draft-top-k" => {
+                if let Ok(k) = next(&mut i).parse::<usize>() {
+                    if k >= 1 {
+                        opts.spec_draft_top_k = Some(k);
+                    }
+                }
             }
             "-ngld" | "--n-gpu-layers-draft" => {
                 let _ = next(&mut i);

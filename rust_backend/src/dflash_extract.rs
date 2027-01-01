@@ -147,6 +147,65 @@ fn parse_prompt_messages(v: &json::Val) -> Vec<json::Val> {
     msgs
 }
 
+pub(crate) fn parse_extract_gpu_flags(args: &[String]) -> (BackendChoice, DeviceSpec, MultiGpuMode) {
+    let mut backend_choice = BackendChoice::Auto;
+    let mut device_spec = DeviceSpec::Auto;
+    let mut multi_gpu_mode = MultiGpuMode::Auto;
+    let mut i = 0usize;
+    while i < args.len() {
+        let next = |idx: &mut usize| -> Option<String> {
+            *idx += 1;
+            args.get(*idx).cloned()
+        };
+        match args[i].as_str() {
+            "--backend" => {
+                if let Some(s) = next(&mut i) {
+                    backend_choice = BackendChoice::parse(&s);
+                }
+            }
+            "--device" | "--devices" => {
+                if let Some(s) = next(&mut i) {
+                    if let Some(spec) = DeviceSpec::parse(&s) {
+                        device_spec = spec;
+                    }
+                }
+            }
+            "--multi-gpu" => {
+                if let Some(s) = next(&mut i) {
+                    multi_gpu_mode = MultiGpuMode::parse(&s);
+                }
+            }
+            "--tp" => {
+                multi_gpu_mode = MultiGpuMode::Tp;
+            }
+            "-m"
+            | "--model"
+            | "-md"
+            | "--model-draft"
+            | "--prompts"
+            | "--out"
+            | "--export-head"
+            | "--max-seq-len"
+            | "-c"
+            | "--ctx-size"
+            | "--vram-reserve-mb"
+            | "--spec-draft-n-max"
+            | "--spec-draft-p-min"
+            | "--top-k"
+            | "--seed"
+            | "-ctk"
+            | "--cache-type-k"
+            | "-ctv"
+            | "--cache-type-v" => {
+                let _ = next(&mut i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (backend_choice, device_spec, multi_gpu_mode)
+}
+
 pub fn run_cli(args: &[String]) -> i32 {
     let mut model_path: Option<PathBuf> = None;
     let mut draft_path: Option<PathBuf> = None;
@@ -159,7 +218,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut n_max_draft = 7usize;
     let mut p_min_draft = 0.0f32;
     let mut top_k = TOP_K_EXTRACT;
-    let mut backend_choice = BackendChoice::Auto;
+    let (backend_choice, device_spec, multi_gpu_mode) = parse_extract_gpu_flags(args);
     let mut ctk = KvQuant::Q4Rot;
     let mut ctv = KvQuant::Q4Rot;
     let mut seed_base = 20261229u64;
@@ -197,9 +256,10 @@ pub fn run_cli(args: &[String]) -> i32 {
             "--seed" => {
                 if let Some(s) = next(&mut i) { seed_base = s.parse().unwrap_or(seed_base); }
             }
-            "--backend" => {
-                if let Some(s) = next(&mut i) { backend_choice = BackendChoice::parse(&s); }
+            "--backend" | "--device" | "--devices" | "--multi-gpu" => {
+                let _ = next(&mut i);
             }
+            "--tp" => {}
             "-ctk" | "--cache-type-k" => {
                 if let Some(s) = next(&mut i) { ctk = KvQuant::parse(&s); }
             }
@@ -212,7 +272,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
 
     let Some(mpath) = model_path else {
-        eprintln!("usage: ferrum dflash-extract -m <target.gguf> [-md <draft.gguf>] [--export-head <head.bin>] [--prompts <in.jsonl> --out <shard.dfbin>]");
+        eprintln!("usage: ferrum dflash-extract -m <target.gguf> [-md <draft.gguf>] [--tp|--multi-gpu <auto|tp|off>] [--devices <0,1>] [--export-head <head.bin>] [--prompts <in.jsonl> --out <shard.dfbin>]");
         return 2;
     };
 
@@ -231,7 +291,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         return 2;
     };
 
-    let engine = HybridEngine::init_multi(backend_choice, DeviceSpec::Auto, MultiGpuMode::Off, None, crate::os::cpu_threads(), None);
+    let engine = HybridEngine::init_multi(backend_choice, device_spec, multi_gpu_mode, None, crate::os::cpu_threads(), None);
     let mut opts = LoadOptions::default();
     opts.n_slots = 1;
     opts.n_ctx = n_ctx.max(max_seq_len + 64);
@@ -242,7 +302,9 @@ pub fn run_cli(args: &[String]) -> i32 {
     opts.draft_model_path = Some(dpath);
     opts.spec_type = SpecType::DraftDFlash;
     opts.spec_draft_n_max = n_max_draft;
+    opts.spec_n_max_explicit = true;
     opts.spec_draft_p_min = p_min_draft;
+    opts.spec_p_min_explicit = true;
     let model = match Model::load(&mpath, engine, opts, None) {
         Ok(m) => m,
         Err(e) => {
@@ -548,5 +610,25 @@ mod tests {
         let lg_off = id_off + 16;
         assert!((f16_to_f32(r_u16(lg_off)) - 4.5).abs() < 1e-2);
         assert!((f16_to_f32(r_u16(lg_off + 6)) - (-0.5)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn phase8_s0_dflash_extract_tp_and_multi_gpu_flag_parsing() {
+        let mk = |xs: &[&str]| -> Vec<String> { xs.iter().map(|s| s.to_string()).collect() };
+
+        let (_, dev_def, mg_def) = parse_extract_gpu_flags(&mk(&["-m", "a.gguf", "-md", "d.gguf"]));
+        assert!(matches!(dev_def, DeviceSpec::Auto));
+        assert!(matches!(mg_def, MultiGpuMode::Auto));
+
+        let (_, dev_tp, mg_tp) = parse_extract_gpu_flags(&mk(&["-m", "a.gguf", "--tp", "--devices", "0,1"]));
+        assert!(matches!(dev_tp, DeviceSpec::Pair(0, 1)));
+        assert!(matches!(mg_tp, MultiGpuMode::Tp));
+
+        let (_, _, mg_off) = parse_extract_gpu_flags(&mk(&["--multi-gpu", "off", "-m", "a.gguf"]));
+        assert!(matches!(mg_off, MultiGpuMode::Off));
+
+        // Ensure `--out --tp` treats `--tp` as the path argument to `--out` rather than flipping `--tp`.
+        let (_, _, mg_arg_val) = parse_extract_gpu_flags(&mk(&["--multi-gpu", "off", "--out", "--tp"]));
+        assert!(matches!(mg_arg_val, MultiGpuMode::Off));
     }
 }

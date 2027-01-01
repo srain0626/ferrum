@@ -2705,6 +2705,22 @@ fn parse_sampling(v: &json::Val, is_muse_glimmer: bool) -> SamplingParams {
     if let Some(rb) = v.get("reasoning_budget").and_then(|x| x.as_i64()) {
         sp.reasoning_budget = Some(rb);
     }
+    if let Some(sn) = v.get("spec_n_max").and_then(|x| x.as_usize()) {
+        sp.spec_n_max_override = Some(sn);
+    }
+    if let Some(sk) = v.get("spec_top_k").and_then(|x| x.as_usize()) {
+        if sk >= 1 {
+            sp.spec_top_k_override = Some(sk);
+        }
+    }
+    if let Some(spm) = v.get("spec_p_min").and_then(|x| x.as_f64()) {
+        if spm.is_finite() && spm >= 0.0 {
+            sp.spec_p_min_override = Some(spm.min(1.0) as f32);
+        }
+    }
+    if let Some(cp) = v.get("cache_prompt").and_then(|x| x.as_bool()) {
+        sp.cache_prompt = cp;
+    }
     if let Some(stops) = v.get("stop") {
         if let Some(s) = stops.as_str() {
             sp.stop.push(s.to_string());
@@ -2729,6 +2745,11 @@ struct GenResult {
     finish_reason: &'static str,
     draft_accepted: usize,
     draft_proposed: usize,
+    decode_steps: usize,
+    eff_spec_n_max: usize,
+    eff_spec_p_min: f32,
+    eff_spec_top_k: Option<usize>,
+    spec_adapt_active: bool,
     use_gpu_stream: bool,
     slot_id: usize,
     slot_n_ctx: usize,
@@ -2923,6 +2944,13 @@ fn build_ferrum_telemetry_json(g: &GenResult) -> json::Val {
         json::Val::Num(g.slot_n_ctx.saturating_sub(g.n_past_end) as f64),
     );
     t.insert("reuse_n".to_string(), json::Val::Num(g.reuse_n as f64));
+    t.insert("decode_steps".to_string(), json::Val::Num(g.decode_steps as f64));
+    t.insert("eff_spec_n_max".to_string(), json::Val::Num(g.eff_spec_n_max as f64));
+    t.insert("eff_spec_p_min".to_string(), json::Val::Num(g.eff_spec_p_min as f64));
+    if let Some(tk) = g.eff_spec_top_k {
+        t.insert("eff_spec_top_k".to_string(), json::Val::Num(tk as f64));
+    }
+    t.insert("spec_adapt_active".to_string(), json::Val::Bool(g.spec_adapt_active));
     t.insert("mtp_accept_ema".to_string(), json::Val::Num(g.mtp_accept_ema as f64));
     t.insert(
         "checkpoint_positions".to_string(),
@@ -2968,6 +2996,32 @@ fn build_timings_json(g: &GenResult) -> json::Val {
     timings.insert("predicted_per_second".to_string(), json::Val::Num(calc_ev_tps(g.eval_n, g.eval_ms, g.use_gpu_stream)));
     timings.insert("draft_n".to_string(), json::Val::Num(g.draft_proposed as f64));
     timings.insert("draft_n_accepted".to_string(), json::Val::Num(g.draft_accepted as f64));
+    let draft_acc_rate = if g.draft_proposed > 0 {
+        (g.draft_accepted as f64) / (g.draft_proposed as f64)
+    } else {
+        0.0
+    };
+    let tok_per_step = if g.decode_steps > 0 && g.eval_n >= 2 {
+        ((g.eval_n - 1) as f64) / (g.decode_steps as f64)
+    } else if g.eval_n >= 1 {
+        1.0
+    } else {
+        0.0
+    };
+    let draft_per_step = if g.decode_steps > 0 {
+        (g.draft_proposed as f64) / (g.decode_steps as f64)
+    } else {
+        0.0
+    };
+    timings.insert("draft_accept_rate".to_string(), json::Val::Num(draft_acc_rate));
+    timings.insert("decode_steps".to_string(), json::Val::Num(g.decode_steps as f64));
+    timings.insert("tok_per_step".to_string(), json::Val::Num(tok_per_step));
+    timings.insert("draft_per_step".to_string(), json::Val::Num(draft_per_step));
+    timings.insert("spec_n_max".to_string(), json::Val::Num(g.eff_spec_n_max as f64));
+    timings.insert("spec_p_min".to_string(), json::Val::Num(g.eff_spec_p_min as f64));
+    if let Some(tk) = g.eff_spec_top_k {
+        timings.insert("spec_top_k".to_string(), json::Val::Num(tk as f64));
+    }
     json::Val::Obj(timings)
 }
 
@@ -3396,6 +3450,7 @@ fn generate_best_of_n_batched(
             let rem = c.utf8_dec.flush();
             if !rem.is_empty() { c.raw_text.push_str(&rem); }
             let ev_ms = if c.eval_ms > 0.0 { c.eval_ms } else { wall_eval_ms };
+            let b_steps = c.gen_ids.len().saturating_sub(1);
             out.push(GenResult {
                 text: c.raw_text,
                 prompt_n,
@@ -3406,6 +3461,14 @@ fn generate_best_of_n_batched(
                 finish_reason: c.finish_reason,
                 draft_accepted: 0,
                 draft_proposed: 0,
+                decode_steps: b_steps,
+                eff_spec_n_max: 0,
+                eff_spec_p_min: state.model.opts.spec_draft_p_min,
+                eff_spec_top_k: params_list
+                    .get(i)
+                    .and_then(|p| p.spec_top_k_override)
+                    .or(state.model.opts.spec_draft_top_k),
+                spec_adapt_active: false,
                 use_gpu_stream: true,
                 slot_id: slot_ids[i],
                 slot_n_ctx: slots_taken[i].n_ctx,
@@ -3494,7 +3557,7 @@ fn generate_for_prompt(
         // holds a much longer shared prefix than any idle slot / RAM entry,
         // waiting for it can beat re-prefilling on a cold slot. Budget is
         // half the saved recompute time (see sticky_wait_budget_ms).
-        {
+        if params.cache_prompt {
             let peek = pool.peek_reuse(&prompt_ids, slot_role);
             let idle_best = peek.idle_reuse.max(state.model.ram_peek_lcp(&prompt_ids));
             let tps = std::env::var("FERRUM_PREFILL_TPS_EST")
@@ -3556,29 +3619,61 @@ fn generate_for_prompt(
                 continue;
             }
         };
-        let fork = pool.take_last_fork();
+        let mut fork = pool.take_last_fork();
         let mut reuse_n = acq.1;
         let mut sim = acq.2;
-        // Cross-slot fork and RAM restore both mutate the target slot's GPU
-        // pages, and a RAM H2D into fork-shared pages would corrupt the
-        // donor. Pick whichever prefix is longer, never apply both.
-        let ram_lcp = state.model.ram_peek_lcp(&prompt_ids);
-        if ram_lcp > reuse_n {
-            // RAM wins: drop the slot's own pages before paging KV back in.
+        if !params.cache_prompt {
+            // Explicit clean-slot isolation (`cache_prompt: false`): discard any
+            // slot LCP / cross-slot fork / RAM prefix so A/B sweep arms start from
+            // `reuse_n == 0` with freshly reset target + draft/recurrent state.
+            fork = None;
+            reuse_n = 0;
+            sim = 0.0;
             state.model.notify_slot_acquired(acq.0, 0);
-            if let Some(lcp) = state.model.ram_try_restore(acq.0, &prompt_ids, reuse_n) {
-                let slot = &mut pool.slots[acq.0];
-                slot.tokens = prompt_ids[..lcp].to_vec();
-                slot.ple_token_hist = prompt_ids[..lcp].to_vec();
-                slot.n_past = lcp;
-                slot.n_decoded = 0;
-                slot.pending_mtp_refresh.clear();
-                slot.checkpoints.retain(|c| c.pos <= lcp);
-                state.model.notify_slot_acquired(acq.0, lcp);
-                reuse_n = lcp;
-                sim = lcp as f32 / prompt_ids.len().max(1) as f32;
+        } else if fork.is_some() && state.model.has_gpu_dflash() {
+            // Cross-slot fork copies target KV pages + SWA ring, not DFlash2's per-slot
+            // 5-layer GPU encoder KV (`enc_k`/`enc_v`). Fall back to cold prefill so
+            // DFlash2 encoder features stay exact for the full prompt.
+            fork = None;
+            reuse_n = 0;
+            sim = 0.0;
+            state.model.notify_slot_acquired(acq.0, 0);
+        } else {
+            // Cross-slot fork and RAM restore both mutate the target slot's GPU
+            // pages, and a RAM H2D into fork-shared pages would corrupt the
+            // donor. Pick whichever prefix is longer, never apply both.
+            let ram_lcp = state.model.ram_peek_lcp(&prompt_ids);
+            if ram_lcp > reuse_n {
+                // RAM wins: drop the slot's own pages before paging KV back in.
+                state.model.notify_slot_acquired(acq.0, 0);
+                if let Some(lcp) = state.model.ram_try_restore(acq.0, &prompt_ids, reuse_n) {
+                    let slot = &mut pool.slots[acq.0];
+                    slot.tokens = prompt_ids[..lcp].to_vec();
+                    slot.ple_token_hist = prompt_ids[..lcp].to_vec();
+                    slot.n_past = lcp;
+                    slot.n_decoded = 0;
+                    slot.pending_mtp_refresh.clear();
+                    slot.checkpoints.retain(|c| c.pos <= lcp);
+                    state.model.notify_slot_acquired(acq.0, lcp);
+                    reuse_n = lcp;
+                    sim = lcp as f32 / prompt_ids.len().max(1) as f32;
+                } else if let Some(f) = fork {
+                    // Restore failed after all: fall back to the fork share.
+                    let shared = state.model.notify_slot_forked(f);
+                    if shared < reuse_n {
+                        reuse_n = if pool.slots[acq.0].has_recurrent { 0 } else { shared };
+                        if reuse_n == 0 {
+                            state.model.notify_slot_acquired(acq.0, 0);
+                        }
+                    }
+                } else {
+                    state.model.notify_slot_acquired(acq.0, reuse_n);
+                }
             } else if let Some(f) = fork {
-                // Restore failed after all: fall back to the fork share.
+                // GPU mirror of the CPU fork: share donor pages + copy SWA ring.
+                // If the donor held fewer GPU pages than claimed, shrink reuse to
+                // what was actually shared (recurrent state is only valid at the
+                // exact fork point, so a short share falls back to cold prefill).
                 let shared = state.model.notify_slot_forked(f);
                 if shared < reuse_n {
                     reuse_n = if pool.slots[acq.0].has_recurrent { 0 } else { shared };
@@ -3587,22 +3682,8 @@ fn generate_for_prompt(
                     }
                 }
             } else {
-                state.model.notify_slot_acquired(acq.0, reuse_n);
+                state.model.notify_slot_acquired(acq.0, acq.1);
             }
-        } else if let Some(f) = fork {
-            // GPU mirror of the CPU fork: share donor pages + copy SWA ring.
-            // If the donor held fewer GPU pages than claimed, shrink reuse to
-            // what was actually shared (recurrent state is only valid at the
-            // exact fork point, so a short share falls back to cold prefill).
-            let shared = state.model.notify_slot_forked(f);
-            if shared < reuse_n {
-                reuse_n = if pool.slots[acq.0].has_recurrent { 0 } else { shared };
-                if reuse_n == 0 {
-                    state.model.notify_slot_acquired(acq.0, 0);
-                }
-            }
-        } else {
-            state.model.notify_slot_acquired(acq.0, acq.1);
         }
         break (acq.0, reuse_n, sim, fork);
     };
@@ -3689,21 +3770,29 @@ fn generate_for_prompt(
         }
         state.model.gpu_stream_reset_prof();
         let eval_slice = &prompt_ids[reuse_n..];
-        let want_dflash = state.model.opts.spec_type == SpecType::DraftDFlash
+        let eff_req_n_max = params
+            .spec_n_max_override
+            .unwrap_or(state.model.opts.spec_draft_n_max);
+        let force_dense_b1 = params.spec_n_max_override == Some(0);
+        let want_dflash = !force_dense_b1
+            && state.model.opts.spec_type == SpecType::DraftDFlash
             && state.model.has_gpu_dflash()
-            && state.model.opts.spec_draft_n_max > 0;
-        let want_mtp = !want_dflash
+            && eff_req_n_max > 0;
+        let want_mtp = !force_dense_b1
+            && !want_dflash
             && state.model.opts.spec_type == SpecType::DraftMtp
             && state.model.cfg.n_nextn_layers > 0
-            && state.model.opts.spec_draft_n_max > 0;
-        let want_auto_mtp = !want_dflash
+            && eff_req_n_max > 0;
+        let want_auto_mtp = !force_dense_b1
+            && !want_dflash
             && !want_mtp
             && (state.model.has_dense_auto_mtp() || state.model.opts.auto_mtp)
             && state.model.cfg.n_experts == 0;
-        let want_ngram = !want_dflash
+        let want_ngram = !force_dense_b1
+            && !want_dflash
             && !want_mtp
             && !want_auto_mtp
-            && state.model.opts.spec_draft_n_max > 0
+            && eff_req_n_max > 0
             && matches!(state.model.opts.spec_type, SpecType::Ngram | SpecType::DraftMtp | SpecType::DraftDFlash);
         let is_greedy = params.temperature <= 1e-5;
 
@@ -3805,9 +3894,12 @@ fn generate_for_prompt(
         let mut history = prompt_ids.clone();
         let mut gen_ids = Vec::with_capacity(params.max_tokens.min(1024));
         let mut raw_text = String::new();
+        let (eff_spec_n_max, eff_spec_p_min, eff_spec_top_k, spec_adapt_active) =
+            state.model.effective_spec_telemetry(params);
         let mut finish_reason = "length";
         let mut draft_proposed = 0usize;
         let mut draft_accepted = 0usize;
+        let mut decode_steps = 0usize;
 
         let max_gen = params.max_tokens;
         if use_gpu_stream {
@@ -3866,6 +3958,11 @@ fn generate_for_prompt(
                 let stop0 = emit_tok(cur_tok, &mut utf8_dec, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason);
                 record_live_gen(slot.n_decoded, slot.n_past, draft_proposed, draft_accepted, true);
                 if !stop0 {
+                    let _tap_suspend = if force_dense_b1 && state.model.has_gpu_dflash() && state.model.opts.n_slots <= 1 {
+                        state.model.suspend_dflash_taps_exclusive()
+                    } else {
+                        None
+                    };
                     let mut step_params = params.clone();
                     while gen_ids.len() < max_gen && slot.n_past < slot.n_ctx {
                         step_params.stop_spec_after_tok = if lang_mask.is_some() {
@@ -3884,6 +3981,7 @@ fn generate_for_prompt(
                         };
                         step_params.stop_spec_on_partial_utf8 = lang_mask.is_some() && !guard.in_think;
                         if let Some(forced) = guard.next_forced() {
+                            decode_steps += 1;
                             let _ = state.model.eval_single_sampled(&mut slot, cur_tok, &mut sampler, &history, &step_params);
                             cur_tok = forced;
                             let stp = emit_tok(cur_tok, &mut utf8_dec, &mut raw_text, &mut gen_ids, &mut history, &mut slot, &mut guard, &mut on_delta, &mut finish_reason);
@@ -3915,37 +4013,49 @@ fn generate_for_prompt(
                         } else if state.should_use_dyn_batch(&slot, want_mtp, want_dflash) {
                             state.step_dynamic_batch(&mut slot, cur_tok, want_mtp, &mut sampler, &history, &step_params)
                         } else if want_dflash {
+                            let req_n_max = step_params
+                                .spec_n_max_override
+                                .unwrap_or(state.model.opts.spec_draft_n_max);
                             state.model.gpu_dflash_step_with_sampler(
                                 &mut slot,
                                 cur_tok,
-                                state.model.opts.spec_draft_n_max,
+                                req_n_max,
                                 &mut sampler,
                                 &history,
                                 &step_params,
                             )
                         } else if want_mtp {
+                            let req_n_max = step_params
+                                .spec_n_max_override
+                                .unwrap_or(state.model.opts.spec_draft_n_max);
                             state.model.gpu_mtp_step_with_sampler(
                                 &mut slot,
                                 cur_tok,
-                                state.model.opts.spec_draft_n_max,
+                                req_n_max,
                                 &mut sampler,
                                 &history,
                                 &step_params,
                             )
                         } else if want_auto_mtp {
+                            let req_n_max = step_params
+                                .spec_n_max_override
+                                .unwrap_or(state.model.opts.spec_draft_n_max);
                             state.model.gpu_auto_mtp_step_with_sampler(
                                 &mut slot,
                                 cur_tok,
-                                state.model.opts.spec_draft_n_max,
+                                req_n_max,
                                 &mut sampler,
                                 &history,
                                 &step_params,
                             )
                         } else if want_ngram {
+                            let req_n_max = step_params
+                                .spec_n_max_override
+                                .unwrap_or(state.model.opts.spec_draft_n_max);
                             state.model.gpu_ngram_step_with_sampler(
                                 &mut slot,
                                 cur_tok,
-                                state.model.opts.spec_draft_n_max,
+                                req_n_max,
                                 &mut sampler,
                                 &history,
                                 &step_params,
@@ -3956,6 +4066,7 @@ fn generate_for_prompt(
                         };
                         match step {
                             Ok((dp, da, out_toks)) => {
+                                decode_steps += 1;
                                 draft_proposed += dp;
                                 draft_accepted += da;
                                 let mut stop = false;
@@ -3993,7 +4104,9 @@ fn generate_for_prompt(
             let eval_ms = t_eval0.elapsed().as_secs_f64() * 1000.0;
             // Save both prompt-end (N-1) and post-gen recurrent checkpoints outside timing windows.
             state.model.save_prefill_checkpoint_from_mapped(&mut slot);
-            state.model.save_slot_checkpoint_gpu(&mut slot);
+            if !(force_dense_b1 && state.model.has_gpu_dflash()) {
+                state.model.save_slot_checkpoint_gpu(&mut slot);
+            }
             return Ok(GenResult {
                 text: raw_text,
                 prompt_n,
@@ -4004,6 +4117,11 @@ fn generate_for_prompt(
                 finish_reason,
                 draft_accepted,
                 draft_proposed,
+                decode_steps,
+                eff_spec_n_max,
+                eff_spec_p_min,
+                eff_spec_top_k,
+                spec_adapt_active,
                 use_gpu_stream: true,
                 slot_id,
                 slot_n_ctx: slot.n_ctx,
@@ -4073,6 +4191,7 @@ fn generate_for_prompt(
             }
 
             // Optional lossless speculative lookahead verification (true MTP nextn draft when present, else N-gram)
+            decode_steps += 1;
             logits = state.model.eval_tokens(&mut slot, &[next_id]);
             let use_ngram = state.model.opts.spec_type == SpecType::Ngram
                 || (state.model.opts.spec_type == SpecType::DraftMtp && state.model.cfg.n_nextn_layers == 0);
@@ -4129,6 +4248,11 @@ fn generate_for_prompt(
                                 finish_reason,
                                 draft_accepted,
                                 draft_proposed,
+                                decode_steps,
+                                eff_spec_n_max,
+                                eff_spec_p_min,
+                                eff_spec_top_k,
+                                spec_adapt_active,
                                 use_gpu_stream: false,
                                 slot_id,
                                 slot_n_ctx: slot.n_ctx,
@@ -4185,6 +4309,11 @@ fn generate_for_prompt(
             finish_reason,
             draft_accepted,
             draft_proposed,
+            decode_steps,
+            eff_spec_n_max,
+            eff_spec_p_min,
+            eff_spec_top_k,
+            spec_adapt_active,
             use_gpu_stream: false,
             slot_id,
             slot_n_ctx: slot.n_ctx,
@@ -4243,7 +4372,18 @@ fn generate_for_prompt(
 
     // Checkpoint the finished prefix to RAM before releasing the slot, so a
     // later eviction does not force a full re-prefill (no-op when disabled).
-    state.model.ram_snapshot_slot(&slot);
+    if !params.cache_prompt {
+        slot.reset();
+        state.model.notify_slot_acquired(slot_id, 0);
+    } else {
+        if params.spec_n_max_override == Some(0) && state.model.has_gpu_dflash() && slot.n_past > prompt_n {
+            slot.n_past = prompt_n;
+            slot.tokens.truncate(prompt_n);
+            slot.ple_token_hist.truncate(prompt_n);
+            slot.checkpoints.retain(|c| c.pos <= prompt_n);
+        }
+        state.model.ram_snapshot_slot(&slot);
+    }
 
     // Restore slot, mark idle (preserving any concurrent shrink `draining` flag!), notify waiters, and reclaim tail draining slots.
     let need_drain_finalize = {
@@ -5616,6 +5756,120 @@ mod tests {
         assert!(err.1.contains("queue timeout"), "unexpected err: {:?}", err);
         assert_eq!(st.queued_waiters.load(Ordering::Relaxed), 0);
         assert!(st.total_queue_timeouts.load(Ordering::Relaxed) >= 1);
+
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn phase8_s0_parse_sampling_spec_overrides() {
+        let v_def = json::parse(r#"{"temperature":0.0,"max_tokens":64}"#).unwrap();
+        let sp_def = parse_sampling(&v_def, true);
+        assert_eq!(sp_def.spec_n_max_override, None);
+        assert_eq!(sp_def.spec_top_k_override, None);
+        assert_eq!(sp_def.spec_p_min_override, None);
+
+        let v_dense = json::parse(r#"{"temperature":0.0,"spec_n_max":0,"spec_top_k":0,"spec_p_min":-0.25}"#).unwrap();
+        let sp_dense = parse_sampling(&v_dense, true);
+        assert_eq!(sp_dense.spec_n_max_override, Some(0));
+        assert_eq!(sp_dense.spec_top_k_override, None, "spec_top_k=0 must be ignored");
+        assert_eq!(sp_dense.spec_p_min_override, None, "negative spec_p_min must be ignored");
+
+        let v_sweep = json::parse(r#"{"temperature":0.0,"spec_n_max":7,"spec_top_k":16,"spec_p_min":0.35}"#).unwrap();
+        let sp_sweep = parse_sampling(&v_sweep, true);
+        assert_eq!(sp_sweep.spec_n_max_override, Some(7));
+        assert_eq!(sp_sweep.spec_top_k_override, Some(16));
+        assert!((sp_sweep.spec_p_min_override.unwrap() - 0.35).abs() < 1e-6);
+
+        let v_zero_p = json::parse(r#"{"spec_n_max":15,"spec_top_k":1,"spec_p_min":0.0}"#).unwrap();
+        let sp_zero_p = parse_sampling(&v_zero_p, false);
+        assert_eq!(sp_zero_p.spec_n_max_override, Some(15));
+        assert_eq!(sp_zero_p.spec_top_k_override, Some(1));
+        assert_eq!(sp_zero_p.spec_p_min_override, Some(0.0));
+
+        let v_clamp = json::parse(r#"{"spec_p_min":1.75}"#).unwrap();
+        let sp_clamp = parse_sampling(&v_clamp, false);
+        assert_eq!(sp_clamp.spec_p_min_override, Some(1.0));
+        assert!(sp_clamp.cache_prompt);
+
+        let v_nocache = json::parse(r#"{"cache_prompt":false,"spec_n_max":0}"#).unwrap();
+        let sp_nocache = parse_sampling(&v_nocache, true);
+        assert!(!sp_nocache.cache_prompt);
+        assert_eq!(sp_nocache.spec_n_max_override, Some(0));
+    }
+
+    #[test]
+    fn phase8_s1_cache_prompt_clean_slot_and_live_http_sweep() {
+        let p = std::env::temp_dir().join(format!("ferrum_srv_s1_{}.gguf", std::process::id()));
+        std::fs::write(&p, build_mini_llama_gguf(16, 64, 64)).unwrap();
+        let eng = HybridEngine::init(BackendChoice::Cpu, None, 2, None);
+        let mut opts = LoadOptions::default();
+        opts.n_slots = 1;
+        opts.n_ctx = 128;
+        let model = Arc::new(Model::load(&p, eng, opts, Some("ferrum-s1".to_string())).unwrap());
+        let st = Arc::new(ServerState::new_with_options(model, None, true, None));
+
+        // 1) Warm slot 0 with default cache_prompt=true, verify second identical call reuses prefix.
+        let r_warm1 = complete_chat_value(
+            &st,
+            &json::parse(r#"{"messages":[{"role":"user","content":"repeat clean slot probe"}],"max_tokens":4,"temperature":0.0}"#).unwrap(),
+            true,
+        ).unwrap();
+        assert!(r_warm1.get("choices").is_some());
+        let r_warm2 = complete_chat_value(
+            &st,
+            &json::parse(r#"{"messages":[{"role":"user","content":"repeat clean slot probe"}],"max_tokens":4,"temperature":0.0}"#).unwrap(),
+            true,
+        ).unwrap();
+        assert!(
+            r_warm2.get("timings").and_then(|t| t.get("cache_n")).and_then(|x| x.as_usize()).unwrap_or(0) > 0,
+            "default cache_prompt=true must reuse warm slot prefix"
+        );
+
+        // 2) Send identical prompt with cache_prompt=false & spec_n_max=0 -> forces cache_n=0, wipes slot on release, exposes step telemetry.
+        let r_clean = complete_chat_value(
+            &st,
+            &json::parse(r#"{"messages":[{"role":"user","content":"repeat clean slot probe"}],"max_tokens":4,"temperature":0.0,"cache_prompt":false,"spec_n_max":0}"#).unwrap(),
+            true,
+        ).unwrap();
+        let timings = r_clean.get("timings").unwrap();
+        let telem = r_clean.get("ferrum_telemetry").unwrap();
+        assert_eq!(timings.get("cache_n").and_then(|x| x.as_usize()), Some(0));
+        assert_eq!(telem.get("reuse_n").and_then(|x| x.as_usize()), Some(0));
+        assert_eq!(timings.get("spec_n_max").and_then(|x| x.as_usize()), Some(0));
+        assert_eq!(telem.get("spec_adapt_active").and_then(|x| x.as_bool()), Some(false));
+        assert!(timings.get("decode_steps").and_then(|x| x.as_usize()).unwrap_or(0) >= 1);
+        assert_eq!(
+            st.kv_pool.lock().unwrap().slots[0].n_past,
+            0,
+            "cache_prompt=false must leave slot 0 clean on release"
+        );
+
+        // 3) Live loopback HTTP server end-to-end run of dflash_sweep::run_s1_http_sweep!
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let st_srv = Arc::clone(&st);
+        let srv_thread = std::thread::spawn(move || {
+            // 1 warmup + (1 dense + 1 inc + 1 armA(0.0) + 1 armB(0.5) + 1 armB(0.0)) * 2 probes = 11 requests
+            for _ in 0..16 {
+                let Ok((sock, _)) = listener.accept() else { break };
+                let st_conn = Arc::clone(&st_srv);
+                let _ = handle_conn(sock, st_conn);
+            }
+        });
+        let mut cfg = crate::dflash_sweep::SweepConfig::generic_http(&format!("http://127.0.0.1:{}", port));
+        cfg.max_tokens = 4;
+        cfg.warmup_tokens = 2;
+        cfg.min_tokens_per_arm = 4;
+        cfg.arm_a_p_mins = vec![0.50, 0.00];
+        cfg.arm_b_p_mins = vec![0.50, 0.00];
+        cfg.probes = cfg.probes.into_iter().take(2).collect();
+        let rep = crate::dflash_sweep::run_s1_http_sweep(&cfg).unwrap();
+        drop(srv_thread);
+        assert_eq!(rep.canary_status, crate::dflash_sweep::CanaryStatus::Pass);
+        assert!(rep.dense_arm.all_cache_zero);
+        assert!(rep.arm_a_runs.iter().all(|a| a.all_parity_ok && a.all_cache_zero));
+        assert!(rep.arm_b_runs.iter().all(|a| a.all_parity_ok && a.all_cache_zero));
+        assert!(rep.release_hold);
 
         let _ = std::fs::remove_file(&p);
     }
