@@ -160,7 +160,6 @@ pub fn run_cli(args: &[String]) -> i32 {
     let mut p_min_draft = 0.0f32;
     let mut top_k = TOP_K_EXTRACT;
     let mut backend_choice = BackendChoice::Auto;
-    let mut multi_gpu_mode = MultiGpuMode::Auto;
     let mut ctk = KvQuant::Q4Rot;
     let mut ctv = KvQuant::Q4Rot;
     let mut seed_base = 20261229u64;
@@ -201,12 +200,6 @@ pub fn run_cli(args: &[String]) -> i32 {
             "--backend" => {
                 if let Some(s) = next(&mut i) { backend_choice = BackendChoice::parse(&s); }
             }
-            "--multi-gpu" => {
-                if let Some(s) = next(&mut i) { multi_gpu_mode = MultiGpuMode::parse(&s); }
-            }
-            "--tp" => {
-                multi_gpu_mode = MultiGpuMode::Tp;
-            }
             "-ctk" | "--cache-type-k" => {
                 if let Some(s) = next(&mut i) { ctk = KvQuant::parse(&s); }
             }
@@ -238,7 +231,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         return 2;
     };
 
-    let engine = HybridEngine::init_multi(backend_choice, DeviceSpec::Auto, multi_gpu_mode, None, crate::os::cpu_threads(), None);
+    let engine = HybridEngine::init_multi(backend_choice, DeviceSpec::Auto, MultiGpuMode::Off, None, crate::os::cpu_threads(), None);
     let mut opts = LoadOptions::default();
     opts.n_slots = 1;
     opts.n_ctx = n_ctx.max(max_seq_len + 64);
@@ -249,9 +242,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     opts.draft_model_path = Some(dpath);
     opts.spec_type = SpecType::DraftDFlash;
     opts.spec_draft_n_max = n_max_draft;
-    opts.spec_n_max_explicit = true;
     opts.spec_draft_p_min = p_min_draft;
-    opts.spec_p_min_explicit = true;
     let model = match Model::load(&mpath, engine, opts, None) {
         Ok(m) => m,
         Err(e) => {

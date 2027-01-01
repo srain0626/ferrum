@@ -404,12 +404,6 @@ fn main() {
                 }
                 if let Some(pm) = v.get("spec_draft_p_min").and_then(|x| x.as_f64()) {
                     opts.spec_draft_p_min = pm as f32;
-                    opts.spec_p_min_explicit = true;
-                }
-                if let Some(tk) = v.get("spec_draft_top_k").and_then(|x| x.as_usize()) {
-                    if tk >= 1 {
-                        opts.spec_draft_top_k = Some(tk);
-                    }
                 }
                 if let Some(na) = v.get("no_agent").and_then(|x| x.as_bool()) {
                     no_agent = na;
@@ -603,14 +597,6 @@ fn main() {
             }
             "--spec-draft-p-min" | "--draft-p-min" => {
                 opts.spec_draft_p_min = next(&mut i).parse().unwrap_or(0.5);
-                opts.spec_p_min_explicit = true;
-            }
-            "--spec-draft-top-k" | "--draft-top-k" => {
-                if let Ok(k) = next(&mut i).parse::<usize>() {
-                    if k >= 1 {
-                        opts.spec_draft_top_k = Some(k);
-                    }
-                }
             }
             "-ngld" | "--n-gpu-layers-draft" => {
                 let _ = next(&mut i);
