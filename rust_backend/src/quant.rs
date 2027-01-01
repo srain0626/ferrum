@@ -1402,6 +1402,198 @@ pub fn vec_dot_row_scalar(
     }
 }
 
+/// Encode a dense `f32` slice (`src.len() % 256 == 0`) into GGML `Q4_K` (`144 B` / `256` elems).
+/// Matches `dequantize_row(GgmlType::Q4K, ...)` and GPU `q4_gemm_q4_k_*` superblock layout.
+pub fn quantize_f32_to_q4_k(src: &[f32], out: &mut Vec<u8>) {
+    assert_eq!(src.len() % 256, 0, "Q4_K requires cols % 256 == 0");
+    out.clear();
+    out.reserve((src.len() / 256) * 144);
+    for sb in src.chunks_exact(256) {
+        let mut steps = [0.0f32; 8];
+        let mut mins = [0.0f32; 8];
+        let mut max_step = 0.0f32;
+        let mut max_min = 0.0f32;
+        for is in 0..8 {
+            let seg = &sb[is * 32..(is + 1) * 32];
+            let mut mn = 0.0f32;
+            let mut mx = 0.0f32;
+            for &v in seg {
+                if v < mn {
+                    mn = v;
+                }
+                if v > mx {
+                    mx = v;
+                }
+            }
+            let step = (mx - mn) / 15.0;
+            let mpos = -mn;
+            steps[is] = step;
+            mins[is] = mpos;
+            if step > max_step {
+                max_step = step;
+            }
+            if mpos > max_min {
+                max_min = mpos;
+            }
+        }
+        let d_bits = if max_step > 0.0 { f32_to_f16(max_step / 63.0) } else { 0 };
+        let dmin_bits = if max_min > 0.0 { f32_to_f16(max_min / 63.0) } else { 0 };
+        let d = f16_to_f32(d_bits);
+        let dmin = f16_to_f32(dmin_bits);
+        let mut sc = [0u8; 8];
+        let mut mn = [0u8; 8];
+        for is in 0..8 {
+            sc[is] = if d > 0.0 {
+                (steps[is] / d).round().clamp(0.0, 63.0) as u8
+            } else {
+                0
+            };
+            mn[is] = if dmin > 0.0 {
+                (mins[is] / dmin).round().clamp(0.0, 63.0) as u8
+            } else {
+                0
+            };
+        }
+        let mut scales = [0u8; 12];
+        for j in 0..4 {
+            scales[j] = (sc[j] & 63) | ((sc[j + 4] >> 4) << 6);
+            scales[j + 4] = (mn[j] & 63) | ((mn[j + 4] >> 4) << 6);
+            scales[j + 8] = (sc[j + 4] & 0x0f) | ((mn[j + 4] & 0x0f) << 4);
+        }
+        let mut qs = [0u8; 128];
+        for j in 0..4 {
+            let is1 = 2 * j;
+            let is2 = is1 + 1;
+            let d1 = d * sc[is1] as f32;
+            let mm1 = dmin * mn[is1] as f32;
+            let d2 = d * sc[is2] as f32;
+            let mm2 = dmin * mn[is2] as f32;
+            for l in 0..32 {
+                let q1 = if d1 > 0.0 {
+                    ((sb[j * 64 + l] + mm1) / d1).round().clamp(0.0, 15.0) as u8
+                } else {
+                    0
+                };
+                let q2 = if d2 > 0.0 {
+                    ((sb[j * 64 + 32 + l] + mm2) / d2).round().clamp(0.0, 15.0) as u8
+                } else {
+                    0
+                };
+                qs[j * 32 + l] = q1 | (q2 << 4);
+            }
+        }
+        out.extend_from_slice(&d_bits.to_le_bytes());
+        out.extend_from_slice(&dmin_bits.to_le_bytes());
+        out.extend_from_slice(&scales);
+        out.extend_from_slice(&qs);
+    }
+}
+
+/// Encode a dense `f32` slice (`src.len() % 256 == 0`) into GGML `Q3_K` (`110 B` / `256` elems).
+/// Matches `unpack32(GgmlType::Q3K, ...)` and GPU `q4_gemm_q3_k_*` / `q4_ffn_gu_q8_q3_k_b8_soa` layout.
+pub fn quantize_f32_to_q3_k(src: &[f32], out: &mut Vec<u8>) {
+    assert_eq!(src.len() % 256, 0, "Q3_K requires cols % 256 == 0");
+    out.clear();
+    out.reserve((src.len() / 256) * 110);
+    for sb in src.chunks_exact(256) {
+        let mut raw_scales = [0.0f32; 16];
+        let mut max_abs_scale = 0.0f32;
+        for is in 0..16 {
+            let seg = &sb[is * 16..(is + 1) * 16];
+            let mut max_v = 0.0f32;
+            let mut min_v = 0.0f32;
+            let mut sum_x2 = 0.0f32;
+            for &v in seg {
+                if v > max_v {
+                    max_v = v;
+                }
+                if v < min_v {
+                    min_v = v;
+                }
+                sum_x2 += v * v;
+            }
+            if sum_x2 == 0.0 {
+                raw_scales[is] = 0.0;
+                continue;
+            }
+            // Signed codes lie in `-4..=3`; picking negative sub-scale flips the `-4` pole onto `+max_v`.
+            let mut sc = if -min_v >= max_v {
+                -min_v / 4.0
+            } else {
+                -max_v / 4.0
+            };
+            if sc != 0.0 {
+                let mut sum_qx = 0.0f32;
+                let mut sum_q2 = 0.0f32;
+                let inv = 1.0 / sc;
+                for &v in seg {
+                    let q = (v * inv).round().clamp(-4.0, 3.0);
+                    sum_qx += q * v;
+                    sum_q2 += q * q;
+                }
+                if sum_q2 > 0.0 {
+                    sc = sum_qx / sum_q2;
+                }
+            }
+            raw_scales[is] = sc;
+            let a = sc.abs();
+            if a > max_abs_scale {
+                max_abs_scale = a;
+            }
+        }
+        let d_bits = if max_abs_scale > 0.0 {
+            f32_to_f16(max_abs_scale / 31.0)
+        } else {
+            0
+        };
+        let d = f16_to_f32(d_bits);
+        let mut su = [32u8; 16];
+        let mut hmask = [0u8; 32];
+        let mut qs = [0u8; 64];
+        for is in 0..16 {
+            let s_int = if d > 0.0 {
+                (raw_scales[is] / d).round().clamp(-32.0, 31.0) as i32
+            } else {
+                0
+            };
+            su[is] = (s_int + 32) as u8;
+            let dl = d * s_int as f32;
+            let n128 = is / 8;
+            let j = (is % 8) / 2;
+            let shift = 2 * j;
+            let m = 1u8 << (is / 2);
+            let qbase = n128 * 32 + (is % 2) * 16;
+            let hbase = (is % 2) * 16;
+            let seg = &sb[is * 16..(is + 1) * 16];
+            for l in 0..16 {
+                let q_signed = if dl.abs() > 0.0 {
+                    (seg[l] / dl).round().clamp(-4.0, 3.0) as i32
+                } else {
+                    0
+                };
+                let u_code = (q_signed + 4) as u8; // 0..=7
+                qs[qbase + l] |= (u_code & 0x03) << shift;
+                if (u_code & 0x04) != 0 {
+                    hmask[hbase + l] |= m;
+                }
+            }
+        }
+        let mut scales = [0u8; 12];
+        for i in 0..4 {
+            scales[i] = (su[i] & 0x0f) | ((su[8 + i] & 0x0f) << 4);
+            scales[4 + i] = (su[4 + i] & 0x0f) | ((su[12 + i] & 0x0f) << 4);
+            scales[8 + i] = ((su[i] >> 4) & 0x03)
+                | (((su[4 + i] >> 4) & 0x03) << 2)
+                | (((su[8 + i] >> 4) & 0x03) << 4)
+                | (((su[12 + i] >> 4) & 0x03) << 6);
+        }
+        out.extend_from_slice(&hmask);
+        out.extend_from_slice(&qs);
+        out.extend_from_slice(&scales);
+        out.extend_from_slice(&d_bits.to_le_bytes());
+    }
+}
+
 #[cfg(test)]
 pub fn pack_q8_0(src: &[f32]) -> Vec<u8> {
     assert!(src.len() % 32 == 0);

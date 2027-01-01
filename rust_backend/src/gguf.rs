@@ -577,6 +577,11 @@ impl GgufBuilder {
         self
     }
 
+    pub fn kv_val(mut self, k: &str, v: GgufValue) -> Self {
+        self.kvs.push((k.to_string(), v));
+        self
+    }
+
     pub fn tensor_f32(mut self, name: &str, dims: Vec<usize>, data: &[f32]) -> Self {
         let mut bytes = Vec::with_capacity(data.len() * 4);
         for &v in data {
@@ -628,6 +633,14 @@ impl GgufBuilder {
         }
         out
     }
+}
+
+pub(crate) fn write_gguf_str(out: &mut Vec<u8>, s: &str) {
+    write_str(out, s);
+}
+
+pub(crate) fn write_gguf_val(out: &mut Vec<u8>, v: &GgufValue) {
+    write_val(out, v);
 }
 
 fn write_str(out: &mut Vec<u8>, s: &str) {

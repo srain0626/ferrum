@@ -355,6 +355,368 @@ pub fn allocate_mixed_precision(
 /// Fixed rotation seed shared by CPU codec and GPU kernels.
 pub const KV_ROT_SEED: u64 = 0x4645_5252_554D_4B56; // "FERRUMKV"
 
+// ---------------------------------------------------------------------------
+// Phase-10 Axis P1: Sensitivity-guided offline GGUF mixed FFN repacker
+// (`ferrum quant-pack -m <in.gguf> -o <out.gguf> [--budget-ratio 0.82]`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct QuantPackReport {
+    pub total_tensors: usize,
+    pub candidate_ffn_tensors: usize,
+    pub repacked_q3k_tensors: usize,
+    pub kept_high_tensors: usize,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub ffn_bytes_before: usize,
+    pub ffn_bytes_after: usize,
+}
+
+fn parse_blk_ffn_layer(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("blk.")?;
+    let (idx_str, suffix) = rest.split_once('.')?;
+    if !matches!(
+        suffix,
+        "ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight"
+    ) {
+        return None;
+    }
+    idx_str.parse::<usize>().ok()
+}
+
+/// Repack an existing GGUF into a sensitivity-guided mixed `Q3_K` + `Q4_K` GGUF:
+/// - Attention (`attn_*`), embeddings (`token_embd`), LM head (`output.weight`), norms, and
+///   boundary layers (`0..protect_edge` and `n_layers - protect_edge .. n_layers`) are preserved
+///   verbatim without re-quantization.
+/// - Eligible middle `blk.<i>.ffn_{gate,up,down}.weight` tensors (`cols % 256 == 0`, 2D, currently
+///   `F32` / `F16` / `BF16` / `Q8_0` / `Q6_K` / `Q5_K` / `Q4_K`) are scored on deterministic row
+///   samples with `Q3_K` (`110 B/256`) vs `Q4_K` (`144 B/256`, or original `Q4_K` bytes when input
+///   is already `Q4_K`) and allocated via `allocate_mixed_precision` to meet `ffn_budget_ratio`.
+/// - Streams header and 32-byte-aligned tensor payloads directly via `BufWriter<File>`.
+pub fn repack_gguf_mixed_ffn(
+    in_path: &std::path::Path,
+    out_path: &std::path::Path,
+    ffn_budget_ratio: f64,
+    protect_edge_layers: usize,
+) -> Result<QuantPackReport, String> {
+    use std::io::Write;
+    use crate::gguf::{write_gguf_str, write_gguf_val, GgufModelFile};
+    use crate::quant::{dequantize_row, quantize_f32_to_q3_k, quantize_f32_to_q4_k, GgmlType};
+
+    if !(0.50..=1.0).contains(&ffn_budget_ratio) {
+        return Err(format!(
+            "budget-ratio must be in [0.50, 1.00], got {:.3}",
+            ffn_budget_ratio
+        ));
+    }
+    let src = GgufModelFile::open(in_path)?;
+    let max_blk = src
+        .tensors
+        .keys()
+        .filter_map(|k| k.strip_prefix("blk.")?.split_once('.')?.0.parse::<usize>().ok())
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(0);
+
+    let mut names: Vec<String> = src.tensors.keys().cloned().collect();
+    names.sort();
+
+    struct CandMeta {
+        tensor_order_idx: usize,
+        q3_bytes: usize,
+        hi_qt: GgmlType,
+        hi_bytes: usize,
+        keep_orig_hi: bool,
+        cands: Vec<EncodingCandidate>,
+    }
+
+    let mut cand_metas: Vec<CandMeta> = Vec::new();
+    let mut ffn_bytes_before = 0usize;
+
+    for (ti_idx, name) in names.iter().enumerate() {
+        let info = &src.tensors[name];
+        let Some(layer_idx) = parse_blk_ffn_layer(name) else {
+            continue;
+        };
+        let edge_protected = max_blk > 2 * protect_edge_layers
+            && (layer_idx < protect_edge_layers || layer_idx + protect_edge_layers >= max_blk);
+        let cols = info.cols();
+        let rows = info.rows();
+        let eligible_qt = matches!(
+            info.qtype,
+            GgmlType::Q4K
+                | GgmlType::Q5K
+                | GgmlType::Q6K
+                | GgmlType::Q8_0
+                | GgmlType::F32
+                | GgmlType::F16
+                | GgmlType::BF16
+        );
+        if edge_protected || info.dims.len() != 2 || cols == 0 || cols % 256 != 0 || !eligible_qt {
+            continue;
+        }
+        ffn_bytes_before += info.byte_len;
+
+        let n_sb_total = (rows * cols) / 256;
+        let q3_bytes = n_sb_total * 110;
+        let (hi_qt, hi_bytes, keep_orig_hi) = if info.qtype == GgmlType::Q4K {
+            (GgmlType::Q4K, info.byte_len, true)
+        } else {
+            (GgmlType::Q4K, n_sb_total * 144, false)
+        };
+
+        // Sample up to 32 evenly spaced rows to measure actual quantization error fast (`O(1)` RAM).
+        let sample_rows = rows.min(32).max(1);
+        let stride = (rows / sample_rows).max(1);
+        let raw = src.tensor_bytes(info);
+        let row_b = info.qtype.row_bytes(cols);
+        let mut row_f32 = vec![0.0f32; cols];
+        let mut q3_buf = Vec::with_capacity((cols / 256) * 110);
+        let mut q4_buf = Vec::with_capacity((cols / 256) * 144);
+        let mut deq_buf = vec![0.0f32; cols];
+        let mut err_q3_sum = 0.0f64;
+        let mut err_hi_sum = 0.0f64;
+        let mut sampled = 0usize;
+        // `ffn_down` projects directly into the residual stream -> weight sensitivity 1.35x.
+        let down_weight = if name.ends_with("ffn_down.weight") {
+            1.35
+        } else {
+            1.0
+        };
+        let mut r = 0usize;
+        while r < rows && sampled < sample_rows {
+            let r_slice = &raw[r * row_b..(r + 1) * row_b];
+            dequantize_row(info.qtype, r_slice, &mut row_f32);
+            quantize_f32_to_q3_k(&row_f32, &mut q3_buf);
+            dequantize_row(GgmlType::Q3K, &q3_buf, &mut deq_buf);
+            err_q3_sum += mse(&row_f32, &deq_buf) * (cols as f64) * down_weight;
+            if !keep_orig_hi {
+                quantize_f32_to_q4_k(&row_f32, &mut q4_buf);
+                dequantize_row(GgmlType::Q4K, &q4_buf, &mut deq_buf);
+                err_hi_sum += mse(&row_f32, &deq_buf) * (cols as f64) * down_weight;
+            }
+            sampled += 1;
+            r += stride;
+        }
+        let scale_rows = (rows as f64) / (sampled.max(1) as f64);
+        let cands = vec![
+            EncodingCandidate {
+                bytes: q3_bytes,
+                error: err_q3_sum * scale_rows,
+            },
+            EncodingCandidate {
+                bytes: hi_bytes,
+                error: err_hi_sum * scale_rows,
+            },
+        ];
+        cand_metas.push(CandMeta {
+            tensor_order_idx: ti_idx,
+            q3_bytes,
+            hi_qt,
+            hi_bytes,
+            keep_orig_hi,
+            cands,
+        });
+    }
+
+    let ladder: Vec<Vec<EncodingCandidate>> = cand_metas.iter().map(|m| m.cands.clone()).collect();
+    let target_ffn_budget = ((ffn_bytes_before as f64) * ffn_budget_ratio).round() as usize;
+    let choices = allocate_mixed_precision(&ladder, target_ffn_budget);
+
+    let mut choice_by_tensor: Vec<Option<(GgmlType, usize, bool)>> = vec![None; names.len()];
+    let mut repacked_q3k_tensors = 0usize;
+    let mut kept_high_tensors = 0usize;
+    let mut ffn_bytes_after = 0usize;
+    for (m, &ch) in cand_metas.iter().zip(choices.iter()) {
+        if ch == 0 {
+            repacked_q3k_tensors += 1;
+            ffn_bytes_after += m.q3_bytes;
+            choice_by_tensor[m.tensor_order_idx] = Some((GgmlType::Q3K, m.q3_bytes, false));
+        } else {
+            kept_high_tensors += 1;
+            ffn_bytes_after += m.hi_bytes;
+            choice_by_tensor[m.tensor_order_idx] = Some((m.hi_qt, m.hi_bytes, m.keep_orig_hi));
+        }
+    }
+
+    // Build deterministic GGUF v3 header with 32-byte-aligned tensor offsets.
+    let mut kv_keys: Vec<&String> = src.metadata.keys().collect();
+    kv_keys.sort();
+    let mut hdr = Vec::with_capacity(65536);
+    hdr.extend_from_slice(b"GGUF");
+    hdr.extend_from_slice(&3u32.to_le_bytes());
+    hdr.extend_from_slice(&(names.len() as u64).to_le_bytes());
+    hdr.extend_from_slice(&(kv_keys.len() as u64).to_le_bytes());
+    for k in kv_keys {
+        write_gguf_str(&mut hdr, k);
+        write_gguf_val(&mut hdr, &src.metadata[k]);
+    }
+    let mut data_off = 0usize;
+    let mut expected_lens = Vec::with_capacity(names.len());
+    for (idx, name) in names.iter().enumerate() {
+        let info = &src.tensors[name];
+        let (qt, blen) = match choice_by_tensor[idx] {
+            Some((q, b, _)) => (q, b),
+            None => (info.qtype, info.byte_len),
+        };
+        data_off = (data_off + 31) & !31;
+        write_gguf_str(&mut hdr, name);
+        hdr.extend_from_slice(&(info.dims.len() as u32).to_le_bytes());
+        for &d in &info.dims {
+            hdr.extend_from_slice(&(d as u64).to_le_bytes());
+        }
+        hdr.extend_from_slice(&qt.spirv_id().to_le_bytes());
+        hdr.extend_from_slice(&(data_off as u64).to_le_bytes());
+        data_off += blen;
+        expected_lens.push(blen);
+    }
+    let hdr_pad = ((hdr.len() + 31) & !31) - hdr.len();
+    hdr.resize(hdr.len() + hdr_pad, 0);
+
+    let file = std::fs::File::create(out_path)
+        .map_err(|e| format!("create {}: {}", out_path.display(), e))?;
+    let mut w = std::io::BufWriter::with_capacity(4 * 1024 * 1024, file);
+    w.write_all(&hdr).map_err(|e| e.to_string())?;
+    let mut cur_off = 0usize;
+    let zeros = [0u8; 32];
+    let mut row_f32 = Vec::new();
+    let mut enc_row = Vec::new();
+
+    for (idx, name) in names.iter().enumerate() {
+        let aligned = (cur_off + 31) & !31;
+        if aligned > cur_off {
+            w.write_all(&zeros[..aligned - cur_off])
+                .map_err(|e| e.to_string())?;
+            cur_off = aligned;
+        }
+        let info = &src.tensors[name];
+        let raw = src.tensor_bytes(info);
+        match choice_by_tensor[idx] {
+            None | Some((_, _, true)) => {
+                w.write_all(raw).map_err(|e| e.to_string())?;
+                cur_off += raw.len();
+            }
+            Some((target_qt, exp_len, false)) => {
+                let cols = info.cols();
+                let rows = info.rows();
+                let src_row_b = info.qtype.row_bytes(cols);
+                row_f32.resize(cols, 0.0);
+                let mut written = 0usize;
+                for r in 0..rows {
+                    dequantize_row(
+                        info.qtype,
+                        &raw[r * src_row_b..(r + 1) * src_row_b],
+                        &mut row_f32,
+                    );
+                    match target_qt {
+                        GgmlType::Q3K => quantize_f32_to_q3_k(&row_f32, &mut enc_row),
+                        GgmlType::Q4K => quantize_f32_to_q4_k(&row_f32, &mut enc_row),
+                        _ => unreachable!(),
+                    }
+                    w.write_all(&enc_row).map_err(|e| e.to_string())?;
+                    written += enc_row.len();
+                }
+                debug_assert_eq!(written, exp_len);
+                debug_assert_eq!(written, expected_lens[idx]);
+                cur_off += written;
+            }
+        }
+    }
+    w.flush().map_err(|e| e.to_string())?;
+    let bytes_after = (hdr.len() + cur_off) as u64;
+    Ok(QuantPackReport {
+        total_tensors: names.len(),
+        candidate_ffn_tensors: cand_metas.len(),
+        repacked_q3k_tensors,
+        kept_high_tensors,
+        bytes_before: src.total_bytes,
+        bytes_after,
+        ffn_bytes_before,
+        ffn_bytes_after,
+    })
+}
+
+pub fn run_cli_quant_pack(args: &[String]) -> i32 {
+    let mut in_path: Option<std::path::PathBuf> = None;
+    let mut out_path: Option<std::path::PathBuf> = None;
+    let mut budget_ratio = 0.82f64;
+    let mut protect_edge = 2usize;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-m" | "--model" | "--in" if i + 1 < args.len() => {
+                in_path = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "-o" | "--out" if i + 1 < args.len() => {
+                out_path = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--budget-ratio" if i + 1 < args.len() => {
+                match args[i + 1].parse::<f64>() {
+                    Ok(v) => budget_ratio = v,
+                    Err(_) => {
+                        eprintln!("quant-pack: invalid --budget-ratio {}", args[i + 1]);
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            "--protect-edge" if i + 1 < args.len() => {
+                match args[i + 1].parse::<usize>() {
+                    Ok(v) => protect_edge = v,
+                    Err(_) => {
+                        eprintln!("quant-pack: invalid --protect-edge {}", args[i + 1]);
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: ferrum quant-pack -m <in.gguf> -o <out.gguf> [--budget-ratio 0.82] [--protect-edge 2]"
+                );
+                return 0;
+            }
+            other => {
+                eprintln!("quant-pack: unknown argument '{}'", other);
+                return 2;
+            }
+        }
+    }
+    let (Some(inp), Some(outp)) = (in_path, out_path) else {
+        eprintln!(
+            "Usage: ferrum quant-pack -m <in.gguf> -o <out.gguf> [--budget-ratio 0.82] [--protect-edge 2]"
+        );
+        return 2;
+    };
+    match repack_gguf_mixed_ffn(&inp, &outp, budget_ratio, protect_edge) {
+        Ok(rep) => {
+            println!(
+                "quant-pack ok: tensors={} eligible_ffn={} q3_k={} q4_k={} ffn_bytes={}->{} ({:.1}%) total_bytes={}->{}",
+                rep.total_tensors,
+                rep.candidate_ffn_tensors,
+                rep.repacked_q3k_tensors,
+                rep.kept_high_tensors,
+                rep.ffn_bytes_before,
+                rep.ffn_bytes_after,
+                if rep.ffn_bytes_before > 0 {
+                    100.0 * (rep.ffn_bytes_after as f64) / (rep.ffn_bytes_before as f64)
+                } else {
+                    100.0
+                },
+                rep.bytes_before,
+                rep.bytes_after
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("quant-pack error: {}", e);
+            1
+        }
+    }
+}
+
 /// Bytes per 32-element block for a rotated KV type (5 or 4 bits).
 pub fn rot_block_bytes(bits: u32) -> usize {
     2 + (32 * bits as usize) / 8
@@ -631,5 +993,92 @@ mod tests {
             assert!(err < err_q8 * bound, "bits={bits} err={err} q8={err_q8}");
             assert!(err > err_q8, "bits={bits} should not beat q8_0");
         }
+    }
+
+    #[test]
+    fn phase10_q3k_q4k_encoders_and_mixed_ffn_gguf_repack_roundtrip() {
+        use crate::gguf::{GgufBuilder, GgufModelFile};
+        use crate::quant::{dequantize_row, quantize_f32_to_q3_k, quantize_f32_to_q4_k, GgmlType};
+
+        let cols = 256usize;
+        let rows = 8usize;
+        let src: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32 * 0.17).sin() * 0.75) + ((i as f32 * 0.03).cos() * 0.25))
+            .collect();
+        let mut q4 = Vec::new();
+        let mut q3 = Vec::new();
+        quantize_f32_to_q4_k(&src, &mut q4);
+        quantize_f32_to_q3_k(&src, &mut q3);
+        assert_eq!(q4.len(), rows * 144);
+        assert_eq!(q3.len(), rows * 110);
+
+        let mut dec4 = vec![0.0f32; rows * cols];
+        let mut dec3 = vec![0.0f32; rows * cols];
+        dequantize_row(GgmlType::Q4K, &q4, &mut dec4);
+        dequantize_row(GgmlType::Q3K, &q3, &mut dec3);
+        let mse4 = mse(&src, &dec4);
+        let mse3 = mse(&src, &dec3);
+        assert!(mse4 < 1.5e-3, "Q4_K roundtrip MSE too high: {mse4}");
+        assert!(mse3 < 8.0e-3, "Q3_K roundtrip MSE too high: {mse3}");
+        assert!(mse4 < mse3, "Q4_K ({mse4}) should be more accurate than Q3_K ({mse3})");
+
+        // Build a synthetic 6-layer GGUF (`protect_edge = 1` -> layers 0 and 5 stay Q4_K,
+        // middle layers 1..=4 allocate mixed Q3_K / Q4_K under budget_ratio = 0.84).
+        let mut b = GgufBuilder::new()
+            .kv_str("general.architecture", "llama")
+            .kv_u32("llama.block_count", 6);
+        b = b.tensor_raw("token_embd.weight", vec![cols, rows], GgmlType::Q4K, q4.clone());
+        for l in 0..6 {
+            let scale = if l == 2 { 3.5f32 } else { 0.4f32 };
+            let ffn_f32: Vec<f32> = src.iter().map(|&v| v * scale).collect();
+            let mut ffn_q4 = Vec::new();
+            quantize_f32_to_q4_k(&ffn_f32, &mut ffn_q4);
+            b = b.tensor_raw(
+                &format!("blk.{l}.attn_q.weight"),
+                vec![cols, rows],
+                GgmlType::Q4K,
+                q4.clone(),
+            );
+            b = b.tensor_raw(
+                &format!("blk.{l}.ffn_gate.weight"),
+                vec![cols, rows],
+                GgmlType::Q4K,
+                ffn_q4.clone(),
+            );
+            b = b.tensor_raw(
+                &format!("blk.{l}.ffn_up.weight"),
+                vec![cols, rows],
+                GgmlType::Q4K,
+                ffn_q4.clone(),
+            );
+            b = b.tensor_raw(
+                &format!("blk.{l}.ffn_down.weight"),
+                vec![cols, rows],
+                GgmlType::Q4K,
+                ffn_q4,
+            );
+        }
+        let dir = std::env::temp_dir().join(format!("ferrum_qpack_p10_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let inp = dir.join("in.gguf");
+        let outp = dir.join("out.gguf");
+        std::fs::write(&inp, b.build()).unwrap();
+
+        let rep = repack_gguf_mixed_ffn(&inp, &outp, 0.84, 1).unwrap();
+        assert_eq!(rep.candidate_ffn_tensors, 12);
+        assert!(rep.repacked_q3k_tensors >= 6, "expected >=6 Q3_K FFN tensors, got {}", rep.repacked_q3k_tensors);
+        assert!(rep.kept_high_tensors >= 1, "high-sensitivity layer 2 FFN should keep Q4_K");
+        assert!(rep.ffn_bytes_after < rep.ffn_bytes_before);
+
+        let reopened = GgufModelFile::open(&outp).unwrap();
+        // Edge layers 0 and 5 + all attn_q must remain untouched Q4_K:
+        assert_eq!(reopened.tensors["blk.0.ffn_gate.weight"].qtype, GgmlType::Q4K);
+        assert_eq!(reopened.tensors["blk.5.ffn_down.weight"].qtype, GgmlType::Q4K);
+        assert_eq!(reopened.tensors["blk.2.attn_q.weight"].qtype, GgmlType::Q4K);
+        // Sensitive layer 2 ffn_down (3.5x amplitude * 1.35x down_weight) stays Q4_K while low-amp layer 1 becomes Q3_K:
+        assert_eq!(reopened.tensors["blk.2.ffn_down.weight"].qtype, GgmlType::Q4K);
+        assert_eq!(reopened.tensors["blk.1.ffn_gate.weight"].qtype, GgmlType::Q3K);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

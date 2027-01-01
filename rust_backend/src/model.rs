@@ -6910,7 +6910,7 @@ impl Model {
         if !tree_nodes.is_empty()
             && self.cfg.n_experts == 0
             && params.temperature <= 1e-5
-            && std::env::var("FERRUM_DFLASH_NGRAM_GRAFT").ok().as_deref() != Some("0")
+            && std::env::var("FERRUM_DFLASH_NGRAM_GRAFT").ok().as_deref() == Some("1") // Phase10 lab: graft hurt n7 (-1.63 tok/s), opt-in only
         {
             let tail_start = slot.tokens.len().saturating_sub(8191);
             let mut lookup = Vec::with_capacity(slot.tokens.len() - tail_start + 1);
@@ -6918,14 +6918,8 @@ impl Model {
             lookup.push(cur_tok);
             if let Some((n_match, ng)) = self.propose_ngram_strong(&lookup, 5) {
                 let cap = eff_max.min(if eff_max <= 7 { 7 } else { 15 });
-                if n_match >= 4 {
-                    graft_ngram_into_tree(&mut tree_nodes, &ng, 3, cap);
-                } else {
-                    let free_slots = cap.saturating_sub(tree_nodes.len());
-                    if free_slots > 0 {
-                        graft_ngram_into_tree(&mut tree_nodes, &ng, free_slots.min(2), cap);
-                    }
-                }
+                let max_g = if n_match >= 4 { 3 } else { 2 };
+                graft_ngram_into_tree(&mut tree_nodes, &ng, max_g, cap);
             }
         }
 
@@ -8224,15 +8218,30 @@ pub fn graft_ngram_into_tree(
     let to_free = (tree_nodes.len() + want).saturating_sub(cap);
     let mut freed = 0usize;
     while freed < to_free && !tree_nodes.is_empty() {
-        let last_idx = tree_nodes.len() - 1;
-        let last_id = last_idx + 1;
-        let has_child = tree_nodes.iter().any(|nd| nd.parent == last_id);
-        if !protected[last_id] && !tree_nodes[last_idx].is_primary_sample && !has_child {
-            tree_nodes.pop();
-            freed += 1;
-        } else {
-            break;
+        let mut evict_opt: Option<usize> = None;
+        for idx in (0..tree_nodes.len()).rev() {
+            let nid = idx + 1;
+            let has_child = tree_nodes.iter().any(|nd| nd.parent == nid);
+            if !protected[nid] && !tree_nodes[idx].is_primary_sample && !has_child {
+                evict_opt = Some(idx);
+                break;
+            }
         }
+        let Some(evict_idx) = evict_opt else {
+            break;
+        };
+        let evict_id = evict_idx + 1;
+        tree_nodes.remove(evict_idx);
+        protected.remove(evict_id);
+        for nd in tree_nodes.iter_mut() {
+            if nd.parent > evict_id {
+                nd.parent -= 1;
+            }
+        }
+        if cur_p > evict_id {
+            cur_p -= 1;
+        }
+        freed += 1;
     }
     let mut grafted = 0usize;
     while tree_nodes.len() < cap && grafted < want && (k + grafted + 1) <= 15 {
@@ -10366,5 +10375,44 @@ pub mod tests {
         });
         let _ = std::fs::remove_dir_all(&dir);
         res.unwrap();
+    }
+
+    #[test]
+    fn phase10_graft_ngram_evicts_interior_unprotected_leaves_when_tail_is_protected() {
+        // 7-node full B8 tree (`cap = 7`) where the last node (id=7) IS on the matched N-gram
+        // prefix (`10 -> 20` at id=2 -> id=7), while earlier sibling leaves (id=3, id=5, id=6)
+        // are unprotected dead branches. Previously `graft_ngram_into_tree` checked only `last_idx`
+        // and hit `break` (`grafted == 0`). Now it evicts interior unprotected leaves and remaps
+        // parent indices cleanly.
+        let mk = |tok: u32, parent: usize, depth: usize| crate::gpu_stream::DraftTreeNode {
+            tok,
+            parent,
+            depth,
+            is_primary_sample: false,
+            q_dist: Vec::new(),
+        };
+        let mut tree = vec![
+            mk(99, 0, 1), // id 1 -> has child id 4
+            mk(10, 0, 1), // id 2 (N-gram prefix tok 0) -> has child id 7
+            mk(88, 0, 1), // id 3 (unprotected leaf)
+            mk(98, 1, 2), // id 4 -> has child id 5
+            mk(97, 4, 3), // id 5 (unprotected leaf)
+            mk(87, 0, 1), // id 6 (unprotected leaf)
+            mk(20, 2, 2), // id 7 (N-gram prefix tok 1 — TAIL IS PROTECTED!)
+        ];
+        let grafted = super::graft_ngram_into_tree(&mut tree, &[10, 20, 30, 40], 2, 7);
+        assert_eq!(grafted, 2, "must evict 2 interior unprotected leaves and graft [30, 40]");
+        assert_eq!(tree.len(), 7, "must stay within B8 cap=7");
+        for (i, nd) in tree.iter().enumerate() {
+            assert!(nd.parent < i + 1, "topological parent invariant violated at idx={i}: parent={}", nd.parent);
+            let exp_d = if nd.parent == 0 { 1 } else { tree[nd.parent - 1].depth + 1 };
+            assert_eq!(nd.depth, exp_d, "depth invariant violated at idx={i}");
+        }
+        // Verify full grafted chain `0 -> 10 -> 20 -> 30 -> 40` exists in the 7-node tree:
+        let id10 = tree.iter().position(|n| n.parent == 0 && n.tok == 10).unwrap() + 1;
+        let id20 = tree.iter().position(|n| n.parent == id10 && n.tok == 20).unwrap() + 1;
+        let id30 = tree.iter().position(|n| n.parent == id20 && n.tok == 30).unwrap() + 1;
+        let id40 = tree.iter().position(|n| n.parent == id30 && n.tok == 40);
+        assert!(id40.is_some(), "full 4-token N-gram continuation must be present");
     }
 }

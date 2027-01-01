@@ -91,6 +91,7 @@ fn print_help() {
            ferrum lora-gate -m <base.gguf> --lora <cand.gguf> [--val sft_val.jsonl] [--promote-ota ota.json]\n\
            ferrum bench-intel (--url <http://...> | -m <model.gguf>) [--best-of 1|2|3|4|auto]\n\
            ferrum dflash-sweep --url <http://127.0.0.1:PORT> [--lab-glimmer-tp2] [--out sweep.json]\n\
+           ferrum quant-pack -m <in.gguf> -o <out.gguf> [--budget-ratio 0.82] [--protect-edge 2]\n\
            ferrum bench [--backend auto|cuda|rocm|vulkan|cpu] [--hybrid-auto] [--rows R] [--cols C] [--qtype Q]\n\
            ferrum run   -m <model.gguf> -p <prompt> [-n MAX_TOKENS] [options]\n\
          \n\
@@ -219,6 +220,9 @@ fn main() {
     }
     if matches!(args.first().map(|s| s.as_str()), Some("dflash-sweep" | "spec-sweep")) {
         std::process::exit(dflash_sweep::run_cli(&args[1..]));
+    }
+    if args.first().map(|s| s.as_str()) == Some("quant-pack") {
+        std::process::exit(quant_opt::run_cli_quant_pack(&args[1..]));
     }
     if args.first().map(|s| s.as_str()) == Some("install") {
         std::process::exit(installer::run_cli_install(&args[1..]));
